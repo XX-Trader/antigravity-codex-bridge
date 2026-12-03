@@ -1,7 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { Broker, inside, terminal, executionSandbox } = require('./server.cjs');
+const { Broker, inside, withinProjectOrWorktree, terminal, executionSandbox } = require('./server.cjs');
 const {
   defaultPolicyPath,
   loadRoutingPolicy,
@@ -36,7 +36,10 @@ const isolatedWorkspace = args => ['share', 'branch'].includes(String(args?.Work
 
 function scopesFor(workspaces, projects) {
   return projects.filter(p => workspaces.some(w => {
-    try { const root = real(w); return same(root, p.project) || inside(root, p.project) || inside(p.project, root); } catch { return false; }
+    try {
+      const root = real(w);
+      return same(root, p.project) || inside(root, p.project) || inside(p.project, root) || withinProjectOrWorktree(p.project, root);
+    } catch { return false; }
   }));
 }
 
@@ -109,7 +112,7 @@ function bindOrigin(payload, projects, options = {}) {
     const unregisteredCtx = !scopes.length ? resolveUnregisteredContext(workspaces, projects, options) : null;
     if (!scopes.length && !unregisteredCtx) return { decision: 'allow' };
     const isUnregistered = !scopes.length;
-    const { policyPath, selected } = isUnregistered ? unregisteredCtx : effectiveScopePolicy(scopes, options);
+    const { rawPolicy, policyPath, selected } = isUnregistered ? unregisteredCtx : effectiveScopePolicy(scopes, options);
     const projectPolicy = selected.policy;
     if (!isUnregistered && projectPolicy.mode === 'codex') {
       return { decision: 'deny', reason: '本项目当前处于 codex 锁定模式：由 Antigravity 规划和验收，执行必须交给 codex_run；需要子 agent 时由 Codex 会话启动原生子 agent。如需同时启用 AGY 低成本多子代理，请将模式切回 auto 或 agy。' };
@@ -133,9 +136,31 @@ function bindOrigin(payload, projects, options = {}) {
       nowMs: options.nowMs
     });
     if (gate.blocked) return { decision: 'deny', reason: gate.reason };
-    const agyQuotaGate = evaluateAgyQuotaGate({ toolName: name, args, projectPolicy: effPolicy, codexPacing, agyPacing, nowMs: options.nowMs });
-    if (!isUnregistered && agyQuotaGate.blocked) return { decision: 'deny', reason: agyQuotaGate.reason };
     const active = isUnregistered ? { count: 0, tasks: [] } : activeCodexTasks(selected.scope);
+    const route = isUnregistered ? null : decideRoute({
+      policy: rawPolicy,
+      projectPolicy: effPolicy,
+      projectScope: selected.scope,
+      codexPacing,
+      agyUsage,
+      agyExternal,
+      agyHealth,
+      agyPacing,
+      activeCodexTasks: active,
+      modelName: payload?.modelName || '',
+      nowMs: options.nowMs
+    });
+    const agyQuotaGate = evaluateAgyQuotaGate({
+      toolName: name,
+      args,
+      lastUserInput: payload?.lastUserInput || '',
+      projectPolicy: effPolicy,
+      codexPacing,
+      agyPacing,
+      route,
+      nowMs: options.nowMs
+    });
+    if (!isUnregistered && agyQuotaGate.blocked) return { decision: 'deny', reason: agyQuotaGate.reason };
     const notes = [];
     if (gate.advisory) notes.push(gate.advisory);
     if (gate.review) notes.push(`已关联 Codex 只读审核(${gate.review.job_id.slice(0, 8)})。`);
@@ -170,16 +195,26 @@ function bindOrigin(payload, projects, options = {}) {
   }
   let cwd;
   try { if (args.cwd) cwd = real(args.cwd); } catch { return { decision: 'deny', reason: 'cwd 不存在。' }; }
-  if (cwd && !scopes.some(p => inside(p.project, cwd))) return { decision: 'deny', reason: 'cwd 不属于当前项目登记的执行根。' };
+  if (cwd && !scopes.some(p => withinProjectOrWorktree(p.project, cwd))) return { decision: 'deny', reason: 'cwd 不属于当前项目登记的执行根。' };
+  const defaultScopeCwd = () => {
+    const scope = scopes[0];
+    for (const w of payload.workspacePaths || []) {
+      try {
+        const rw = real(w);
+        if (withinProjectOrWorktree(scope.project, rw)) return rw;
+      } catch {}
+    }
+    return scope.project;
+  };
   if (tool === 'codex_quota') {
-    if (!cwd && scopes.length === 1) return { decision: 'allow', overwrite: { cwd: scopes[0].project } };
+    if (!cwd && scopes.length === 1) return { decision: 'allow', overwrite: { cwd: defaultScopeCwd() } };
     return { decision: 'allow', ...(cwd ? { overwrite: { cwd } } : {}) };
   }
   if (!cwd && scopes.length !== 1) return { decision: 'deny', reason: '本项目有多个代码根；请按事项明确 cwd，不猜最近目录。' };
-  cwd ||= scopes[0].project;
+  cwd ||= defaultScopeCwd();
   const overwrite = { cwd };
   if (tool === 'codex_run') {
-    const ownerScope = scopes.find(p => inside(p.project, cwd)) || scopes[0];
+    const ownerScope = scopes.find(p => withinProjectOrWorktree(p.project, cwd)) || scopes[0];
     try { executionSandbox(args, ownerScope); }
     catch (error) { return { decision: 'deny', reason: error.message }; }
     if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(payload.conversationId || '')) return { decision: 'deny', reason: '缺少真实发起会话 ID。' };
@@ -248,9 +283,14 @@ function contextHook(payload, projects, options = {}) {
     usage_alert: route.agy_usage_alert?.alert_key || null
   });
   const markerFile = options.markerFile || (policyPath ? path.join(path.dirname(policyPath), 'context-hook-state.json') : null);
+  const nowMs = options.nowMs ?? Date.now();
+  const markerRefreshMs = options.markerRefreshMs ?? 30 * 60 * 1000;
   if (eventName === 'PreInvocation' && conversationId && markerFile) {
     const markers = readContextMarker(markerFile);
-    if (markers[conversationId]?.fingerprint === fingerprint) return {};
+    const prev = markers[conversationId];
+    const prevAtMs = prev?.at ? Date.parse(prev.at) : NaN;
+    const withinRefreshWindow = !Number.isFinite(prevAtMs) || (nowMs - prevAtMs < markerRefreshMs);
+    if (prev?.fingerprint === fingerprint && withinRefreshWindow) return {};
   }
   if (conversationId && markerFile) {
     try {
@@ -351,7 +391,7 @@ class ProjectRouter {
   }
   forCwd(cwd) {
     const target = real(cwd || this.settings.project);
-    const matches = this.brokers.filter(b => inside(b.settings.project, target));
+    const matches = this.brokers.filter(b => withinProjectOrWorktree(b.settings.project, target));
     matches.sort((a, b) => b.settings.project.length - a.settings.project.length);
     if (!matches.length) throw new Error('cwd is outside registered projects');
     return matches[0];
@@ -368,7 +408,7 @@ class ProjectRouter {
     else if (input.session_id && !input.cwd) matches = this.brokers.filter(b => b.knownSessions().some(s => s.session_id === input.session_id));
     if (matches.length > 1) throw new Error('Ambiguous cross-project matter/session');
     const owner = matches[0];
-    if (owner && input.cwd && !inside(owner.settings.project, real(input.cwd))) throw new Error('Selected matter belongs to a different project');
+    if (owner && input.cwd && !withinProjectOrWorktree(owner.settings.project, real(input.cwd))) throw new Error('Selected matter belongs to a different project');
     return owner || this.forCwd(input.cwd);
   }
   async run(input, signal) { return this.forInput(input).run(input, signal); }

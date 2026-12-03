@@ -23,7 +23,8 @@ const DEFAULT_PACING = Object.freeze({
   drain_min_remaining_percent: 10,
   ahead_max_concurrent: 3,
   high_max_concurrent: 2,
-  protect_max_concurrent: 1
+  protect_max_concurrent: 1,
+  enforce_codex_priority: 'writes'
 });
 
 const DEFAULT_AGY_PACING = Object.freeze({
@@ -98,6 +99,7 @@ const PARAM_CATALOG = Object.freeze([
   { key: 'pacing.ahead_max_concurrent', group: 'pacing', type: 'integer', nullable: true, min: 1, max: 50, default: DEFAULT_PACING.ahead_max_concurrent, unit: 'tasks', desc: 'Codex 超前进度时的全局在途并发上限（null 为不限）' },
   { key: 'pacing.high_max_concurrent', group: 'pacing', type: 'integer', nullable: true, min: 1, max: 50, default: DEFAULT_PACING.high_max_concurrent, unit: 'tasks', desc: 'Codex 高水位（>=92%）时的全局在途并发上限（null 为不限）' },
   { key: 'pacing.protect_max_concurrent', group: 'pacing', type: 'integer', nullable: true, min: 1, max: 50, default: DEFAULT_PACING.protect_max_concurrent, unit: 'tasks', desc: 'Codex 保护线（>=97%）时的全局在途并发上限（null 为不限）' },
+  { key: 'pacing.enforce_codex_priority', group: 'pacing', type: 'enum', values: ['off', 'writes', 'strict'], default: DEFAULT_PACING.enforce_codex_priority, unit: '', desc: 'auto 模式路由为【优先 Codex】时对 AGY 写入/编码工具的硬导流强度（off 仅提醒 / writes 拦截写文件与编码子代理 / strict 同时拦截非只读命令）' },
 
   // 3. AGY pacing & buffer
   { key: 'agy_pacing.target_utilization', group: 'agy_pacing', type: 'number', min: 10, max: 100, default: DEFAULT_AGY_PACING.target_utilization, unit: '%', desc: 'AGY 平时 7 天线性消耗上限（默认 90%，留 10% 缓冲）' },

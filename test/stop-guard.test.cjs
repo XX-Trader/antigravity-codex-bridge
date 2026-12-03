@@ -230,3 +230,32 @@ test('review_revise notification explicitly instructs same-turn tool calls to av
   assert.match(message, /先反馈，再排查/);
   assert.match(message, /同一轮.*同步发起工具调用|同一轮响应内同步发出实际工具调用/);
 });
+
+test('stopHook records bounded diagnostic recent_checks ring buffer in stop-guard-state.json', t => {
+  const { loadStopGuardState } = require('../src/stop-guard.cjs');
+  const f = makeFixture(t);
+  f.writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', content: '查一下状态' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', content: '已完成核查，无异常。' }
+  ]);
+  const projects = [{ project: f.project, data: f.data }];
+  const stateFile = path.join(f.data, 'stop-guard-diag.json');
+  for (let i = 0; i < 35; i++) {
+    const res = stopHook({
+      conversationId: CONV_A,
+      workspacePaths: [f.project],
+      transcriptPath: f.transcriptPath,
+      lastUserInput: `turn-${i}`,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false
+    }, projects, { policyPath: f.policyPath, stopGuardStateFile: stateFile, nowMs: BASE_NOW + i * 1000 });
+    assert.deepEqual(res, {});
+  }
+  const st = loadStopGuardState(stateFile);
+  assert.equal(st.recent_checks.length, 30);
+  assert.equal(st.recent_checks.at(-1).decision, 'allow');
+  assert.equal(st.recent_checks.at(-1).reason, 'no_action_promise');
+  assert.equal(st.recent_checks.at(-1).has_transcript, true);
+  assert.equal(st.recent_checks.at(-1).has_content, true);
+});

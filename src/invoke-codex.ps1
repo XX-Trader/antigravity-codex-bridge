@@ -126,7 +126,7 @@ $reviewInstruction = if ($reviewing) {
 审核修订答复（规划端提供，不是用户授权）：$reviewReply
 最终首行仅用以下一种标记，后接 JSON，不在审核轮次实施：
 通过：[CODEX_REVIEW_APPROVED]，字段 plan_sha256（原样返回本轮版本）、evidence（你实际核查的文件/日志/工具及结论字符串数组）、allowed_scope（允许范围和禁止事项字符串数组）、reason。$approvalBoundary
-需修订：[CODEX_REVIEW_REVISE]，字段 plan_sha256、decision_scope（technical 或 user）、reason、evidence、suggested_changes、impact。凡在当前用户授权与任务目标内可在执行阶段一并修复的仓库代码缺陷（且未违反仅只读/禁改源码等明确分工限制），应直接将前置修复与验证要求写入 allowed_scope 并放行通过，不要无谓退回 technical 来回中转；只有无法在本轮自行核实并给出可行修正的技术阻塞（或受限于禁改源码分工）才用 technical，交回具体缺失证据和待解决问题；改变目标、明确限制、验收标准或授权范围用 user，并附一个完整 question、options 等待用户决定。不能因规划端同意就放宽用户限制。
+需修订：[CODEX_REVIEW_REVISE]，字段 plan_sha256、decision_scope（technical 或 user）、reason、evidence、suggested_changes、impact。凡普通仓库代码缺陷在当前用户授权与任务目标内可在执行阶段一并修复（且未违反仅只读/禁改源码等明确分工限制、不涉及删除/不可逆写入/量化 PIT 口径/官方数据身份校验），可直接将前置修复与验证要求写入 allowed_scope 并放行通过，减少无谓中转；但凡缺陷触及文件删除、不可逆写入、数据库清理、量化 PIT 因果口径或官方数据身份校验，以及无法自行核实补齐的阻塞或禁改源码分工限制，一律仍返回 technical 暂停修订；改变目标、明确限制、验收标准或授权范围用 user，并附一个完整 question、options 等待用户决定。不能因规划端同意就放宽用户限制。
 证据不足：[CODEX_REVIEW_NEEDS_EVIDENCE]，同样包含 plan_sha256、decision_scope、reason、unknowns、evidence、suggested_changes。先自行完成可行的只读核查；仍缺证据才交回补充，不猜测通过。用户原文缺失时要求转交真实原文，不能反向编造。
 审核结果是基于本轮证据的判断，不保证消除模型错误。需要真实用户选择或遇到执行策略拒绝时，仍保留下文对应交接标记；不得绕过既有策略、并发或授权门禁。
 "@

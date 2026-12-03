@@ -14,6 +14,7 @@ const TERMINAL_STATUSES = new Set([
 
 const DEFAULT_MAX_TAIL_BYTES = 64 * 1024;
 const DEFAULT_MAX_CONTINUATIONS_PER_TURN = 1;
+const MAX_RECENT_CHECKS = 30;
 
 // Explicit pauses, questions, or user-decision requests must NEVER be pulled back.
 const USER_WAIT_OR_QUESTION_RE = new RegExp([
@@ -47,28 +48,42 @@ function defaultStopGuardStatePath(policyPath, scope) {
 }
 
 function loadStopGuardState(file) {
-  if (!file || !fs.existsSync(file)) return { schema: 1, conversations: {}, updated_at: null };
+  if (!file || !fs.existsSync(file)) return { schema: 1, conversations: {}, recent_checks: [], updated_at: null };
   try {
     const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!doc || typeof doc !== 'object') throw new Error('invalid');
     return {
       schema: 1,
       conversations: doc.conversations && typeof doc.conversations === 'object' && !Array.isArray(doc.conversations) ? doc.conversations : {},
+      recent_checks: Array.isArray(doc.recent_checks) ? doc.recent_checks.slice(-MAX_RECENT_CHECKS) : [],
       updated_at: typeof doc.updated_at === 'string' ? doc.updated_at : null
     };
   } catch {
-    return { schema: 1, conversations: {}, updated_at: null };
+    return { schema: 1, conversations: {}, recent_checks: [], updated_at: null };
   }
 }
 
 function persistStopGuardState(file, state, nowMs = Date.now()) {
   if (!file) return;
   const entries = Object.entries(state.conversations || {}).slice(-40);
+  const checks = Array.isArray(state.recent_checks) ? state.recent_checks.slice(-MAX_RECENT_CHECKS) : [];
   saveAtomic(file, {
     schema: 1,
     conversations: Object.fromEntries(entries),
+    recent_checks: checks,
     updated_at: new Date(nowMs).toISOString()
   });
+}
+
+function recordStopCheck(stateFile, record, nowMs = Date.now()) {
+  if (!stateFile) return;
+  try {
+    withGuardLock(stateFile, () => {
+      const state = loadStopGuardState(stateFile);
+      state.recent_checks = [...(state.recent_checks || []), { at: new Date(nowMs).toISOString(), ...record }].slice(-MAX_RECENT_CHECKS);
+      persistStopGuardState(stateFile, state, nowMs);
+    });
+  } catch {}
 }
 
 function hashText(text) {
@@ -235,38 +250,59 @@ function detectPrematureActionPromise(rawContent) {
 }
 
 function evaluateStopGuard(payload, scopes, projectPolicy, options = {}) {
-  if (projectPolicy?.agy_guard?.stop_guard_enabled === false) return {};
-
-  const terminationReason = String(payload?.terminationReason || '');
-  if (terminationReason && terminationReason !== 'NO_TOOL_CALL') return {};
-  if (typeof payload?.error === 'string' && payload.error.trim()) return {};
-  if (payload?.continuationActive === true) return {};
-  if (payload?.fullyIdle === false) return {};
-
   const nowMs = options.nowMs ?? Date.now();
   const convId = payload?.conversationId || '';
+  const stateFile = options.stopGuardStateFile || defaultStopGuardStatePath(options.policyPath, scopes?.[0]);
+  const terminationReason = String(payload?.terminationReason || '');
+  const baseDiag = {
+    conv: convId ? convId.slice(0, 8) : null,
+    termination: terminationReason || null,
+    fully_idle: payload?.fullyIdle ?? null,
+    continuation_active: payload?.continuationActive === true
+  };
+  const allowWith = (reason, extra = {}) => {
+    recordStopCheck(stateFile, { ...baseDiag, ...extra, decision: 'allow', reason }, nowMs);
+    return {};
+  };
+
+  if (projectPolicy?.agy_guard?.stop_guard_enabled === false) return allowWith('disabled');
+  if (terminationReason && terminationReason !== 'NO_TOOL_CALL') return allowWith('non_no_tool_call');
+  if (typeof payload?.error === 'string' && payload.error.trim()) return allowWith('has_error');
+  if (payload?.continuationActive === true) return allowWith('continuation_active');
+  if (payload?.fullyIdle === false) return allowWith('not_fully_idle');
 
   // Never override an active AGY loop guard halt.
   const agyGuardFile = options.guardStateFile || defaultGuardStatePath(options.policyPath, scopes?.[0]);
   if (agyGuardFile && convId) {
     const agyState = loadGuardState(agyGuardFile);
-    if (agyState.conversations?.[convId]?.tripped) return {};
+    if (agyState.conversations?.[convId]?.tripped) return allowWith('agy_loop_guard_tripped');
   }
 
   // Never interrupt when this conversation already has an active Codex background task.
   if (convId && hasActiveCodexTaskForConversation(scopes, convId, nowMs)) {
-    return {};
+    return allowWith('active_codex_task', { active_codex: true });
   }
 
+  const hasTranscript = Boolean(payload?.transcriptPath && fs.existsSync(payload.transcriptPath));
   const turn = readLastTurnFromTranscript(payload?.transcriptPath, options.maxTailBytes);
-  if (!turn || turn.hasToolCalls || !turn.content) return {};
+  if (!turn || turn.hasToolCalls || !turn.content) {
+    return allowWith(
+      !turn ? 'no_planner_turn' : turn.hasToolCalls ? 'last_planner_has_tool_calls' : 'empty_content',
+      { has_transcript: hasTranscript, has_tool_calls: Boolean(turn?.hasToolCalls), has_content: Boolean(turn?.content) }
+    );
+  }
 
   const detected = detectPrematureActionPromise(turn.content);
-  if (!detected.matched) return {};
+  if (!detected.matched) {
+    return allowWith(detected.reason || 'no_action_promise', {
+      has_transcript: hasTranscript,
+      has_tool_calls: false,
+      has_content: true
+    });
+  }
 
   // Local per-turn continuation cap (in addition to host continuationActive) prevents any loop.
   const maxContinuations = options.maxContinuationsPerTurn ?? DEFAULT_MAX_CONTINUATIONS_PER_TURN;
-  const stateFile = options.stopGuardStateFile || defaultStopGuardStatePath(options.policyPath, scopes?.[0]);
   const turnSource = typeof payload?.lastUserInput === 'string' && payload.lastUserInput.trim()
     ? payload.lastUserInput
     : (turn.lastUser ? `${turn.lastUser.step_index ?? ''}|${turn.lastUser.content ?? ''}` : `step:${turn.lastPlanner?.step_index ?? ''}`);
@@ -279,7 +315,19 @@ function evaluateStopGuard(payload, scopes, projectPolicy, options = {}) {
       const prev = state.conversations[convId];
       const sameTurn = prev && prev.turn_key === turnKey;
       const count = sameTurn ? (prev.continuations || 0) : 0;
-      if (count >= maxContinuations) return false;
+      if (count >= maxContinuations) {
+        state.recent_checks = [...(state.recent_checks || []), {
+          at: new Date(nowMs).toISOString(),
+          ...baseDiag,
+          has_transcript: hasTranscript,
+          has_tool_calls: false,
+          has_content: true,
+          decision: 'allow',
+          reason: 'turn_cap_reached'
+        }].slice(-MAX_RECENT_CHECKS);
+        persistStopGuardState(stateFile, state, nowMs);
+        return false;
+      }
       state.conversations[convId] = {
         turn_key: turnKey,
         continuations: count + 1,
@@ -288,6 +336,15 @@ function evaluateStopGuard(payload, scopes, projectPolicy, options = {}) {
         last_excerpt: detected.excerpt,
         last_continued_at: new Date(nowMs).toISOString()
       };
+      state.recent_checks = [...(state.recent_checks || []), {
+        at: new Date(nowMs).toISOString(),
+        ...baseDiag,
+        has_transcript: hasTranscript,
+        has_tool_calls: false,
+        has_content: true,
+        decision: 'continue',
+        reason: detected.pattern
+      }].slice(-MAX_RECENT_CHECKS);
       persistStopGuardState(stateFile, state, nowMs);
       return true;
     });

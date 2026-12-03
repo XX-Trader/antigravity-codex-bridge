@@ -2231,3 +2231,104 @@ test('cached codex_pacing recomputes purely in memory when pacing.plan_days chan
   assert.equal(rolledOver.used_percent, 0);
   assert.equal(rolledOver.plan_days, 1);
 });
+
+test('auto mode enforces Codex priority writes while preserving read-only, explicit AGY override, and linked Git worktree codex_run', t => {
+  const f = fixture(t);
+  const { withinProjectOrWorktree } = require('../src/server.cjs');
+  const now = Date.parse('2026-06-10T12:00:00Z');
+  const cachePath = path.join(f.data, 'quota-cache.json');
+  const projects = [{ project: f.project, data: f.data, review_category: 'quant' }];
+  const convId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+
+  // Seed Codex behind pace (11% used vs 78% target => codex_priority) while AGY is low (10% 5h / 22% 7d)
+  writeQuotaCache(cachePath, {
+    codex_pacing: {
+      available: true,
+      window_active: true,
+      plan_days: 0.5,
+      used_percent: 11,
+      remaining_percent: 89,
+      elapsed_percent: 78,
+      target_used_percent: 78,
+      pacing_delta: -67,
+      band: 'codex_priority',
+      hard_limited: false,
+      resets_at: new Date(now + 158 * 3600000).toISOString(),
+      hours_until_reset: 158,
+      window_minutes: 10080
+    },
+    agy_usage: { available: true, window_5h: { total_tokens: 100000 }, window_7d: { total_tokens: 200000 }, quota_errors_5h: 0, auto_degraded: false },
+    agy_external: {
+      available: true,
+      five_hour_used_percent: 10,
+      five_hour_resets_at: new Date(now + 2 * 3600000).toISOString(),
+      weekly_used_percent: 22,
+      weekly_resets_at: new Date(now + 108 * 3600000).toISOString(),
+      buckets: {
+        'gemini-5h': { id: 'gemini-5h', window: '5h', window_active: true, used_percent: 10, remaining_percent: 90, resets_at: new Date(now + 2 * 3600000).toISOString() },
+        'gemini-weekly': { id: 'gemini-weekly', window: 'weekly', window_active: true, used_percent: 22, remaining_percent: 78, resets_at: new Date(now + 108 * 3600000).toISOString() }
+      }
+    },
+    fetched_at: new Date(now).toISOString()
+  });
+  saveRoutingPolicy(f.policyPath, { ...defaultPolicy(), pacing: { ...defaultPolicy().pacing, plan_days: 0.5, enforce_codex_priority: 'writes' } });
+  const opts = { policyPath: f.policyPath, cachePath, nowMs: now };
+
+  // 1. AGY file edit / coding subagent / run_workflow are redirected to codex_run
+  const deniedEdit = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(deniedEdit.decision, 'deny');
+  assert.match(deniedEdit.reason, /\[CODEX_PRIORITY_ROUTE\]/);
+
+  const deniedSub = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '写代码', toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Role: 'Coder', Prompt: 'edit' } } }, projects, opts);
+  assert.equal(deniedSub.decision, 'deny');
+  assert.match(deniedSub.reason, /\[CODEX_PRIORITY_ROUTE\]/);
+
+  // 2. Read-only research subagent, run_command (in writes mode), and explicit user AGY request stay allowed
+  const allowedResearch = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '排查一下', toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Scan', Prompt: 'read' } } }, projects, opts);
+  assert.equal(allowedResearch.decision, 'allow');
+
+  const allowedCmd = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '查一下状态', toolCall: { name: 'run_command', args: { CommandLine: 'python check.py' } } }, projects, opts);
+  assert.equal(allowedCmd.decision, 'allow');
+
+  const explicitAgy = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '直接用 AGY 帮我改一下这个文件', toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(explicitAgy.decision, 'allow');
+
+  // 3. Setting enforce_codex_priority=off disables the redirect cleanly
+  saveRoutingPolicy(f.policyPath, { ...defaultPolicy(), pacing: { ...defaultPolicy().pacing, plan_days: 0.5, enforce_codex_priority: 'off' } });
+  const offEdit = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(offEdit.decision, 'allow');
+
+  // 4. Linked Git worktree with subdirectory registered project (repo/subproject + worktree/subproject)
+  const mainRepo = path.join(f.root, 'main-repo');
+  const regSub = path.join(mainRepo, 'subproj');
+  const mainGitWt = path.join(mainRepo, '.git', 'worktrees', 'wt-alpha');
+  const wtRoot = path.join(f.root, 'worktrees', 'wt-alpha');
+  const wtSub = path.join(wtRoot, 'subproj');
+  const wtOther = path.join(wtRoot, 'other');
+  const forgedWt = path.join(f.root, 'forged-wt', 'subproj');
+  for (const d of [regSub, mainGitWt, wtSub, wtOther, forgedWt]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(wtRoot, '.git'), `gitdir: ${mainGitWt.replace(/\\/g, '/')}\n`, 'utf8');
+  fs.writeFileSync(path.join(mainGitWt, 'gitdir'), `${path.join(wtRoot, '.git').replace(/\\/g, '/')}\n`, 'utf8');
+  fs.writeFileSync(path.join(mainGitWt, 'commondir'), '../..\n', 'utf8');
+  fs.writeFileSync(path.join(f.root, 'forged-wt', '.git'), `gitdir: ${mainGitWt.replace(/\\/g, '/')}\n`, 'utf8');
+
+  assert.equal(withinProjectOrWorktree(regSub, wtSub), true, 'Valid linked worktree matching subproject must match');
+  assert.equal(withinProjectOrWorktree(regSub, wtOther), false, 'Sibling directory outside registered subproject must NOT match');
+  assert.equal(withinProjectOrWorktree(regSub, forgedWt), false, 'Forged .git file without matching back-pointer must NOT match');
+
+  const wtProjects = [{ project: regSub, data: f.data, review_category: 'quant' }];
+  const wtRun = bindOrigin(
+    { conversationId: convId, workspacePaths: [wtSub], toolCall: { name: 'codex_run', args: { cwd: wtSub, prompt: 'run in linked worktree' } } },
+    wtProjects,
+    opts
+  );
+  assert.equal(wtRun.decision, 'allow');
+  assert.equal(wtRun.overwrite.cwd, fs.realpathSync(wtSub));
+
+  const forgedRun = bindOrigin(
+    { conversationId: convId, workspacePaths: [regSub], toolCall: { name: 'codex_run', args: { cwd: forgedWt, prompt: 'spoofed' } } },
+    wtProjects,
+    opts
+  );
+  assert.equal(forgedRun.decision, 'deny');
+});

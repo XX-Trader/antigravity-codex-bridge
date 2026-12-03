@@ -186,6 +186,10 @@ function parsePolicy(raw) {
         p[k] = Math.floor(raw.pacing[k]);
       }
     }
+    if (typeof raw.pacing.enforce_codex_priority === 'string') {
+      const val = raw.pacing.enforce_codex_priority.trim().toLowerCase();
+      if (['off', 'writes', 'strict'].includes(val)) p.enforce_codex_priority = val;
+    }
     policy.pacing = p;
   }
   if (raw.agy_pacing && typeof raw.agy_pacing === 'object' && !Array.isArray(raw.agy_pacing)) {
@@ -3098,7 +3102,15 @@ function evaluateCodexConcurrencyGate({ args = {}, projectPolicy, codexPacing, a
   return { blocked: false };
 }
 
-function evaluateAgyQuotaGate({ toolName = '', args = {}, projectPolicy, codexPacing, agyPacing, nowMs = Date.now() }) {
+const FILE_WRITE_TOOL_RE = /(?:^|[_/.:-])(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|apply_patch)$/i;
+const EXPLICIT_AGY_REQUEST_RE = /(?:直接用|改用|就用|只用|交给|让|切换到?)\s*(?:本机\s*)?(?:agy|antigravity|本地|自己)(?:\s*(?:改|做|执行|写|修|跑|处理|完成))?|(?:不用|不要用|别用|别走|不走)\s*codex|\buse\s+agy\b|\bdon'?t\s+use\s+codex\b/i;
+const CODEX_PRIORITY_ROUTE_REASONS = new Set([
+  'dual_7d_codex_further_behind_pace',
+  'codex_below_7d_pace',
+  'codex_end_of_window_drain'
+]);
+
+function evaluateAgyQuotaGate({ toolName = '', args = {}, lastUserInput = '', projectPolicy, codexPacing, agyPacing, route = null, nowMs = Date.now() }) {
   if (!projectPolicy || projectPolicy.mode !== 'auto') return { blocked: false };
   if (!HEAVY_AGY_EXEC_RE.test(toolName)) return { blocked: false };
 
@@ -3143,6 +3155,38 @@ function evaluateAgyQuotaGate({ toolName = '', args = {}, projectPolicy, codexPa
       kind: 'agy_quota_protected',
       reason: `[AGY_QUOTA_PROTECTED] AGY 当前${agyDetail}，且 Codex 仍有可用额度（已用 ${codexPacing.used_percent}%）：为保证主聊天窗口不断粮，AGY 写操作、命令执行与子代理派发已硬性保护，请立即停止 AGY 子代理循环并将任务（含已完成上下文与文件差异）跨端交接给 codex_run 执行。`
     };
+  }
+
+  // 2a. Auto-mode Codex priority enforcement: when live routing selects Codex (e.g. Codex is behind linear pace
+  //     or in end-of-window drain) and Codex is healthy with headroom, steer AGY file writes / coding subagents /
+  //     workflows to codex_run unless the user explicitly asked for AGY in the current turn.
+  const enforceMode = projectPolicy?.pacing?.enforce_codex_priority || DEFAULT_PACING.enforce_codex_priority;
+  const aheadUsedPct = projectPolicy?.pacing?.ahead_used_percent ?? DEFAULT_PACING.ahead_used_percent;
+  const codexBehindOrHealthy = Boolean(
+    codexHasRoom
+    && codexPacing.band !== 'codex_protected'
+    && (codexPacing.used_percent ?? 0) < aheadUsedPct
+  );
+  if ((enforceMode === 'writes' || enforceMode === 'strict') && codexBehindOrHealthy) {
+    const effectiveRoute = route || decideRoute({ projectPolicy, codexPacing, agyPacing, nowMs });
+    const codexPreferred = effectiveRoute?.preferred_engine === 'codex' && CODEX_PRIORITY_ROUTE_REASONS.has(effectiveRoute.reason);
+    const userExplicitAgy = typeof lastUserInput === 'string' && EXPLICIT_AGY_REQUEST_RE.test(lastUserInput);
+    if (codexPreferred && !userExplicitAgy) {
+      const isFileWrite = FILE_WRITE_TOOL_RE.test(toolName);
+      const isCodingSubagent = isInvokeSubagent && !isReadOnlyResearch && !['browser', 'image-generator'].includes(subType);
+      const shouldBlock = isFileWrite || isCodingSubagent || isWorkflow || (enforceMode === 'strict' && isRunCommand);
+      if (shouldBlock) {
+        const targetPart = typeof codexPacing.target_used_percent === 'number' ? ` / 目标 ${codexPacing.target_used_percent}%` : '';
+        const deltaPart = typeof codexPacing.pacing_delta === 'number'
+          ? `，偏差 ${codexPacing.pacing_delta >= 0 ? '+' : ''}${codexPacing.pacing_delta}%`
+          : '';
+        return {
+          blocked: true,
+          kind: 'codex_priority_route',
+          reason: `[CODEX_PRIORITY_ROUTE] 当前处于 auto 双引擎模式，路由为【优先 Codex】（Codex 已用 ${codexPacing.used_percent}%${targetPart}${deltaPart}）。请改为调用 codex_run 将代码修改与执行需求交给 Codex 处理（只读排查、research 子代理、git status 与用户显式点名用 AGY 仍放行；Codex 追平进度或达并发上限后将自动放开 AGY 协同；如需关闭可设 pacing.enforce_codex_priority=off 或切 Mode.ps1 set agy）。`
+        };
+      }
+    }
   }
 
   // 2b. Linear pacing > linear_advisory_delta_percent advisory reminder (NO blocking during linear phase — only remind and guide towards Codex!):

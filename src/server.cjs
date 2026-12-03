@@ -385,6 +385,58 @@ function inside(root, target) {
   const rel = path.relative(root, target);
   return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
 }
+function samePath(a, b) {
+  return process.platform === 'win32'
+    ? String(a).toLowerCase() === String(b).toLowerCase()
+    : String(a) === String(b);
+}
+function resolveLinkedWorktree(targetDir) {
+  let cur;
+  try { cur = fs.realpathSync(targetDir); } catch { return null; }
+  while (true) {
+    const dotGit = path.join(cur, '.git');
+    try {
+      const st = fs.lstatSync(dotGit);
+      if (st.isDirectory()) return null;
+      if (st.isFile()) {
+        const text = fs.readFileSync(dotGit, 'utf8');
+        const m = text.match(/^\s*gitdir:\s*(.+?)\s*$/m);
+        if (!m) return null;
+        const gitDir = fs.realpathSync(path.resolve(cur, m[1]));
+        const backFile = path.join(gitDir, 'gitdir');
+        if (!fs.existsSync(backFile)) return null;
+        const backTarget = fs.realpathSync(path.resolve(gitDir, fs.readFileSync(backFile, 'utf8').trim()));
+        if (!samePath(backTarget, fs.realpathSync(dotGit))) return null;
+        const commonFile = path.join(gitDir, 'commondir');
+        if (!fs.existsSync(commonFile)) return null;
+        const commonGitDir = fs.realpathSync(path.resolve(gitDir, fs.readFileSync(commonFile, 'utf8').trim()));
+        if (path.basename(commonGitDir).toLowerCase() !== '.git') return null;
+        return { worktreeRoot: cur, mainRepoRoot: path.dirname(commonGitDir), gitDir, commonGitDir };
+      }
+    } catch {}
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+function withinProjectOrWorktree(projectRoot, targetDir) {
+  let realProject, realTarget;
+  try {
+    realProject = fs.realpathSync(projectRoot);
+    realTarget = fs.realpathSync(targetDir);
+  } catch {
+    return false;
+  }
+  if (inside(realProject, realTarget)) return true;
+  const wt = resolveLinkedWorktree(realTarget);
+  if (!wt) return false;
+  if (samePath(wt.mainRepoRoot, realProject)) return inside(wt.worktreeRoot, realTarget);
+  if (inside(wt.mainRepoRoot, realProject)) {
+    const relProject = path.relative(wt.mainRepoRoot, realProject);
+    return inside(path.join(wt.worktreeRoot, relProject), realTarget);
+  }
+  return false;
+}
 function childEnvironment(source = process.env) {
   const env = { ...source, CODEX_EXECUTOR_CHILD: '1' };
   for (const key of Object.keys(env)) {
@@ -497,7 +549,7 @@ async function syncTaskTitle(job, metadataCall = nativeMetadata) {
   const name = taskTitle(job);
   const reply = await metadataCall(job.settings, 'thread/read', { threadId: job.thread_id, includeTurns: false });
   const thread = reply.thread;
-  if (!thread || thread.id !== job.thread_id || !thread.cwd || !inside(job.settings.project, fs.realpathSync(thread.cwd))) throw new Error('Title target is outside this registered project');
+  if (!thread || thread.id !== job.thread_id || !thread.cwd || !withinProjectOrWorktree(job.settings.project, fs.realpathSync(thread.cwd))) throw new Error('Title target is outside this registered project');
   if (thread.name && thread.name !== name && thread.name !== job.chat_title?.name) return { status: 'preserved', name: thread.name, thread_id: job.thread_id, reason: 'Existing user title is preserved' };
   if (thread.name !== name) await metadataCall(job.settings, 'thread/name/set', { threadId: job.thread_id, name });
   return { status: 'set', name, thread_id: job.thread_id };
@@ -660,7 +712,7 @@ class Broker {
     if (input.model !== undefined) selectedModel(input.model, this.settings.model_aliases);
     if (input.review_only !== undefined && typeof input.review_only !== 'boolean') throw new Error('review_only must be boolean');
     const cwd = fs.realpathSync(input.cwd || this.settings.project);
-    if (!fs.statSync(cwd).isDirectory() || !inside(this.settings.project, cwd)) throw new Error('cwd is outside the configured project');
+    if (!fs.statSync(cwd).isDirectory() || !withinProjectOrWorktree(this.settings.project, cwd)) throw new Error('cwd is outside the configured project');
     const sandbox = executionSandbox(input, this.settings);
     let parent;
     if (input.parent_job_id) {
@@ -1082,7 +1134,7 @@ class Broker {
         if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(input.session_id)) throw new Error('Invalid Codex session_id; use codex_sessions');
         const reply = await this.metadataCall(this.settings, 'thread/read', { threadId: input.session_id, includeTurns: false });
         const thread = reply.thread;
-        if (!thread || thread.id !== input.session_id || !thread.cwd || !inside(this.settings.project, fs.realpathSync(thread.cwd))) throw new Error('Selected native session is outside the configured project');
+        if (!thread || thread.id !== input.session_id || !thread.cwd || !withinProjectOrWorktree(this.settings.project, fs.realpathSync(thread.cwd))) throw new Error('Selected native session is outside the configured project');
         if (thread.status?.type === 'active') throw new Error('Selected native session is active; do not start a concurrent turn');
         resumption = thread;
         session = { cwd: fs.realpathSync(thread.cwd), sandbox: input.sandbox || 'danger-full-access' };
@@ -1749,7 +1801,7 @@ function serve(settings = config()) {
   lines.on('close', () => { setImmediate(() => { for (const controller of requests.values()) controller.abort(); }); });
 }
 
-module.exports = { recordEvidence, recordBackgroundEvidence, restoreExecutionEvidence, contextReview, liveReviewSettings, reviewRoute, reviewVersion, reviewOutcome, executionSandbox, finalHandoff, executionBlock, taskTitle, syncTaskTitle, latestProgress, chatAccess, toolResponse, nativeMetadata, worker, capacityRetryAt, isCapacity, capacityMessage, Broker, config, dispatch, tools, inside, read, save, readFromOffset, terminal, childEnvironment, notificationEvents, publishNotification, notificationSummary, commandPhase, alive, takeFileClaim };
+module.exports = { recordEvidence, recordBackgroundEvidence, restoreExecutionEvidence, contextReview, liveReviewSettings, reviewRoute, reviewVersion, reviewOutcome, executionSandbox, finalHandoff, executionBlock, taskTitle, syncTaskTitle, latestProgress, chatAccess, toolResponse, nativeMetadata, worker, capacityRetryAt, isCapacity, capacityMessage, Broker, config, dispatch, tools, inside, resolveLinkedWorktree, withinProjectOrWorktree, read, save, readFromOffset, terminal, childEnvironment, notificationEvents, publishNotification, notificationSummary, commandPhase, alive, takeFileClaim };
 if (require.main === module) {
   if (process.argv[2] === '--worker') worker(process.argv[3]).catch(error => {
     try { fs.writeFileSync(path.join(path.dirname(process.argv[3]), 'worker-error.txt'), `${error.stack}\n`, 'utf8'); } catch {}
