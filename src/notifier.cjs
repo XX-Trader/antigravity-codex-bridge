@@ -18,6 +18,10 @@ function postToolHook(payload, project, options) {
   const projects = typeof project === 'string' ? [{ project: fs.realpathSync(project) }] : project;
   return require('./router.cjs').postToolHook(payload, projects, options);
 }
+function stopHook(payload, project, options) {
+  const projects = typeof project === 'string' ? [{ project: fs.realpathSync(project) }] : project;
+  return require('./router.cjs').stopHook(payload, projects, options);
+}
 
 function agentCall(executable, args) {
   return new Promise((resolve, reject) => {
@@ -202,14 +206,14 @@ function eventMessage(job, event) {
   const restrictedWork = event.kind === 'terminal' && job.execution_constraints?.length;
   const refusal = event.kind === 'terminal' && handoff?.requires_user_decision;
   const review = event.kind === 'terminal' && !refusal && ['review_revise', 'review_needs_evidence'].includes(handoff?.kind);
-  const reviewControl = review ? `\n【方案需修订或补证，受影响操作未继续】先反馈具体原因、证据和未完成范围。能在原用户授权内自行纠正的技术问题由 Codex 直接修正并验证；确实缺少无法补齐的证据或没有可行修正时，才在原事项讨论：把缺失证据或待澄清点写入 prompt，续接原 topic/session，由 Codex 结合上下文自行核查；可带 review_followup.review_job_id=${job.job_id} 和 response 逐项回应。仅审核模式或没有真实审核上下文时仍独立审核；不得把你的同意当成方案通过。能自行查明的事实先补证，不能编造用户原文。改变用户目标、约束、验收或授权时才交用户决定；已有用户决定门禁仍保留。执行中的新证据推翻假设时暂停受影响操作，修订后沿原会话自行核查，已完成工作不重做。` : '';
+  const reviewControl = review ? `\n【方案需修订或补证，受影响操作未继续】先反馈具体原因、证据和未完成范围。能在原用户授权内自行纠正的技术问题由 Codex 直接修正并验证；确实缺少无法补齐的证据或没有可行修正时，才在原事项讨论：把缺失证据或待澄清点写入 prompt，续接原 topic/session，由 Codex 结合上下文自行核查；可带 review_followup.review_job_id=${job.job_id} 和 response 逐项回应。若下一步无需用户拍板（如只读补证、技术修复或续接 Codex），必须在输出反馈的同一轮响应里同步发起工具调用，严禁只发“现在开始执行……”的纯文本就结束本轮。仅审核模式或没有真实审核上下文时仍独立审核；不得把你的同意当成方案通过。能自行查明的事实先补证，不能编造用户原文。改变用户目标、约束、验收或授权时才交用户决定；已有用户决定门禁仍保留。执行中的新证据推翻假设时暂停受影响操作，修订后沿原会话自行核查，已完成工作不重做。` : '';
   const choice = event.kind === 'terminal' && !refusal && !execution && ['needs_input', 'blocked'].includes(event.status)
     ? `\n【需要判断/用户选择】${handoff?.question || handoff?.text || '请领取原回执查看具体问题。'}${handoff?.options?.length ? '\n选项：' + handoff.options.map((v, i) => `${i + 1}. ${v}`).join('\n') : ''}${handoff?.recommendation ? '\nCodex建议（不是用户授权）：' + handoff.recommendation : ''}\n只有已有明确授权能解决时才能继续；涉及用户偏好、范围、权限或不可逆选择须向用户原样展示问题/选项，等待回答。不得默认选推荐项。用户回答后用原 topic_id/session_id 续接一次，不重开事项。` : '';
   const background = event.kind === 'terminal' && (event.execution_state || job.execution_state) === 'background_unconfirmed'
     ? `\n【后台执行尚未确认结束】Codex对话轮次已结束，但后台命令的退出结果未确认，测试/业务验收仍待完成。${JSON.stringify(event.background_commands || job.background_commands || [])} ${handoff?.kind === 'background_running' ? handoff.text : ''}请先判断等待、核查原命令还是需要用户决定；不能把CLI退出0当成测试通过，不重跑仍可能活动的命令。` : '';
   const refusalControl = refusal ? `\n【方案被执行端拒绝，必须反馈用户】分别说明原计划、Codex拒绝理由、影响及你的建议；默认不用代码、文件名或底层日志解释，原回执保留为详情。不得掩盖拒绝、替用户批准、静默改方案或报告已解决。${handoff.blocker_type === 'human_takeover' ? '自动循环已达上限：必须先回答现在失败的原因是什么、如何解决最合适；区分已核实根因与假设，给出证据、剩余验收和建议，再展示完整问题与选项。不得自行清零或续跑。' : ''}先等待用户决定，再用原 topic_id/session_id、plan_decision.refusal_job_id=${job.job_id} 和逐字 user_followup 续接。桥接器只记录调用方转交的答复，不独立认证用户身份或批准。` : '';
   const problem = event.kind === 'terminal' && (execution || refusal || review || ['failed', 'timed_out', 'cancelled', 'needs_input', 'blocked'].includes(event.status));
-  const feedbackFirst = problem ? '\n【先反馈，再排查】领取一次原回执后，本次回复先向用户说明具体问题、原始错误短摘、已完成与受影响部分、受阻动作是否暂停及下一步；再安排诊断或不受阻工作。不能为了继续调查、等待另一任务或压缩摘要而不反馈。原因未核实就明说，accepted不是用户已看到的证据；不自动重发结果不明的通知。普通可自行修复的过程错误、网络重连和本地15秒补查不逐次通知。' : '';
+  const feedbackFirst = problem ? '\n【先反馈，再排查】领取一次原回执后，在本次回复中向用户说明具体问题、原始错误短摘、已完成与受影响部分、受阻动作是否暂停及下一步；若下一步无需用户决定（如只读补证、技术修复或继续不受阻工作），必须在同一轮响应内同步发出实际工具调用，禁止只输出“现在开始……”的纯文本就结束回合；仅当确实需要用户拍板时才以纯文本结束并明示“当前已暂停，等待你的决定”。不能为了继续调查、等待另一任务或压缩摘要而不反馈。原因未核实就明说，accepted不是用户已看到的证据；不自动重发结果不明的通知。普通可自行修复的过程错误、网络重连和本地15秒补查不逐次通知。' : '';
   const executionControl = execution ? `\n【执行策略受阻，不是方案被否定】原方案和已完成结果保留，不要求用户重选已确认方案。已知事实与未知原因分开；来源=${execution.source}，原因核实状态=${execution.cause_status}，原始拒绝=${execution.reason}，已知=${JSON.stringify(execution.known_facts)}，未知=${JSON.stringify(execution.unknowns)}。只领取一次原回执，不凭完整访问或错误文字推断根因；不自动重试、换壳/拆命令/改入口/改权限规则规避。可明确声明 execution_followup，引用全部未解决 blocked_job_ids，以 diagnose 做只读核查或 continue_unblocked 仅做不依赖受阻动作的工作；这些不能清除原拒绝。恢复原动作必须先完成正常授权或策略修复，resume_after_resolution 仅记录其证据，不是权限授予；平台仍拒绝就继续保留受阻。向用户只说明什么受阻、已知/未知、影响哪些验收，详情展开，不用技术选项反复打扰。` : '';
   const label = handoff?.blocker_type === 'human_takeover' ? '自动循环已暂停，等待人工决定' : execution ? '执行策略受阻' : refusal ? '方案被执行端拒绝' : review ? (handoff.kind === 'review_revise' ? '方案需要修订' : '审核证据不足') : restrictedWork ? '本轮结束，原操作仍受阻' : ['needs_input', 'blocked'].includes(event.status) ? '需要判断' : ['failed', 'timed_out', 'cancelled'].includes(event.status) ? '执行未完成' : '执行结果';
   const content = execution
@@ -709,9 +713,9 @@ function startQuotaSyncLoop(broker, options = {}) {
   timer.unref?.();
   return { close, tick };
 }
-module.exports = { originHook, contextHook, postToolHook, deliver, watch, startQuotaSyncLoop, notifyAgyHealthIfNeeded, notifyAgyQuotaUsageIfNeeded, nativeSend, agentCall, recordedReceipt, createReceiptCache, createJobIndex, claimHost, eventMessage, notificationPolicy, notificationHeading, auditNotifications };
+module.exports = { originHook, contextHook, postToolHook, stopHook, deliver, watch, startQuotaSyncLoop, notifyAgyHealthIfNeeded, notifyAgyQuotaUsageIfNeeded, nativeSend, agentCall, recordedReceipt, createReceiptCache, createJobIndex, claimHost, eventMessage, notificationPolicy, notificationHeading, auditNotifications };
 if (require.main === module) {
-  if (['--origin-hook', '--context-hook', '--post-tool-hook'].includes(process.argv[2])) {
+  if (['--origin-hook', '--context-hook', '--post-tool-hook', '--stop-hook'].includes(process.argv[2])) {
     const mode = process.argv[2];
     const failOpen = mode !== '--origin-hook';
     let input = '';
@@ -724,7 +728,7 @@ if (require.main === module) {
           const settings = config({ ...process.env, ...entry.env }); project = settings.projects || [settings];
         }
         const payload = input.trim() ? JSON.parse(input) : {};
-        const reply = mode === '--context-hook' ? contextHook(payload, project) : mode === '--post-tool-hook' ? postToolHook(payload, project) : originHook(payload, project);
+        const reply = mode === '--context-hook' ? contextHook(payload, project) : mode === '--post-tool-hook' ? postToolHook(payload, project) : mode === '--stop-hook' ? stopHook(payload, project) : originHook(payload, project);
         process.stdout.write(JSON.stringify(reply) + '\n');
       }
       catch (error) {

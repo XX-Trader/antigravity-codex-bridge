@@ -24,9 +24,12 @@ test('quote-free hook survives normal argv escaping, raw CMD and shell transport
     const command = hooks['codex-executor-origin'].PreToolUse[0].hooks[0].command;
     const postCommand = hooks['codex-executor-origin'].PostToolUse[0].hooks[0].command;
     const contextCommand = hooks['codex-executor-origin'].SessionStart[0].command;
+    const stopCommand = hooks['codex-executor-origin'].Stop[0].command;
     assert.doesNotMatch(command, /["']/); assert.doesNotMatch(command, /-NodeEntry|^&|^call /);
     assert.doesNotMatch(postCommand, /["']/); assert.doesNotMatch(postCommand, /-NodeEntry|^&|^call /);
     assert.doesNotMatch(contextCommand, /["']/); assert.doesNotMatch(contextCommand, /-NodeEntry|^&|^call /);
+    assert.doesNotMatch(stopCommand, /["']/); assert.doesNotMatch(stopCommand, /-NodeEntry|^&|^call /);
+    assert.match(stopCommand, /-StopHook/);
     assert.equal(hooks['codex-executor-origin'].PreInvocation[0].command, contextCommand);
     assert.ok(plan.entry.enabledTools.includes('codex_quota'));
     assert.equal(plan.entry.command, process.execPath);

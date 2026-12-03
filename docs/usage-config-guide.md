@@ -259,6 +259,7 @@ pwsh -NoProfile -File scripts/Mode.ps1 pool-run --pool claude --cwd 'C:/work/my-
   "agy_probe_home": "D:\\BridgeData\\cache\\agy-probe-home",
   "apply_to_unregistered_projects": true,
   "cache_ttl_seconds": 300,
+  "policy_reload_interval_seconds": 1200,
   "cooldowns": {
     "codex": null,
     "agy": null
@@ -267,7 +268,8 @@ pwsh -NoProfile -File scripts/Mode.ps1 pool-run --pool claude --cwd 'C:/work/my-
 ```
 
 #### 双引擎均衡关键规则速览
-- **Codex 线性曲线**：按 `plan_days = 5` 天匀速跑满 100%（每天约 20% 进度；刚重置不久进度较低是正常现象），并作为 AGY 触线时的兜底引擎。
+- **Codex 线性曲线**：按本机 `routing-policy.json` 中的 `pacing.plan_days`（仓库默认 `5` 天，可随实际周期按需通过 `Mode.ps1 params set --key pacing.plan_days --value N` 调整；运行时自动读取并在纯内存中重算缓存）匀速跑满 100%，并作为 AGY 触线时的兜底引擎。
+- **策略文件低 IO 热加载**：常驻进程（MCP / Sidecar）默认按 `policy_reload_interval_seconds = 1200`（20 分钟）节流检查策略文件——间隔内零磁盘 IO，到期先做 `stat` 比对 `mtimeMs`/`size`，文件未变绝不重读解析；显式执行 `Mode.ps1 status --refresh` 可立即强制重读。
 - **AGY 线性曲线与提醒/拦截边界**：
   - 7 天目标上限 **90%**，平时预留 **10%** 应急缓冲；距周重置 $\le 6$ 小时自动解锁剩余 10%；
   - 当 AGY 周用量超前线性目标 **$>10\%$** 时，仅发送**非阻塞提醒**（不拦截），同时 `auto` 路由会自动倾向把新事项派往更落后的 Codex；

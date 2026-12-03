@@ -2019,6 +2019,7 @@ test('normalized parameter catalog, config/bridge-params.default.json alignment,
   // 1. Repo default parameter file stays 100% aligned with param-catalog.cjs
   const repoDefault = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'config', 'bridge-params.default.json'), 'utf8'));
   assert.deepEqual(repoDefault, buildDefaultTemplate());
+  assert.equal(repoDefault.policy_reload_interval_seconds, 1200);
   assert.equal(repoDefault.agy_pacing.buffer_unlock_window_hours, 12);
   assert.equal(repoDefault.agy_pacing.emergency_downgrade_enabled, false);
   assert.equal(repoDefault.agy_probe.slow_oauth_grace_ms, 25000);
@@ -2049,4 +2050,184 @@ test('normalized parameter catalog, config/bridge-params.default.json alignment,
   const exp = JSON.parse(await runModeCli(['params', 'export', '--out', outTemplate, '--policy', f.policyPath]));
   assert.equal(exp.state, 'exported');
   assert.deepEqual(JSON.parse(fs.readFileSync(outTemplate, 'utf8')), buildDefaultTemplate());
+});
+
+test('loadRoutingPolicy caches in memory for 20 minutes without IO and skips readFileSync when file is unchanged', t => {
+  const { clearRoutingPolicyCache } = require('../src/routing-policy.cjs');
+  const f = fixture(t);
+  clearRoutingPolicyCache(f.policyPath);
+
+  const t0 = Date.now();
+  saveRoutingPolicy(f.policyPath, { ...defaultPolicy(), pacing: { ...defaultPolicy().pacing, plan_days: 5 } }, { nowMs: t0 });
+  clearRoutingPolicyCache(f.policyPath);
+
+  let statCalls = 0;
+  let readCalls = 0;
+  const countingFs = {
+    statSync: (...args) => { statCalls += 1; return fs.statSync(...args); },
+    readFileSync: (...args) => { readCalls += 1; return fs.readFileSync(...args); }
+  };
+
+  // 1. Cold load: 1 stat + 1 read
+  const p1 = loadRoutingPolicy(f.policyPath, { nowMs: t0, fs: countingFs });
+  assert.equal(p1.source, 'file');
+  assert.equal(p1.pacing.plan_days, 5);
+  assert.equal(p1.policy_reload_interval_seconds, 1200);
+  assert.equal(statCalls, 1);
+  assert.equal(readCalls, 1);
+
+  // Mutating returned object must NOT pollute the in-process cache
+  p1.pacing.plan_days = 99;
+
+  // 2. Within 20-minute interval (19m59s later): ZERO statSync and ZERO readFileSync
+  const p2 = loadRoutingPolicy(f.policyPath, { nowMs: t0 + (1200 - 1) * 1000, fs: countingFs });
+  assert.equal(p2.pacing.plan_days, 5);
+  assert.equal(statCalls, 1);
+  assert.equal(readCalls, 1);
+
+  // 3. After 20 minutes with unchanged file: 1 lightweight statSync, still ZERO extra readFileSync
+  const p3 = loadRoutingPolicy(f.policyPath, { nowMs: t0 + 1200 * 1000, fs: countingFs });
+  assert.equal(p3.pacing.plan_days, 5);
+  assert.equal(statCalls, 2);
+  assert.equal(readCalls, 1);
+
+  // 4. Subsequent call within the new 20-minute window: ZERO statSync / ZERO readFileSync again
+  const p4 = loadRoutingPolicy(f.policyPath, { nowMs: t0 + 1800 * 1000, fs: countingFs });
+  assert.equal(p4.pacing.plan_days, 5);
+  assert.equal(statCalls, 2);
+  assert.equal(readCalls, 1);
+
+  // 5. External edit on disk: still ignored during throttle window, then picked up once 20m elapses
+  const externalRaw = JSON.parse(fs.readFileSync(f.policyPath, 'utf8'));
+  externalRaw.pacing.plan_days = 1;
+  externalRaw.updated_at = new Date(t0 + 1900 * 1000).toISOString();
+  fs.writeFileSync(f.policyPath, JSON.stringify(externalRaw, null, 2) + '\n', 'utf8');
+  const bumpedSec = Math.floor((t0 + 2500 * 1000) / 1000);
+  fs.utimesSync(f.policyPath, bumpedSec, bumpedSec);
+
+  const pBeforeWindow = loadRoutingPolicy(f.policyPath, { nowMs: t0 + 2399 * 1000, fs: countingFs });
+  assert.equal(pBeforeWindow.pacing.plan_days, 5);
+  assert.equal(statCalls, 2);
+  assert.equal(readCalls, 1);
+
+  const pAfterWindow = loadRoutingPolicy(f.policyPath, { nowMs: t0 + 2400 * 1000, fs: countingFs });
+  assert.equal(pAfterWindow.pacing.plan_days, 1);
+  assert.equal(statCalls, 3);
+  assert.equal(readCalls, 2);
+
+  // 6. forceReload bypasses the 20-minute throttle immediately
+  externalRaw.pacing.plan_days = 3;
+  fs.writeFileSync(f.policyPath, JSON.stringify(externalRaw, null, 2) + '\n', 'utf8');
+  const pForced = loadRoutingPolicy(f.policyPath, { nowMs: t0 + 2405 * 1000, forceReload: true, fs: countingFs });
+  assert.equal(pForced.pacing.plan_days, 3);
+  assert.equal(statCalls, 4);
+  assert.equal(readCalls, 3);
+
+  // 7. Same-process saveRoutingPolicy immediately updates cache so next load takes 0 IO
+  saveRoutingPolicy(f.policyPath, { ...pForced, pacing: { ...pForced.pacing, plan_days: 2 } }, { nowMs: t0 + 2500 * 1000 });
+  const pAfterSave = loadRoutingPolicy(f.policyPath, { nowMs: t0 + 2501 * 1000, fs: countingFs });
+  assert.equal(pAfterSave.pacing.plan_days, 2);
+  assert.equal(statCalls, 4);
+  assert.equal(readCalls, 3);
+
+  // 8. Deleted file falls back to default once check interval elapses
+  fs.unlinkSync(f.policyPath);
+  const pDeleted = loadRoutingPolicy(f.policyPath, { nowMs: t0 + 3800 * 1000, fs: countingFs });
+  assert.equal(pDeleted.source, 'default');
+  assert.equal(pDeleted.pacing.plan_days, 5);
+  assert.equal(statCalls, 5);
+  assert.equal(readCalls, 3);
+});
+
+test('cached codex_pacing recomputes purely in memory when pacing.plan_days changes without re-probing', async t => {
+  const { recomputeCodexPacing, resolveSharedQuotaSnapshot } = require('../src/routing-policy.cjs');
+  const f = fixture(t);
+  const now = Date.now();
+  const HOUR_MS = 3600000;
+
+  // 7-day window (168h), 156h remaining => 12h elapsed. Used = 15%.
+  // Under plan_days=5 (120h): target = 10%, delta = +5% => balanced.
+  // Under plan_days=1 (24h):  target = 50%, delta = -35% => codex_priority.
+  saveRoutingPolicy(f.policyPath, { ...defaultPolicy(), pacing: { ...defaultPolicy().pacing, plan_days: 5 } }, { nowMs: now });
+
+  let metadataCalls = 0;
+  const mockMetadata = async (_settings, method) => {
+    assert.equal(method, 'account/rateLimits/read');
+    metadataCalls += 1;
+    return {
+      ordinaryUsageAllowed: true,
+      rateLimits: {
+        planType: 'pro',
+        primary: {
+          usedPercent: 15,
+          windowDurationMins: 10080,
+          resetsAt: (now + 156 * HOUR_MS) / 1000
+        }
+      }
+    };
+  };
+
+  const broker = new Broker({ project: f.project, data: f.data, routing_config_file: f.policyPath }, mockMetadata);
+  const q5 = await broker.quota({ nowMs: now, agy_bin: path.join(f.root, 'missing-agy.exe') });
+  assert.equal(metadataCalls, 1);
+  assert.equal(q5.codex_pacing.plan_days, 5);
+  assert.equal(q5.codex_pacing.target_used_percent, 10);
+  assert.equal(q5.codex_pacing.pacing_delta, 5);
+  assert.equal(q5.codex_pacing.band, 'balanced');
+
+  // Switch plan_days to 1 while quota-cache.json is still fresh; Broker.quota & resolveSharedQuotaSnapshot must recompute in memory with 0 new probes
+  saveRoutingPolicy(f.policyPath, { ...defaultPolicy(), pacing: { ...defaultPolicy().pacing, plan_days: 1 } }, { nowMs: now + 1000 });
+  const q1 = await broker.quota({ nowMs: now + 1000, agy_bin: path.join(f.root, 'missing-agy.exe') });
+  assert.equal(metadataCalls, 1, 'cached quota must not trigger a new app-server probe');
+  assert.equal(q1.cached, true);
+  assert.equal(q1.codex_pacing.plan_days, 1);
+  assert.equal(q1.codex_pacing.target_used_percent, 50);
+  assert.equal(q1.codex_pacing.pacing_delta, -35);
+  assert.equal(q1.codex_pacing.band, 'codex_priority');
+  assert.equal(q1.codex_pacing.source, 'app_server');
+
+  const pol1 = resolveProjectPolicy(loadRoutingPolicy(f.policyPath, { nowMs: now + 2000 }), { project: f.project });
+  const snap = resolveSharedQuotaSnapshot({ project: f.project, data: f.data }, pol1, { policyPath: f.policyPath, nowMs: now + 2000 });
+  assert.equal(snap.reused_shared_cache, true);
+  assert.equal(snap.codexPacing.plan_days, 1);
+  assert.equal(snap.codexPacing.band, 'codex_priority');
+
+  // Fractional plan_days (0.5 day = 12h): 12h elapsed => target = 100%, delta = -85%
+  const halfSet = JSON.parse(await runModeCli(['params', 'set', '--key', 'pacing.plan_days', '--value', '0.5', '--policy', f.policyPath]));
+  assert.equal(halfSet.value, 0.5);
+  await assert.rejects(() => runModeCli(['params', 'set', '--key', 'pacing.plan_days', '--value', '0.05', '--policy', f.policyPath]), />= 0\.1/);
+  const qHalf = await broker.quota({ nowMs: now + 3000, agy_bin: path.join(f.root, 'missing-agy.exe') });
+  assert.equal(metadataCalls, 1);
+  assert.equal(qHalf.codex_pacing.plan_days, 0.5);
+  assert.equal(qHalf.codex_pacing.target_used_percent, 100);
+  assert.equal(qHalf.codex_pacing.pacing_delta, -85);
+  assert.equal(qHalf.codex_pacing.band, 'codex_priority');
+
+  // Edge cases: unactivated 0% window and passed reset rollover
+  const unactivated = recomputeCodexPacing({
+    available: true,
+    window_active: false,
+    used_percent: 0,
+    window_minutes: 10080,
+    resets_at: null,
+    hard_limited: false,
+    source: 'app_server'
+  }, { plan_days: 1 }, now);
+  assert.equal(unactivated.window_active, false);
+  assert.equal(unactivated.used_percent, 0);
+  assert.equal(unactivated.plan_days, 1);
+
+  const rolledOver = recomputeCodexPacing({
+    available: true,
+    window_active: true,
+    used_percent: 88,
+    window_minutes: 10080,
+    resets_at: new Date(now - 60000).toISOString(),
+    hard_limited: false,
+    ordinary_usage_allowed: true,
+    source: 'app_server'
+  }, { plan_days: 1 }, now);
+  assert.equal(rolledOver.window_active, false);
+  assert.equal(rolledOver.used_percent, 0);
+  assert.equal(rolledOver.plan_days, 1);
 });

@@ -4,6 +4,7 @@
   "apply_to_unregistered_projects": false,
   "enforce_subagent_low_cost": true,
   "cache_ttl_seconds": 300,
+  "policy_reload_interval_seconds": 1200,
   "agy_quota_hint": "normal",
   "pacing": {
     "plan_days": 5,

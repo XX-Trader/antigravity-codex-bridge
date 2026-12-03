@@ -106,7 +106,7 @@ async function run(argv) {
 
   if (opts.command === 'status') {
     if (!settings) {
-      const policy = loadRoutingPolicy(policyFile);
+      const policy = loadRoutingPolicy(policyFile, { forceReload: opts.refresh === true });
       return JSON.stringify({ policy_path: policyFile, policy }, null, 2);
     }
     const runtime = settings.projects ? new ProjectRouter(settings) : new Broker(settings);
@@ -114,7 +114,7 @@ async function run(argv) {
       ...(opts.project ? { cwd: path.resolve(opts.project) } : {}),
       refresh: opts.refresh === true
     });
-    const policy = loadRoutingPolicy(policyFile);
+    const policy = loadRoutingPolicy(policyFile, { forceReload: opts.refresh === true });
     const projects = (settings.projects || [settings]).map(p => {
       const eff = resolveProjectPolicy(policy, p);
       return {
@@ -172,7 +172,7 @@ async function run(argv) {
   }
 
   if (opts.command === 'probe-home') {
-    const current = loadRoutingPolicy(policyFile);
+    const current = loadRoutingPolicy(policyFile, { forceReload: true });
     if (opts.clear) {
       current.agy_probe_home = null;
       const saved = saveRoutingPolicy(policyFile, current);
@@ -191,7 +191,7 @@ async function run(argv) {
   }
 
   if (opts.command === 'prune-cache') {
-    const current = loadRoutingPolicy(policyFile);
+    const current = loadRoutingPolicy(policyFile, { forceReload: true });
     const dataRoots = [];
     if (opts['data-root']) {
       dataRoots.push(path.resolve(opts['data-root']));
@@ -221,7 +221,7 @@ async function run(argv) {
     return JSON.stringify(report, null, 2);
   }
 
-  const current = loadRoutingPolicy(policyFile);
+  const current = loadRoutingPolicy(policyFile, { forceReload: true });
   if (opts.command === 'set') {
     if (!opts.mode) throw new Error('--mode is required (auto, agy, or codex)');
     const mode = normalizeMode(opts.mode);
@@ -345,7 +345,7 @@ async function run(argv) {
     const p = { ...(current.pacing || {}) };
     if (opts.days !== undefined) {
       const n = Number(opts.days);
-      if (!Number.isFinite(n) || n < 1 || n > 30) throw new Error('--days must be a number in 1..30');
+      if (!Number.isFinite(n) || n < 0.1 || n > 30) throw new Error('--days must be a number in 0.1..30');
       p.plan_days = n;
     }
     if (opts.target !== undefined) {

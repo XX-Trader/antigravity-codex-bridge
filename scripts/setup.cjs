@@ -71,7 +71,7 @@ function buildPlan(options) {
   const found = projects.find(p => same(fs.realpathSync(p.project)) === same(project));
   if (found && same(fs.realpathSync(found.data)) !== same(data)) throw new Error('Project already has a different runtime directory; migrate the complete unit before changing it');
   if (!found) projects.push({ project, data });
-  Object.assign(env, { CODEX_EXECUTOR_PROJECT: env.CODEX_EXECUTOR_PROJECT || project, CODEX_EXECUTOR_DATA: env.CODEX_EXECUTOR_DATA || data, CODEX_EXECUTOR_PROJECTS: JSON.stringify(projects), CODEX_EXECUTOR_ENTRY: codex, CODEX_EXECUTOR_PWSH: pwsh, CODEX_EXECUTOR_REASONING_EFFORT: env.CODEX_EXECUTOR_REASONING_EFFORT || 'medium', CODEX_EXECUTOR_REVIEW_CONFIG: mcp, CODEX_EXECUTOR_BUILD: digest(['server.cjs', 'router.cjs', 'notifier.cjs', 'loop-guard.cjs', 'model-policy.cjs', 'param-catalog.cjs', 'routing-policy.cjs', 'agy-guard.cjs', 'invoke-codex.ps1', 'background.cjs', 'process-query.cjs', 'usage.cjs'].map(n => fs.readFileSync(path.join(root, 'src', n), 'utf8'))) });
+  Object.assign(env, { CODEX_EXECUTOR_PROJECT: env.CODEX_EXECUTOR_PROJECT || project, CODEX_EXECUTOR_DATA: env.CODEX_EXECUTOR_DATA || data, CODEX_EXECUTOR_PROJECTS: JSON.stringify(projects), CODEX_EXECUTOR_ENTRY: codex, CODEX_EXECUTOR_PWSH: pwsh, CODEX_EXECUTOR_REASONING_EFFORT: env.CODEX_EXECUTOR_REASONING_EFFORT || 'medium', CODEX_EXECUTOR_REVIEW_CONFIG: mcp, CODEX_EXECUTOR_BUILD: digest(['server.cjs', 'router.cjs', 'notifier.cjs', 'loop-guard.cjs', 'model-policy.cjs', 'param-catalog.cjs', 'routing-policy.cjs', 'agy-guard.cjs', 'stop-guard.cjs', 'invoke-codex.ps1', 'background.cjs', 'process-query.cjs', 'usage.cjs'].map(n => fs.readFileSync(path.join(root, 'src', n), 'utf8'))) });
   if (options.model) env.CODEX_EXECUTOR_MODEL = options.model;
   if (options.aliases) env.CODEX_EXECUTOR_MODEL_ALIASES = options.aliases;
   if (options.tier && !['default', 'fast'].includes(options.tier)) throw new Error('service tier must be default; fast is disabled');
@@ -89,11 +89,13 @@ function buildPlan(options) {
   const command = barePath(pwsh) + ' -NoProfile -NonInteractive -File ' + barePath(path.join(root, 'src', 'invoke-codex.ps1')) + ' -OriginHook -McpConfigPath ' + barePath(mcp);
   const contextCommand = barePath(pwsh) + ' -NoProfile -NonInteractive -File ' + barePath(path.join(root, 'src', 'invoke-codex.ps1')) + ' -ContextHook -McpConfigPath ' + barePath(mcp);
   const postToolCommand = barePath(pwsh) + ' -NoProfile -NonInteractive -File ' + barePath(path.join(root, 'src', 'invoke-codex.ps1')) + ' -PostToolHook -McpConfigPath ' + barePath(mcp);
+  const stopCommand = barePath(pwsh) + ' -NoProfile -NonInteractive -File ' + barePath(path.join(root, 'src', 'invoke-codex.ps1')) + ' -StopHook -McpConfigPath ' + barePath(mcp);
   change(hooksFile, ['codex-executor-origin'], {
     PreToolUse: [{ matcher: hookMatcher, hooks: [{ type: 'command', command, timeout: 30 }] }],
     PostToolUse: [{ matcher: hookMatcher, hooks: [{ type: 'command', command: postToolCommand, timeout: 30 }] }],
     SessionStart: [{ type: 'command', command: contextCommand, timeout: 30 }],
-    PreInvocation: [{ type: 'command', command: contextCommand, timeout: 30 }]
+    PreInvocation: [{ type: 'command', command: contextCommand, timeout: 30 }],
+    Stop: [{ type: 'command', command: stopCommand, timeout: 30 }]
   });
   const sidecarFile = target(path.join(configDir, 'sidecars', key, 'sidecar.json'));
   const oldSidecar = document(sidecarFile);

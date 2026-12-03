@@ -23,6 +23,7 @@ const {
   recordToolOutcome,
   readGuardQuotaCooldown
 } = require('./agy-guard.cjs');
+const { evaluateStopGuard } = require('./stop-guard.cjs');
 
 const real = p => fs.realpathSync(p);
 const same = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
@@ -57,7 +58,7 @@ function resolveUnregisteredContext(workspaces, projects, options = {}) {
   if (isBridgeSelfWorkspace(workspaces, options)) return null;
   const anchor = projects?.[0] || null;
   const policyPath = options.policyPath || defaultPolicyPath(anchor);
-  const rawPolicy = options.policy || loadRoutingPolicy(policyPath, { defaultMode: options.defaultMode || 'auto' });
+  const rawPolicy = options.policy || loadRoutingPolicy(policyPath, { defaultMode: options.defaultMode || 'auto', nowMs: options.nowMs });
   if (!rawPolicy?.apply_to_unregistered_projects) return null;
   let projectRoot;
   try { projectRoot = real(workspaces[0]); } catch { projectRoot = path.resolve(workspaces[0]); }
@@ -75,7 +76,7 @@ function resolveUnregisteredContext(workspaces, projects, options = {}) {
 function effectiveScopePolicy(scopes, options = {}) {
   const first = scopes[0];
   const policyPath = options.policyPath || defaultPolicyPath(first);
-  const policy = options.policy || loadRoutingPolicy(policyPath, { defaultMode: options.defaultMode || 'auto' });
+  const policy = options.policy || loadRoutingPolicy(policyPath, { defaultMode: options.defaultMode || 'auto', nowMs: options.nowMs });
   const resolved = scopes.map(scope => ({ scope, policy: resolveProjectPolicy(policy, scope) }));
   // If any matched workspace is locked to codex-only, keep the stricter lock.
   const locked = resolved.find(item => item.policy.mode === 'codex');
@@ -329,6 +330,20 @@ function postToolHook(payload, projects, options = {}) {
   return {};
 }
 
+function stopHook(payload, projects, options = {}) {
+  const workspaces = payload?.workspacePaths || [];
+  const scopes = scopesFor(workspaces, projects);
+  const unregisteredCtx = !scopes.length ? resolveUnregisteredContext(workspaces, projects, options) : null;
+  if (!scopes.length && !unregisteredCtx) return {};
+  const { policyPath, selected } = scopes.length ? effectiveScopePolicy(scopes, options) : unregisteredCtx;
+  const activeScopes = scopes.length ? scopes : [selected.scope];
+  return evaluateStopGuard(payload, activeScopes, selected.policy, {
+    ...options,
+    policyPath,
+    guardStateFile: options.guardStateFile || defaultGuardStatePath(policyPath, selected.scope)
+  });
+}
+
 class ProjectRouter {
   constructor(settings) {
     this.settings = settings;
@@ -383,4 +398,4 @@ class ProjectRouter {
   }
 }
 
-module.exports = { ProjectRouter, bindOrigin, contextHook, postToolHook, hookMatcher };
+module.exports = { ProjectRouter, bindOrigin, contextHook, postToolHook, stopHook, hookMatcher };

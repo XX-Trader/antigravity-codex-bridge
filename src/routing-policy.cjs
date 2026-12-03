@@ -119,6 +119,7 @@ function defaultPolicy() {
     agy_probe_home: null,
     apply_to_unregistered_projects: false,
     cache_ttl_seconds: 300,
+    policy_reload_interval_seconds: 1200,
     cooldowns: { codex: null, agy: null },
     updated_at: null
   };
@@ -160,7 +161,7 @@ function parsePolicy(raw) {
   if (raw.pacing && typeof raw.pacing === 'object' && !Array.isArray(raw.pacing)) {
     const p = { ...base.pacing };
     if (raw.pacing.plan_days === null) p.plan_days = null;
-    else if (typeof raw.pacing.plan_days === 'number' && Number.isFinite(raw.pacing.plan_days) && raw.pacing.plan_days >= 1 && raw.pacing.plan_days <= 30) {
+    else if (typeof raw.pacing.plan_days === 'number' && Number.isFinite(raw.pacing.plan_days) && raw.pacing.plan_days >= 0.1 && raw.pacing.plan_days <= 30) {
       p.plan_days = round2(raw.pacing.plan_days);
     }
     for (const [k, min, max] of [
@@ -318,6 +319,9 @@ function parsePolicy(raw) {
   if (typeof raw.cache_ttl_seconds === 'number' && Number.isFinite(raw.cache_ttl_seconds) && raw.cache_ttl_seconds >= 0 && raw.cache_ttl_seconds <= 3600) {
     policy.cache_ttl_seconds = Math.floor(raw.cache_ttl_seconds);
   }
+  if (typeof raw.policy_reload_interval_seconds === 'number' && Number.isFinite(raw.policy_reload_interval_seconds) && raw.policy_reload_interval_seconds >= 0 && raw.policy_reload_interval_seconds <= 3600) {
+    policy.policy_reload_interval_seconds = Math.floor(raw.policy_reload_interval_seconds);
+  }
   if (raw.agy_probe && typeof raw.agy_probe === 'object' && !Array.isArray(raw.agy_probe)) {
     const pr = { ...base.agy_probe, retry_delays_ms: [...base.agy_probe.retry_delays_ms] };
     for (const [k, min, max, isInt] of [
@@ -443,24 +447,133 @@ function saveAtomic(file, value) {
   }
 }
 
+const POLICY_CACHE = new Map();
+
+function policyCacheKey(policyPath) {
+  const resolved = path.resolve(policyPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function clearRoutingPolicyCache(policyPath = null) {
+  if (!policyPath) {
+    POLICY_CACHE.clear();
+    return;
+  }
+  POLICY_CACHE.delete(policyCacheKey(policyPath));
+}
+
+function materializeCachedPolicy(entry, policyPath, fallbackMode) {
+  const cloned = structuredClone(entry.policy);
+  if (entry.source !== 'file') cloned.default_mode = fallbackMode;
+  return {
+    ...cloned,
+    source: entry.source,
+    path: policyPath,
+    ...(entry.load_error ? { load_error: entry.load_error } : {})
+  };
+}
+
 function loadRoutingPolicy(policyPath, options = {}) {
   const fallbackMode = options.defaultMode ? normalizeMode(options.defaultMode) : 'auto';
-  if (!policyPath || !fs.existsSync(policyPath)) {
-    return { ...defaultPolicy(), default_mode: fallbackMode, source: 'default', path: policyPath || null };
+  if (!policyPath) {
+    return { ...defaultPolicy(), default_mode: fallbackMode, source: 'default', path: null };
+  }
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const forceReload = options.forceReload === true;
+  const fsImpl = options.fs || fs;
+  const key = policyCacheKey(policyPath);
+  const cached = !forceReload ? POLICY_CACHE.get(key) : null;
+
+  if (cached) {
+    const rawInterval = options.reloadIntervalSeconds !== undefined
+      ? options.reloadIntervalSeconds
+      : (cached.policy?.policy_reload_interval_seconds ?? 1200);
+    const intervalMs = (typeof rawInterval === 'number' && Number.isFinite(rawInterval) && rawInterval > 0)
+      ? rawInterval * 1000
+      : 0;
+    // Layer 1: within check interval -> zero statSync / zero readFileSync.
+    if (intervalMs > 0 && nowMs >= cached.checkedAtMs && (nowMs - cached.checkedAtMs) < intervalMs) {
+      return materializeCachedPolicy(cached, policyPath, fallbackMode);
+    }
+    // Layer 2: interval elapsed -> lightweight statSync check; skip readFileSync + JSON.parse if unchanged.
+    try {
+      const st = fsImpl.statSync(policyPath);
+      if (cached.source === 'file' && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        cached.checkedAtMs = nowMs;
+        return materializeCachedPolicy(cached, policyPath, fallbackMode);
+      }
+      // File changed or appeared -> read and refresh cache below using already-fetched stat.
+      try {
+        const parsed = parsePolicy(JSON.parse(fsImpl.readFileSync(policyPath, 'utf8')));
+        const nextEntry = { policy: parsed, mtimeMs: st.mtimeMs, size: st.size, checkedAtMs: nowMs, source: 'file', load_error: null };
+        POLICY_CACHE.set(key, nextEntry);
+        return materializeCachedPolicy(nextEntry, policyPath, fallbackMode);
+      } catch (error) {
+        const errEntry = { policy: defaultPolicy(), mtimeMs: st.mtimeMs, size: st.size, checkedAtMs: nowMs, source: 'fallback_after_error', load_error: error.message };
+        POLICY_CACHE.set(key, errEntry);
+        return materializeCachedPolicy(errEntry, policyPath, fallbackMode);
+      }
+    } catch (statErr) {
+      if (statErr && statErr.code === 'ENOENT') {
+        if (cached.source === 'default') {
+          cached.checkedAtMs = nowMs;
+          return materializeCachedPolicy(cached, policyPath, fallbackMode);
+        }
+        const defEntry = { policy: defaultPolicy(), mtimeMs: null, size: null, checkedAtMs: nowMs, source: 'default', load_error: null };
+        POLICY_CACHE.set(key, defEntry);
+        return materializeCachedPolicy(defEntry, policyPath, fallbackMode);
+      }
+      const errEntry = { policy: defaultPolicy(), mtimeMs: null, size: null, checkedAtMs: nowMs, source: 'fallback_after_error', load_error: statErr.message };
+      POLICY_CACHE.set(key, errEntry);
+      return materializeCachedPolicy(errEntry, policyPath, fallbackMode);
+    }
+  }
+
+  // Cold load or forceReload: single statSync + readFileSync if present.
+  let st;
+  try {
+    st = fsImpl.statSync(policyPath);
+  } catch (statErr) {
+    if (statErr && statErr.code === 'ENOENT') {
+      const defEntry = { policy: defaultPolicy(), mtimeMs: null, size: null, checkedAtMs: nowMs, source: 'default', load_error: null };
+      POLICY_CACHE.set(key, defEntry);
+      return materializeCachedPolicy(defEntry, policyPath, fallbackMode);
+    }
+    const errEntry = { policy: defaultPolicy(), mtimeMs: null, size: null, checkedAtMs: nowMs, source: 'fallback_after_error', load_error: statErr.message };
+    POLICY_CACHE.set(key, errEntry);
+    return materializeCachedPolicy(errEntry, policyPath, fallbackMode);
   }
   try {
-    const parsed = parsePolicy(JSON.parse(fs.readFileSync(policyPath, 'utf8')));
-    return { ...parsed, source: 'file', path: policyPath };
+    const parsed = parsePolicy(JSON.parse(fsImpl.readFileSync(policyPath, 'utf8')));
+    const nextEntry = { policy: parsed, mtimeMs: st.mtimeMs, size: st.size, checkedAtMs: nowMs, source: 'file', load_error: null };
+    POLICY_CACHE.set(key, nextEntry);
+    return materializeCachedPolicy(nextEntry, policyPath, fallbackMode);
   } catch (error) {
-    return { ...defaultPolicy(), default_mode: fallbackMode, source: 'fallback_after_error', path: policyPath, load_error: error.message };
+    const errEntry = { policy: defaultPolicy(), mtimeMs: st.mtimeMs, size: st.size, checkedAtMs: nowMs, source: 'fallback_after_error', load_error: error.message };
+    POLICY_CACHE.set(key, errEntry);
+    return materializeCachedPolicy(errEntry, policyPath, fallbackMode);
   }
 }
 
-function saveRoutingPolicy(policyPath, policy) {
+function saveRoutingPolicy(policyPath, policy, options = {}) {
   const normalized = parsePolicy(policy);
-  normalized.updated_at = new Date().toISOString();
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  normalized.updated_at = new Date(nowMs).toISOString();
   saveAtomic(policyPath, normalized);
-  return { ...normalized, source: 'file', path: policyPath };
+  try {
+    const st = fs.statSync(policyPath);
+    POLICY_CACHE.set(policyCacheKey(policyPath), {
+      policy: structuredClone(normalized),
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      checkedAtMs: nowMs,
+      source: 'file',
+      load_error: null
+    });
+  } catch {
+    POLICY_CACHE.delete(policyCacheKey(policyPath));
+  }
+  return { ...structuredClone(normalized), source: 'file', path: policyPath };
 }
 
 function resolveProjectPolicy(policy, projectScope) {
@@ -497,6 +610,7 @@ function resolveProjectPolicy(policy, projectScope) {
     agy_quota_command: base.agy_quota_command,
     agy_probe_home: base.agy_probe_home,
     cache_ttl_seconds: base.cache_ttl_seconds,
+    policy_reload_interval_seconds: base.policy_reload_interval_seconds,
     cooldowns: { ...base.cooldowns }
   };
 }
@@ -615,6 +729,52 @@ function evaluateCodexPacing(rateLimitReply, pacingCfg = DEFAULT_PACING, nowMs =
     } : null,
     reset_credits_available: resetCreditsCount,
     reset_credit_earliest_expiry: nextCreditExpiry ? new Date(nextCreditExpiry * 1000).toISOString() : null
+  };
+}
+
+function recomputeCodexPacing(cachedCodexPacing, pacingCfg = DEFAULT_PACING, nowMs = Date.now()) {
+  if (!cachedCodexPacing || !cachedCodexPacing.available || typeof cachedCodexPacing.used_percent !== 'number' || !Number.isFinite(cachedCodexPacing.used_percent)) {
+    return cachedCodexPacing;
+  }
+  const parsedResetMs = cachedCodexPacing.resets_at ? Date.parse(cachedCodexPacing.resets_at) : NaN;
+  const resetsAtSec = Number.isFinite(parsedResetMs) && parsedResetMs > 0 ? parsedResetMs / 1000 : null;
+  const parsedCreditExpMs = cachedCodexPacing.reset_credit_earliest_expiry ? Date.parse(cachedCodexPacing.reset_credit_earliest_expiry) : NaN;
+  const syntheticReply = {
+    ordinaryUsageAllowed: cachedCodexPacing.ordinary_usage_allowed ?? (cachedCodexPacing.hard_limited ? false : null),
+    rateLimits: {
+      planType: cachedCodexPacing.plan_type ?? null,
+      rateLimitReachedType: cachedCodexPacing.rate_limit_reached_type ?? null,
+      spendControlReached: Boolean(
+        cachedCodexPacing.hard_limited
+        && !cachedCodexPacing.rate_limit_reached_type
+        && cachedCodexPacing.ordinary_usage_allowed !== false
+      ),
+      primary: {
+        usedPercent: cachedCodexPacing.used_percent,
+        windowDurationMins: cachedCodexPacing.window_minutes ?? null,
+        resetsAt: resetsAtSec
+      },
+      credits: cachedCodexPacing.credits ? {
+        hasCredits: Boolean(cachedCodexPacing.credits.has_credits),
+        unlimited: Boolean(cachedCodexPacing.credits.unlimited),
+        balance: cachedCodexPacing.credits.balance ?? null
+      } : null
+    },
+    rateLimitResetCredits: Number(cachedCodexPacing.reset_credits_available || 0) > 0 ? {
+      availableCount: Number(cachedCodexPacing.reset_credits_available),
+      credits: Number.isFinite(parsedCreditExpMs) && parsedCreditExpMs > 0
+        ? [{ expiresAt: parsedCreditExpMs / 1000 }]
+        : []
+    } : null
+  };
+  const next = evaluateCodexPacing(syntheticReply, pacingCfg, nowMs);
+  if (!next.available) return cachedCodexPacing;
+  return {
+    ...next,
+    ...(cachedCodexPacing.source ? { source: cachedCodexPacing.source } : {}),
+    ...(cachedCodexPacing.observed_at ? { observed_at: cachedCodexPacing.observed_at } : {}),
+    ...(cachedCodexPacing.stale !== undefined ? { stale: cachedCodexPacing.stale } : {}),
+    ...(cachedCodexPacing.fallback_after_timeout !== undefined ? { fallback_after_timeout: cachedCodexPacing.fallback_after_timeout } : {})
   };
 }
 
@@ -3071,10 +3231,11 @@ function resolveSharedQuotaSnapshot(scope, projectPolicy, options = {}) {
   const sharedWindowSec = Math.max(projectPolicy?.cache_ttl_seconds || 300, 900);
   const fresh = readQuotaCache(cachePath, sharedWindowSec, nowMs);
 
-  // Fast path across all Antigravity windows: reuse shared quota-cache.json with zero scans/subprocesses.
+  // Fast path across all Antigravity windows: reuse shared quota-cache.json with zero scans/subprocesses,
+  // recomputing codex pacing purely in memory so policy parameter edits apply immediately without extra IO.
   if (fresh && (fresh.codex_pacing?.available || !options.codexSessionsDir) && fresh.agy_usage) {
     return {
-      codexPacing: fresh.codex_pacing || { available: false },
+      codexPacing: recomputeCodexPacing(fresh.codex_pacing || { available: false }, projectPolicy?.pacing, nowMs),
       agyUsage: fresh.agy_usage,
       agyExternal: fresh.agy_external || null,
       agyHealth: fresh.agy_health || null,
@@ -3087,7 +3248,9 @@ function resolveSharedQuotaSnapshot(scope, projectPolicy, options = {}) {
   if (!release) {
     // Another process/window is already refreshing: reuse existing snapshot immediately without duplicate work.
     return {
-      codexPacing: stale?.codex_pacing ? { ...stale.codex_pacing, ...(fresh ? {} : { stale: true }) } : { available: false },
+      codexPacing: stale?.codex_pacing
+        ? { ...recomputeCodexPacing(stale.codex_pacing, projectPolicy?.pacing, nowMs), ...(fresh ? {} : { stale: true }) }
+        : { available: false },
       agyUsage: stale?.agy_usage || { available: false },
       agyExternal: stale?.agy_external || null,
       agyHealth: stale?.agy_health || null,
@@ -3103,7 +3266,7 @@ function resolveSharedQuotaSnapshot(scope, projectPolicy, options = {}) {
     if (shouldPreferRolloutOverStale(fromRollout, rollout?.tsMs, stale?.codex_pacing, staleRefMs)) {
       codexPacing = { ...fromRollout, source: 'codex_rollout_log', observed_at: rollout.observed_at };
     } else if (stale?.codex_pacing?.available) {
-      codexPacing = { ...stale.codex_pacing, source: stale.codex_pacing.source || 'shared_cache' };
+      codexPacing = { ...recomputeCodexPacing(stale.codex_pacing, projectPolicy?.pacing, nowMs), source: stale.codex_pacing.source || 'shared_cache' };
     } else {
       codexPacing = { available: false };
     }
@@ -3319,8 +3482,10 @@ module.exports = {
   takeQuotaRefreshClaim,
   loadRoutingPolicy,
   saveRoutingPolicy,
+  clearRoutingPolicyCache,
   resolveProjectPolicy,
   evaluateCodexPacing,
+  recomputeCodexPacing,
   evaluateAgyPacing,
   evaluateAgyModelPools,
   evaluateAgyUsageAlert,

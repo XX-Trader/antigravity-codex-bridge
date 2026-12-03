@@ -21,6 +21,7 @@ const {
   loadRoutingPolicy,
   resolveProjectPolicy,
   evaluateCodexPacing,
+  recomputeCodexPacing,
   scanAgyTranscriptUsage,
   detectCcSwitchAccountsMtimeMs,
   detectAgyKeyringLastWrittenMsAsync,
@@ -842,15 +843,15 @@ class Broker {
   }
   async quota(input = {}) {
     const nowMs = input.nowMs ?? Date.now();
+    const isRefresh = input.refresh === true;
+    const isBackground = input.background === true;
     const policyPath = defaultPolicyPath(this.settings);
-    const policy = loadRoutingPolicy(policyPath);
+    const policy = loadRoutingPolicy(policyPath, { nowMs, forceReload: isRefresh });
     const guardStateFile = defaultGuardStatePath(policyPath, this.settings);
     const guardCooldown = readGuardQuotaCooldown(guardStateFile, nowMs);
     let projectPolicy = { ...resolveProjectPolicy(policy, this.settings), ...(guardCooldown ? { guard_quota_cooldown: guardCooldown } : {}) };
     const cachePath = defaultQuotaCachePath(policyPath, this.settings);
     const indexPath = defaultTranscriptIndexPath(policyPath, this.settings);
-    const isRefresh = input.refresh === true;
-    const isBackground = input.background === true;
     const fastCcMtimeMs = detectCcSwitchAccountsMtimeMs({ ccSwitchAccountsFile: input.cc_switch_accounts_file });
     const rawCached = (!isRefresh && !isBackground) ? readQuotaCache(cachePath, projectPolicy.cache_ttl_seconds, nowMs) : null;
     const ccChangedVsCache = Boolean(
@@ -866,11 +867,12 @@ class Broker {
 
     if (cached) {
       const active = activeCodexTasks(this.settings);
+      const codexPacing = recomputeCodexPacing(cached.codex_pacing || { available: false }, projectPolicy.pacing, nowMs);
       const route = decideRoute({
         policy,
         projectPolicy,
         projectScope: this.settings,
-        codexPacing: cached.codex_pacing || { available: false },
+        codexPacing,
         agyUsage: cached.agy_usage || { available: false },
         agyExternal: cached.agy_external ?? null,
         agyHealth: cached.agy_health ?? null,
@@ -888,11 +890,12 @@ class Broker {
         const shared = readQuotaCache(cachePath, projectPolicy.cache_ttl_seconds, Date.now()) || readStaleQuotaCache(cachePath, Date.now(), 86400);
         if (shared) {
           const active = activeCodexTasks(this.settings);
+          const codexPacing = recomputeCodexPacing(shared.codex_pacing || { available: false }, projectPolicy.pacing, nowMs);
           const route = decideRoute({
             policy,
             projectPolicy,
             projectScope: this.settings,
-            codexPacing: shared.codex_pacing || { available: false },
+            codexPacing,
             agyUsage: shared.agy_usage || { available: false },
             agyExternal: shared.agy_external ?? null,
             agyHealth: shared.agy_health ?? null,
@@ -930,7 +933,7 @@ class Broker {
       }
 
       if (!codexPacing && isBackground && prev?.codex_pacing?.available && Number.isFinite(prevCodexMs) && (nowMs - prevCodexMs < 15 * 60 * 1000)) {
-        codexPacing = prev.codex_pacing;
+        codexPacing = recomputeCodexPacing(prev.codex_pacing, projectPolicy.pacing, nowMs);
       }
 
       if (!codexPacing) {
@@ -946,7 +949,7 @@ class Broker {
           if (shouldPreferRolloutOverStale(fromRollout, rolloutFallback?.tsMs, stale, prevCodexMs)) {
             codexPacing = { ...fromRollout, source: 'codex_rollout_log', observed_at: rolloutFallback.observed_at, fallback_after_timeout: true };
           } else if (stale?.available) {
-            codexPacing = { ...stale, stale: true, source: 'stale_cache', fallback_after_timeout: true };
+            codexPacing = { ...recomputeCodexPacing(stale, projectPolicy.pacing, nowMs), stale: true, source: 'stale_cache', fallback_after_timeout: true };
           } else {
             codexPacing = { available: false, reason: error.message };
           }

@@ -82,10 +82,11 @@ const PARAM_CATALOG = Object.freeze([
   { key: 'apply_to_unregistered_projects', group: 'routing', type: 'boolean', default: false, unit: '', desc: '是否对未登记 Codex 执行根的项目启用本机 AGY 灵活护栏（桥接仓库自身始终豁免）' },
   { key: 'enforce_subagent_low_cost', group: 'routing', type: 'boolean', default: true, unit: '', desc: '未显式指定子代理档位时是否自动应用低成本默认档' },
   { key: 'cache_ttl_seconds', group: 'routing', type: 'integer', min: 0, max: 3600, default: 300, unit: 's', desc: '共享配额快照缓存有效期（秒）' },
+  { key: 'policy_reload_interval_seconds', group: 'routing', type: 'integer', min: 0, max: 3600, default: 1200, unit: 's', desc: '常驻进程检查 routing-policy.json 文件变更的最小间隔（秒，默认 1200=20 分钟；间隔内零 IO，到期先 stat 校验，文件未变不重读）' },
   { key: 'agy_quota_hint', group: 'routing', type: 'enum', values: ['plenty', 'normal', 'low'], default: 'normal', unit: '', desc: '无官方探针时的 AGY 额度人工水位提示' },
 
   // 2. Codex pacing & concurrency
-  { key: 'pacing.plan_days', group: 'pacing', type: 'number', nullable: true, min: 1, max: 30, default: DEFAULT_PACING.plan_days, unit: 'days', desc: 'Codex 周额度计划消化天数（null 表示按整周 7 天线性）' },
+  { key: 'pacing.plan_days', group: 'pacing', type: 'number', nullable: true, min: 0.1, max: 30, default: DEFAULT_PACING.plan_days, unit: 'days', desc: 'Codex 额度计划消化天数（支持小数如 0.5=12 小时，null 表示按整周 7 天线性）' },
   { key: 'pacing.target_utilization', group: 'pacing', type: 'number', min: 10, max: 100, default: DEFAULT_PACING.target_utilization, unit: '%', desc: 'Codex 周期目标利用率上限（%）' },
   { key: 'pacing.codex_priority_margin', group: 'pacing', type: 'number', min: -50, max: 20, default: DEFAULT_PACING.codex_priority_margin, unit: '%', desc: 'Codex 落后线性目标达到该偏差时优先路由 Codex（%）' },
   { key: 'pacing.balanced_upper_margin', group: 'pacing', type: 'number', min: -10, max: 50, default: DEFAULT_PACING.balanced_upper_margin, unit: '%', desc: 'Codex 超前线性目标超过该偏差时进入超前控速（%）' },
@@ -283,6 +284,7 @@ function buildDefaultTemplate() {
     apply_to_unregistered_projects: false,
     enforce_subagent_low_cost: true,
     cache_ttl_seconds: 300,
+    policy_reload_interval_seconds: 1200,
     agy_quota_hint: 'normal',
     pacing: { ...DEFAULT_PACING },
     agy_pacing: { ...DEFAULT_AGY_PACING },

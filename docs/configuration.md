@@ -284,13 +284,14 @@ Antigravity 切换回读：两个 MCP 入口均引用当前 main 所在的同一
 
 ## 双引擎负载均衡与 AGY 低成本多子代理
 
-桥接默认采用 `auto` 双引擎自动均衡模式（Codex 默认 5 天 100% 等比例消耗预算曲线、AGY 主池与独立模型池默认 7 天 90% 上限并预留 10% 应急缓冲且在距周重置 $\le 6$ 小时内自动解锁剩余 10% 缓冲，同时叠加 5 小时窗口限制、单边 100% 耗尽跨端交接与双边分级兜底），也支持通过本机外部策略文件 `routing-policy.json`（位于默认运行目录的父目录，或由 `CODEX_EXECUTOR_ROUTING_CONFIG` 指定绝对路径，不进入 Git）随时切换为 `agy`（支持 `agy`/`AGY`/`Agy`/`antigravity` 缩写）或 `codex`（严格锁定模式），**无需重启 Antigravity 立即生效**。
+桥接默认采用 `auto` 双引擎自动均衡模式（Codex 按本机 `routing-policy.json` 配置的 `pacing.plan_days`（仓库默认 5 天，运行时自动读取）等比例消耗 100% 预算曲线、AGY 主池与独立模型池默认 7 天 90% 上限并预留 10% 应急缓冲且在距周重置 $\le 6$ 小时内自动解锁剩余 10% 缓冲，同时叠加 5 小时窗口限制、单边 100% 耗尽跨端交接与双边分级兜底），也支持通过本机外部策略文件 `routing-policy.json`（位于默认运行目录的父目录，或由 `CODEX_EXECUTOR_ROUTING_CONFIG` 指定绝对路径，不进入 Git）随时切换为 `agy`（支持 `agy`/`AGY`/`Agy`/`antigravity` 缩写）或 `codex`（严格锁定模式），**无需重启 Antigravity 即可生效**。
 
 ### 跨窗口资源复用与共享额度机制
 
+- **低 IO 策略热加载 + 纯内存 Pacing 重算**：常驻进程（MCP Server 与 Sidecar）通过 `policy_reload_interval_seconds`（默认 `1200` 秒 = 20 分钟）对 `routing-policy.json` 采用双层防 IO 缓存——检查间隔内直接命中内存（0 `stat` / 0 `read`），到期后先执行轻量 `stat` 校验 `mtimeMs` 与 `size`，**文件未变化绝不重读和解析 JSON**（`Mode.ps1 status --refresh` 或同进程写盘立即刷新）。策略加载后，命中 `quota-cache.json` 时会直接在纯内存中按最新 `pacing` 参数重算 `codex_pacing`，无需额外探针或磁盘写 IO。
 - **宿主单例后台同步 + 跨窗口共享快照**：宿主唯一的 `notifier.cjs` Sidecar 守护进程通过 `startQuotaSyncLoop` 每 2 分钟在后台执行一次毫秒级本地增量对账并原子更新全局 `quota-cache.json`（默认共享缓存 TTL 为 `300` 秒，并带 `takeQuotaRefreshClaim` 跨进程单飞锁消除并发惊群）。新开任意数量的 Antigravity 窗口或触发 `SessionStart` / `PreInvocation` / `PreToolUse` 钩子时，**全部直接复用同一份 `quota-cache.json`，不按窗口重复拉起 CLI 子进程或全量扫描会话日志**。
 - **增量会话游标索引（`agy-transcript-index.json`）**：按 `(mtime_ms, size, offset)` 持久化每个 `transcript.jsonl` 的解析游标；未变动的历史会话零字节读取，活跃会话（含 $>2\text{MB}$ 大文件）仅增量读取新增尾部完整行。
-- **Codex 实时配额与 5 天等比例 Pacing**：优先复用本机 `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` 最新 `rate_limits` 记录与共享缓存，仅在无新日志且到期（后台默认 15 分钟）或显式 `refresh=true` 时调用 `codex --no-daemon app-server` 的 `account/rateLimits/read`（超时自动回退会话日志与同周期缓存，绝不用不可用状态覆盖有效配额）。默认按周期前 **`plan_days = 5` 天**（可通过 `Mode.ps1 codex-pacing --days N` 调整）等比例走满 100%（起点 $T_{\text{start}} = T_{\text{reset}} - W_{\text{api}}$，目标线 $P_{\text{target}} = \min(1,\ E / W_{\text{plan}}) \times 100\%$，偏差 $\Delta = U - P_{\text{target}}$），并在高水位时自动收敛 `auto` 模式下的全局 Codex 在途并发上限（`ahead_max_concurrent=3`、$\ge 92\%$ 时 `high_max_concurrent=2`、$\ge 97\%$ 时 `protect_max_concurrent=1`）：
+- **Codex 实时配额与可配置等比例 Pacing**：优先复用本机 `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` 最新 `rate_limits` 记录与共享缓存，仅在无新日志且到期（后台默认 15 分钟）或显式 `refresh=true` 时调用 `codex --no-daemon app-server` 的 `account/rateLimits/read`（超时自动回退会话日志与同周期缓存，绝不用不可用状态覆盖有效配额）。默认按周期前 **`pacing.plan_days`（仓库默认 `5` 天**，可通过 `Mode.ps1 params set --key pacing.plan_days --value N` 或 `Mode.ps1 codex-pacing --days N` 按需调整）等比例走满 100%（起点 $T_{\text{start}} = T_{\text{reset}} - W_{\text{api}}$，目标线 $P_{\text{target}} = \min(1,\ E / W_{\text{plan}}) \times 100\%$，偏差 $\Delta = U - P_{\text{target}}$），并在高水位时自动收敛 `auto` 模式下的全局 Codex 在途并发上限（`ahead_max_concurrent=3`、$\ge 92\%$ 时 `high_max_concurrent=2`、$\ge 97\%$ 时 `protect_max_concurrent=1`）：
   - `codex_priority`（$\Delta \le -3\%$）：未达到等比例消耗线，优先 Codex；
   - `balanced`（$-3\% < \Delta \le +5\%$）：混合分流（Codex 主力/长后台/审核，AGY 低成本多子代理并行只读与中小改）；
   - `agy_priority`（$\Delta > +5\%$ 或 $U \ge 92\%$）：优先 AGY 低成本多子代理，保留 Codex 撑满周期；

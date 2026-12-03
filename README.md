@@ -1,6 +1,6 @@
 # Antigravity Codex Bridge
 
-让 Antigravity（简称 `agy`/`AGY`）与本机 Codex CLI 协同执行任务：默认处于 `auto` 自动均衡模式（Codex 默认按 5 天 100% 等比例消耗，AGY 主池与可选独立模型池默认按 7 天 90% 上限等比例消耗、平时预留 10% 应急缓冲并在距周重置 $\le 6$ 小时内自动解锁剩余 10% 缓冲，同时叠加 5 小时窗口限制守卫；AGY 触及保护线时由 Codex 兜底，单边 100% 硬归零时自动解除粘性锁定跨端交接，双边受限时按软缓冲应急省流或双归零熔断待命），也可随时按项目或全局切换为纯 `codex` 或 `agy` 模式。
+让 Antigravity（简称 `agy`/`AGY`）与本机 Codex CLI 协同执行任务：默认处于 `auto` 自动均衡模式（Codex 按本机 `routing-policy.json` 配置的 `pacing.plan_days`（仓库默认 5 天，运行时自动读取并按需热更新）等比例消耗 100%，AGY 主池与可选独立模型池默认按 7 天 90% 上限等比例消耗、平时预留 10% 应急缓冲并在距周重置 $\le 6$ 小时内自动解锁剩余 10% 缓冲，同时叠加 5 小时窗口限制守卫；AGY 触及保护线时由 Codex 兜底，单边 100% 硬归零时自动解除粘性锁定跨端交接，双边受限时按软缓冲应急省流或双归零熔断待命），也可随时按项目或全局切换为纯 `codex` 或 `agy` 模式。
 
 走 Codex 执行时，Antigravity 理解需求、提出方案并验收，由 Codex 独立只读审核后在同一原生会话执行并支持 Codex 原生 `spawn_agent`；走 AGY 执行时，高配主会话负责思考、架构拆解与逐项验收，把具体检索、编码与测试下沉至低成本多子代理（`invoke_subagent` / `run_workflow`，默认 `simple→flash_lite`、`standard→flash`、`complex→pro`、`expert→inherit`，同模块内通过 `send_message` 长期复用子代理以保持高缓存命中率），并支持为量化策略研究单独配置本机最强思考模型及备用链。锁定 `codex` 模式时，Hook 仍严格拦截 Antigravity 原生执行和子代理。维护本桥接仓库自身时，Antigravity 可以直接修改、测试和上传代码，无需经 MCP 派发；见 [仓库约定](AGENTS.md)。
 
