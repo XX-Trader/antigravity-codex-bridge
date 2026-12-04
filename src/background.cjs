@@ -13,10 +13,25 @@ function observationError(message) {
   if (!/blocked by policy|rejected:|execution policy/i.test(message)) error.code = 'BACKGROUND_OBSERVATION_UNAVAILABLE';
   return error;
 }
-const read = file => {
-  if (fs.statSync(file).size > 65536) throw new Error('Oversized background metadata');
+const MAX_META_BYTES = 65536;
+const MAX_REQUEST_BYTES = 1024 * 1024;
+const MAX_JOB_BYTES = 8 * 1024 * 1024;
+const read = (file, maxBytes = MAX_META_BYTES) => {
+  if (fs.statSync(file).size > maxBytes) throw new Error('Oversized background metadata');
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 };
+function lcsLength(a, b) {
+  const m = a.length, n = b.length;
+  let prev = new Uint16Array(n + 1), curr = new Uint16Array(n + 1);
+  for (let i = 1; i <= m; i++) {
+    const ch = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      curr[j] = ch === b.charCodeAt(j - 1) ? prev[j - 1] + 1 : Math.max(prev[j], curr[j - 1]);
+    }
+    const tmp = prev; prev = curr; curr = tmp; curr.fill(0);
+  }
+  return prev[n];
+}
 const sleepMs = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const write = (file, value, fsApi = fs) => {
   const temp = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -87,7 +102,7 @@ function contained(root, file) {
   return actual;
 }
 function layout(file) {
-  const jobFile = fs.realpathSync(file), job = read(jobFile);
+  const jobFile = fs.realpathSync(file), job = read(jobFile, MAX_JOB_BYTES);
   if (!idPattern.test(job.job_id || '') || job.stage !== 'execute') throw new Error('Background execution requires an execution-stage job');
   const root = path.join(path.dirname(jobFile), 'background');
   fs.mkdirSync(root, { recursive: true });
@@ -122,7 +137,7 @@ async function inspect(file, id, { verifyProcess = true, query } = {}) {
   const launch = read(contained(dir, path.join(dir, 'launch.json')));
   if (launch.job_id !== job.job_id || launch.id !== id || !/^[a-f0-9]{48}$/.test(launch.nonce || '') ||
       !Number.isSafeInteger(launch.pid) || launch.pid <= 0 || !/^\d+$/.test(launch.identity || '')) throw new Error('Invalid owned background registration');
-  const requestFile = contained(dir, path.join(dir, 'request.json')), request = read(requestFile);
+  const requestFile = contained(dir, path.join(dir, 'request.json')), request = read(requestFile, MAX_REQUEST_BYTES);
   if (request.id !== id || request.job_id !== job.job_id || request.nonce !== launch.nonce) throw new Error('Background registration does not match launch request');
   if (launch.child && (!Number.isSafeInteger(launch.child.pid) || launch.child.pid <= 0 || !/^\d+$/.test(launch.child.identity || ''))) throw new Error('Invalid owned child registration');
   let observed = null;
@@ -251,7 +266,7 @@ async function wait(file, id, { timeoutMs, intervalMs = 60000, onCheck = () => {
 }
 async function enqueue(file, requestFile) {
   const { job, root } = layout(file);
-  const request = read(contained(root, requestFile));
+  const request = read(contained(root, requestFile), MAX_REQUEST_BYTES);
   if (!path.isAbsolute(request.executable || '') || !fs.statSync(request.executable).isFile() ||
       !Array.isArray(request.args) || request.args.length > 256 || request.args.some(a => typeof a !== 'string' || a.length > 32768)) throw new Error('Use an existing absolute executable and an argument array');
   // Command cwd is not an ownership boundary: authorized worktrees and shared
@@ -269,10 +284,30 @@ async function enqueue(file, requestFile) {
   write(path.join(dir, 'request.json'), { executable: fs.realpathSync(request.executable), args: request.args, cwd, job_id: job.job_id, id, nonce, pwsh: job.settings.pwsh });
   return { id };
 }
+function resolveControlledId(file, rawId) {
+  if (typeof rawId === 'string' && idPattern.test(rawId)) return { id: rawId, recovered: false };
+  if (typeof rawId !== 'string' || rawId.length < 20 || rawId.length > 36) {
+    throw new Error('Invalid controlled background ID');
+  }
+  const { job, root } = layout(file);
+  const slot = path.join(root, 'active.json');
+  if (!fs.existsSync(slot)) throw new Error('Invalid controlled background ID');
+  const activeId = read(slot)?.id;
+  if (typeof activeId !== 'string' || !idPattern.test(activeId)) throw new Error('Invalid controlled background ID');
+  const dir = contained(root, path.join(root, activeId));
+  const requestFile = contained(dir, path.join(dir, 'request.json'));
+  const request = read(requestFile, MAX_REQUEST_BYTES);
+  if (request.id !== activeId || request.job_id !== job.job_id) throw new Error('Invalid controlled background ID');
+  // Only recover an unactivated slot enqueued in this turn whose authoritative 24-hex ID
+  // closely matches the model-echoed string (e.g. a 1-token typo/space injected mid-ID).
+  if (fs.existsSync(path.join(dir, 'launch.json'))) throw new Error('Invalid controlled background ID');
+  if (lcsLength(rawId.toLowerCase(), activeId) < 20) throw new Error('Invalid controlled background ID');
+  return { id: activeId, recovered: true, raw_id: rawId };
+}
 async function activate(file, id) {
   if (!idPattern.test(id || '')) throw new Error('Invalid controlled background ID');
   const { job, root } = layout(file), dir = contained(root, path.join(root, id));
-  const requestFile = contained(dir, path.join(dir, 'request.json')), request = read(requestFile);
+  const requestFile = contained(dir, path.join(dir, 'request.json')), request = read(requestFile, MAX_REQUEST_BYTES);
   if (request.id !== id || request.job_id !== job.job_id || read(path.join(root, 'active.json')).id !== id) throw new Error('Queued command does not belong to this job');
   const inspectActivated = () => inspect(file, id, { verifyProcess: false });
   if (fs.existsSync(path.join(dir, 'launch.json'))) return inspectActivated();
@@ -293,7 +328,7 @@ async function start(file, requestFile) {
   const { id } = await enqueue(file, requestFile); await activate(file, id); return { id };
 }
 async function supervise(requestFile) {
-  const request = read(requestFile), dir = path.dirname(requestFile);
+  const request = read(requestFile, MAX_REQUEST_BYTES), dir = path.dirname(requestFile);
   const query = process.platform === 'win32' ? new ProcessQuery(request.pwsh) : null;
   let self;
   try {
@@ -334,7 +369,7 @@ function release(file, id) {
   const { root } = layout(file), slot = path.join(root, 'active.json');
   if (fs.existsSync(slot) && read(slot).id === id) fs.unlinkSync(slot);
 }
-module.exports = { identity, killOwned, inspect, wait, start, enqueue, activate, release, contained, write, createLogAppender };
+module.exports = { identity, killOwned, inspect, wait, start, enqueue, resolveControlledId, activate, release, contained, write, createLogAppender, MAX_META_BYTES, MAX_REQUEST_BYTES, MAX_JOB_BYTES };
 if (require.main === module) {
   const action = process.argv[2], input = process.argv[3];
   const run = action === '--start' ? enqueue(process.env.CODEX_EXECUTOR_BACKGROUND_JOB, input).then(value => console.log('[CODEX_BACKGROUND_WAIT]\n' + JSON.stringify(value))) : action === '--supervise' ? supervise(input) : Promise.reject(new Error('Unknown background action'));

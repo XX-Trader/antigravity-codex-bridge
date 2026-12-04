@@ -448,6 +448,65 @@ test('owned supervisor completion, boundaries, cancellation and crashes', async 
       }
       assert.equal(fs.readFileSync(logPath, 'utf8'), '0123456789abcdefghijKLMNOP');
     });
+    await t.test('large job.json (>64KB) succeeds while small metadata stays capped; resolveControlledId recovers single-token typo only from unactivated active.json', async () => {
+      // Simulate a long-running job with 120+ attempts pushing job.json well past 64KB
+      const bigAttempts = Array.from({ length: 130 }, (_, i) => ({
+        attempt: i + 1,
+        started_at: '2026-06-01T00:00:00.000Z',
+        ended_at: '2026-06-01T00:01:00.000Z',
+        exit_code: 0,
+        note: 'x'.repeat(300)
+      }));
+      fs.writeFileSync(file, JSON.stringify({
+        job_id: '123456789012345678901234',
+        stage: 'execute',
+        cwd: project,
+        prompt: 'p'.repeat(40000),
+        attempts: bigAttempts,
+        settings: { pwsh }
+      }, null, 2));
+      assert.ok(fs.statSync(file).size > 90000, 'fixture job.json must exceed legacy 64KB cap');
+
+      const reqPath = path.join(controlled, 'large-job-req.json');
+      fs.writeFileSync(reqPath, JSON.stringify({ executable: process.execPath, args: ['-e', 'console.log("BIG_JOB_OK")'], cwd: project }));
+      const { id } = await bg.enqueue(file, reqPath);
+
+      // Valid 24-hex passes through without recovery
+      assert.deepEqual(bg.resolveControlledId(file, id), { id, recovered: false });
+
+      // Single-token mid-ID typo (real incident: space + "win" injected mid-ID) recovers to authoritative active.json
+      const corrupted = `${id.slice(0, 7)} win${id.slice(7)}`;
+      const recovered = bg.resolveControlledId(file, corrupted);
+      assert.equal(recovered.id, id);
+      assert.equal(recovered.recovered, true);
+      assert.equal(recovered.raw_id, corrupted);
+
+      // Forged, short, path-traversal, and unrelated strings remain strictly rejected
+      for (const bad of ['', null, undefined, 'short', '../escape/path/1234567890', 'zzzzzzzzzzzzzzzzzzzzzzzz', 'x'.repeat(40)]) {
+        assert.throws(() => bg.resolveControlledId(file, bad), /Invalid controlled background ID/);
+      }
+
+      // Activate and collect the command on the >64KB job.json cleanly
+      const activated = await bg.activate(file, recovered.id);
+      // Once activated (launch.json exists), corrupted IDs must NOT be recovered anymore
+      assert.throws(() => bg.resolveControlledId(file, corrupted), /Invalid controlled background ID/);
+      const collected = await bg.wait(file, recovered.id, { activated, intervalMs: 50 });
+      assert.equal(collected.exit_code, 0);
+      assert.match(collected.output_tail, /BIG_JOB_OK/);
+      bg.release(file, recovered.id);
+
+      // After active.json is released, corrupted IDs must be rejected
+      assert.throws(() => bg.resolveControlledId(file, corrupted), /Invalid controlled background ID/);
+
+      // Small metadata files (e.g. active.json) must STILL reject oversized payloads (>64KB)
+      const slotFile = path.join(controlled, 'active.json');
+      fs.writeFileSync(slotFile, JSON.stringify({ id, pad: 'z'.repeat(70000) }));
+      try {
+        assert.throws(() => bg.resolveControlledId(file, corrupted), /Oversized background metadata/);
+      } finally {
+        fs.unlinkSync(slotFile);
+      }
+    });
   } finally {
     if (outstanding) { const info = await bg.inspect(file, outstanding); await bg.killOwned(info.launch, pwsh); }
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

@@ -1473,8 +1473,13 @@ async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay
   const configurationFailure = reason => finish({ status: 'blocked', configuration_error: { kind: 'model_configuration', reason }, error: reason, handoff: null, execution_state: 'model_not_started', verification_state: 'not_run', ended_at: stamp() });
   let executionUsed = job.execution_used_ms || 0;
   const evidenceItems = new Map();
-  const collectBackground = async id => {
+  const collectBackground = async rawId => {
     if (!job.thread_id) throw new Error('Controlled background wait requires the original thread ID');
+    const resolved = backgroundTask.resolveControlledId(file, rawId);
+    const id = resolved.id;
+    if (resolved.recovered) {
+      fs.writeSync(events, JSON.stringify({ type: 'bridge.background.id_recovered', raw_id: resolved.raw_id, recovered_id: id, thread_id: job.thread_id, at: stamp() }) + '\n');
+    }
     const previousWait = job.background_wait?.id === id ? job.background_wait : null;
     update({ status: 'waiting_background', child_pid: null, execution_state: 'waiting_background', verification_state: 'pending', execution_used_ms: executionUsed, background_wait: previousWait || { id, started_at: stamp() } });
     fs.writeSync(events, JSON.stringify({ type: 'bridge.background.wait', id, thread_id: job.thread_id, at: stamp() }) + '\n');
