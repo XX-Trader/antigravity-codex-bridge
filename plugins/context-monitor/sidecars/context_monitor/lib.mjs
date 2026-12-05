@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
 export const DEFAULT_CONTEXT_GUARD = Object.freeze({
   enabled: true,
@@ -19,13 +19,38 @@ export function isValidConversationId(id) {
 }
 
 export function resolveAppDataDir(env = process.env, homeDir = homedir()) {
-  const candidates = [env?.ANTIGRAVITY_SIDECAR_APP_DATA_DIR, env?.ANTIGRAVITY_EXECUTABLE_DATA_DIR];
-  for (const raw of candidates) {
-    if (typeof raw === 'string' && raw.trim() && !/[\0,;]/.test(raw) && isAbsolute(raw.trim())) {
-      return resolve(raw.trim());
+  const sidecarAppData = env?.ANTIGRAVITY_SIDECAR_APP_DATA_DIR;
+  if (typeof sidecarAppData === 'string' && sidecarAppData.trim() && !/[\0,;]/.test(sidecarAppData) && isAbsolute(sidecarAppData.trim())) {
+    const resolved = resolve(sidecarAppData.trim());
+    if (existsSync(join(resolved, 'brain'))) return resolved;
+  }
+
+  const execData = env?.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  if (typeof execData === 'string' && execData.trim() && !/[\0,;]/.test(execData) && isAbsolute(execData.trim())) {
+    const resolved = resolve(execData.trim());
+    if (existsSync(join(resolved, 'brain'))) return resolved;
+    for (let d = resolved; d !== dirname(d); d = dirname(d)) {
+      if (basename(d) !== 'sidecar_data') continue;
+      const appData = dirname(d);
+      if (existsSync(join(appData, 'brain'))) return appData;
     }
   }
-  return join(homeDir, '.gemini', 'antigravity');
+
+  const defaultDir = join(homeDir, '.gemini', 'antigravity');
+  if (existsSync(join(defaultDir, 'brain'))) return defaultDir;
+
+  const geminiRoot = join(homeDir, '.gemini');
+  if (existsSync(geminiRoot)) {
+    try {
+      for (const entry of readdirSync(geminiRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const cand = join(geminiRoot, entry.name);
+        if (existsSync(join(cand, 'brain'))) return cand;
+      }
+    } catch {}
+  }
+
+  return defaultDir;
 }
 
 function normalizeContextGuard(raw) {

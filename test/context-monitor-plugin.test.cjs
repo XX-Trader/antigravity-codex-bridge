@@ -131,4 +131,18 @@ test('context-monitor lib.mjs stays 100% aligned with src/context-guard.cjs acro
   });
   assert.equal(safeSnap.fallback_used, true);
   assert.equal(safeSnap.conversation_id, CONV_ID);
+
+  // Real Antigravity host sets ANTIGRAVITY_EXECUTABLE_DATA_DIR to <appData>/sidecar_data/<plugin>/<sidecar>/data
+  const execDataDir = path.join(appData, 'sidecar_data', 'context-monitor', 'context_monitor', 'data');
+  fs.mkdirSync(execDataDir, { recursive: true });
+  const resolvedAppData = lib.resolveAppDataDir({ ANTIGRAVITY_EXECUTABLE_DATA_DIR: execDataDir }, homeDir);
+  assert.equal(resolvedAppData, appData);
+  const realHostSnap = lib.buildContextSnapshot({
+    conversationId: CONV_ID,
+    appDataDir: resolvedAppData,
+    config: loadedCfg.config,
+    nowMs: BASE_NOW + 3000
+  });
+  assert.equal(realHostSnap.available, true);
+  assert.equal(realHostSnap.level, 'red');
 });
