@@ -75,6 +75,28 @@
     "keep_probe_logs": 10,
     "index_wal_compact_kb": 64
   },
+  "context_guard": {
+    "enabled": true,
+    "mode": "advisory",
+    "warn_tokens": 180000,
+    "critical_tokens": 280000,
+    "warn_tool_rounds": 45,
+    "checkpoint_triggers_critical": true
+  },
+  "handoff": {
+    "archive_old_conversation": true,
+    "block_on_active_tasks": true,
+    "storage_dir": null,
+    "title_suffix_style": "hash",
+    "inherit_model": true
+  },
+  "diff_review": {
+    "mode": "auto",
+    "min_changed_lines": 40,
+    "min_changed_files": 3,
+    "max_pullbacks_per_diff": 1,
+    "prefer_reviewer": "auto"
+  },
   "agy_model_pools": {},
   "thinking_models": {
     "general": null,

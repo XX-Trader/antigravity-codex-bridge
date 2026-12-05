@@ -32,6 +32,9 @@ const {
   buildDefaultTemplate
 } = require('../src/routing-policy.cjs');
 const { defaultGuardStatePath, resetAgyGuard, readGuardQuotaCooldown } = require('../src/agy-guard.cjs');
+const { executeHandoff, recallHistory } = require('../src/handoff.cjs');
+const { buildReviewDiffPacket } = require('../src/diff-review-guard.cjs');
+const { codexIsExhausted } = require('../src/routing-policy.cjs');
 
 function usage() {
   return [
@@ -59,6 +62,9 @@ function usage() {
     '  cooldown --engine codex|agy --minutes N [--reason TEXT]',
     '  clear-cooldown --engine codex|agy',
     '  global-guard --enabled true|false [--policy POLICY_JSON]',
+    '  handoff [--project ABS_PATH] (--content TEXT | --content-file UTF8_FILE) [--title TEXT] [--model MODEL] [--conversation UUID] [--storage-dir DIR] [--force] [--dry-run]',
+    '  recall --query TEXT [--project ABS_PATH] [--limit N] [--deep] [--conversation UUID] [--storage-dir DIR]',
+    '  review-diff [--project ABS_PATH] [--goal TEXT] [--test-summary TEXT] [--conversation UUID] [--storage-dir DIR] [--mark-reviewed]',
     '  params [list|get|set|reset|export] [--group GROUP] [--key KEY] [--value VAL] [--all] [--out PATH] [--policy POLICY_JSON]'
   ].join('\n');
 }
@@ -67,7 +73,7 @@ function parseArgs(argv) {
   const command = argv[0] && !argv[0].startsWith('--') ? argv[0] : 'status';
   const rest = argv[0] && !argv[0].startsWith('--') ? argv.slice(1) : argv;
   const opts = { command };
-  const flags = new Set(['--refresh', '--clear', '--clear-snapshot', '--remove', '--force', '--apply', '--all', '--help', '-h']);
+  const flags = new Set(['--refresh', '--clear', '--clear-snapshot', '--remove', '--force', '--apply', '--all', '--deep', '--dry-run', '--mark-reviewed', '--help', '-h']);
   let startIdx = 0;
   if (command === 'params' && rest[0] && !rest[0].startsWith('--')) {
     opts.action = rest[0];
@@ -89,6 +95,17 @@ function loadSettings(opts) {
   const entry = doc.mcpServers?.['codex-executor'];
   if (!entry?.env) return { settings: null, mcpPath };
   return { settings: config({ ...process.env, ...entry.env }), mcpPath };
+}
+
+function resolveScopeForPath(settings, targetPath) {
+  const cwd = path.resolve(targetPath || settings?.project || process.cwd());
+  const candidates = settings?.projects || (settings ? [settings] : []);
+  const matched = candidates.find(p => p?.project && cwd.toLowerCase().startsWith(String(p.project).toLowerCase()));
+  return {
+    cwd,
+    scope: matched || settings?.projects?.[0] || settings || { project: cwd },
+    scopes: matched ? [matched] : candidates
+  };
 }
 
 function resolvePolicyFile(opts, settings) {
@@ -640,6 +657,74 @@ async function run(argv) {
       return JSON.stringify(template, null, 2);
     }
     throw new Error(`Unknown params action "${action}"; expected list, get, set, reset, or export`);
+  }
+
+  if (opts.command === 'handoff') {
+    const { cwd, scope, scopes } = resolveScopeForPath(settings, opts.project || opts.cwd);
+    const projectPolicy = resolveProjectPolicy(current, scope);
+    const res = await executeHandoff({
+      projectRoot: cwd,
+      scope,
+      scopes,
+      projectPolicy,
+      policyPath: policyFile,
+      content: opts.content,
+      contentFile: opts['content-file'],
+      title: opts.title,
+      model: opts.model,
+      hostModel: opts['host-model'],
+      conversationId: opts.conversation,
+      projectId: opts['project-id'],
+      storageDir: opts['storage-dir'],
+      force: opts.force === true,
+      dryRun: opts['dry-run'] === true
+    });
+    if (!res.ok) process.exitCode = res.blocked ? 2 : 1;
+    return JSON.stringify(res, null, 2);
+  }
+
+  if (opts.command === 'recall') {
+    if (!opts.query) throw new Error('--query is required for recall');
+    const { cwd, scope } = resolveScopeForPath(settings, opts.project || opts.cwd);
+    const projectPolicy = resolveProjectPolicy(current, scope);
+    const res = recallHistory({
+      projectRoot: cwd,
+      query: opts.query,
+      limit: opts.limit ? Number(opts.limit) : 5,
+      deep: opts.deep === true,
+      policy: projectPolicy,
+      scope,
+      policyPath: policyFile,
+      options: {
+        storageDir: opts['storage-dir'],
+        conversationId: opts.conversation
+      }
+    });
+    return JSON.stringify(res, null, 2);
+  }
+
+  if (opts.command === 'review-diff') {
+    const { cwd, scope } = resolveScopeForPath(settings, opts.project || opts.cwd);
+    const projectPolicy = resolveProjectPolicy(current, scope);
+    let codexExhausted = false;
+    try {
+      const snap = resolveSharedQuotaSnapshot(scope, projectPolicy, { policyPath: policyFile });
+      codexExhausted = codexIsExhausted(snap.codexPacing);
+    } catch {}
+    const res = buildReviewDiffPacket({
+      projectRoot: cwd,
+      scope,
+      projectPolicy,
+      policyPath: policyFile,
+      storageDir: opts['storage-dir'],
+      goal: opts.goal,
+      testSummary: opts['test-summary'],
+      conversationId: opts.conversation || process.env.ANTIGRAVITY_CONVERSATION_ID || '',
+      markReviewed: opts['mark-reviewed'] === true,
+      codexExhausted
+    });
+    if (!res.ok) process.exitCode = 1;
+    return JSON.stringify(res, null, 2);
   }
 
   throw new Error('Unknown command: ' + opts.command);

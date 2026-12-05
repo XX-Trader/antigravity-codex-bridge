@@ -77,6 +77,31 @@ const DEFAULT_MAINTENANCE = Object.freeze({
   index_wal_compact_kb: 64
 });
 
+const DEFAULT_CONTEXT_GUARD = Object.freeze({
+  enabled: true,
+  mode: 'advisory',
+  warn_tokens: 180000,
+  critical_tokens: 280000,
+  warn_tool_rounds: 45,
+  checkpoint_triggers_critical: true
+});
+
+const DEFAULT_HANDOFF = Object.freeze({
+  archive_old_conversation: true,
+  block_on_active_tasks: true,
+  storage_dir: null,
+  title_suffix_style: 'hash',
+  inherit_model: true
+});
+
+const DEFAULT_DIFF_REVIEW = Object.freeze({
+  mode: 'auto',
+  min_changed_lines: 40,
+  min_changed_files: 3,
+  max_pullbacks_per_diff: 1,
+  prefer_reviewer: 'auto'
+});
+
 const PARAM_CATALOG = Object.freeze([
   // 1. Global routing
   { key: 'default_mode', group: 'routing', type: 'enum', values: ['auto', 'agy', 'codex'], default: 'auto', unit: '', desc: '默认全局执行模式（auto 双引擎均衡 / agy 仅本地 / codex 仅 Codex）' },
@@ -148,7 +173,29 @@ const PARAM_CATALOG = Object.freeze([
   // 8. Maintenance & storage
   { key: 'maintenance.prune_older_than_days', group: 'maintenance', type: 'number', min: 1, max: 365, default: DEFAULT_MAINTENANCE.prune_older_than_days, unit: 'days', desc: 'prune-cache 默认清理多少天前的终态冗余日志（天）' },
   { key: 'maintenance.keep_probe_logs', group: 'maintenance', type: 'integer', min: 1, max: 100, default: DEFAULT_MAINTENANCE.keep_probe_logs, unit: 'files', desc: '探针 CLI 日志轮转保留最新文件数' },
-  { key: 'maintenance.index_wal_compact_kb', group: 'maintenance', type: 'integer', min: 8, max: 4096, default: DEFAULT_MAINTENANCE.index_wal_compact_kb, unit: 'KB', desc: '任务增量索引 WAL 触发压缩合并到快照的体积阈值（KB）' }
+  { key: 'maintenance.index_wal_compact_kb', group: 'maintenance', type: 'integer', min: 8, max: 4096, default: DEFAULT_MAINTENANCE.index_wal_compact_kb, unit: 'KB', desc: '任务增量索引 WAL 触发压缩合并到快照的体积阈值（KB）' },
+
+  // 9. Context guard
+  { key: 'context_guard.enabled', group: 'context_guard', type: 'boolean', default: DEFAULT_CONTEXT_GUARD.enabled, unit: '', desc: '是否启用单窗上下文膨胀监控与提醒' },
+  { key: 'context_guard.mode', group: 'context_guard', type: 'enum', values: ['off', 'advisory', 'strict'], default: DEFAULT_CONTEXT_GUARD.mode, unit: '', desc: '单窗上下文水位守卫模式（off 关闭 / advisory 跨线提醒 / strict 红灯软拦主窗直接写源码）' },
+  { key: 'context_guard.warn_tokens', group: 'context_guard', type: 'integer', min: 20000, max: 2000000, default: DEFAULT_CONTEXT_GUARD.warn_tokens, unit: 'tokens', desc: '单轮上下文黄灯提醒阈值（input+cache_read tokens）' },
+  { key: 'context_guard.critical_tokens', group: 'context_guard', type: 'integer', min: 40000, max: 3000000, default: DEFAULT_CONTEXT_GUARD.critical_tokens, unit: 'tokens', desc: '单轮上下文红灯换窗阈值（input+cache_read tokens）' },
+  { key: 'context_guard.warn_tool_rounds', group: 'context_guard', type: 'integer', min: 0, max: 500, default: DEFAULT_CONTEXT_GUARD.warn_tool_rounds, unit: 'rounds', desc: '单窗工具调用轮数黄灯阈值（0 为不按轮数触发）' },
+  { key: 'context_guard.checkpoint_triggers_critical', group: 'context_guard', type: 'boolean', default: DEFAULT_CONTEXT_GUARD.checkpoint_triggers_critical, unit: '', desc: '触发 Antigravity 原生 CHECKPOINT 压缩后是否直接升级为红灯建议换窗' },
+
+  // 10. Handoff & recall
+  { key: 'handoff.archive_old_conversation', group: 'handoff', type: 'boolean', default: DEFAULT_HANDOFF.archive_old_conversation, unit: '', desc: '换窗接力完成后是否自动归档旧聊天窗（防误入旧窗）' },
+  { key: 'handoff.block_on_active_tasks', group: 'handoff', type: 'boolean', default: DEFAULT_HANDOFF.block_on_active_tasks, unit: '', desc: '存在未完成 Codex 后台任务或运行中子代理时是否阻断换窗切换' },
+  { key: 'handoff.storage_dir', group: 'handoff', type: 'string', nullable: true, default: DEFAULT_HANDOFF.storage_dir, unit: '', desc: '结构化交接单与温记忆索引的外部存储根目录（null 则回退至运行数据目录）' },
+  { key: 'handoff.title_suffix_style', group: 'handoff', type: 'enum', values: ['hash', 'parens'], default: DEFAULT_HANDOFF.title_suffix_style, unit: '', desc: '接力新窗标题序号样式（hash: #2/#3；parens: (2)/(3)）' },
+  { key: 'handoff.inherit_model', group: 'handoff', type: 'boolean', default: DEFAULT_HANDOFF.inherit_model, unit: '', desc: '换窗时是否自动继承当前规划主模型与思考强度' },
+
+  // 11. Independent diff review
+  { key: 'diff_review.mode', group: 'diff_review', type: 'enum', values: ['off', 'advisory', 'auto'], default: DEFAULT_DIFF_REVIEW.mode, unit: '', desc: '重要代码改动收口独立零历史 Diff 审查门禁（off 关闭 / advisory 仅记录 / auto 自动拉回 1 次）' },
+  { key: 'diff_review.min_changed_lines', group: 'diff_review', type: 'integer', min: 5, max: 2000, default: DEFAULT_DIFF_REVIEW.min_changed_lines, unit: 'lines', desc: '触发独立 Diff 审查的源码净增删行数门槛' },
+  { key: 'diff_review.min_changed_files', group: 'diff_review', type: 'integer', min: 1, max: 50, default: DEFAULT_DIFF_REVIEW.min_changed_files, unit: 'files', desc: '触发独立 Diff 审查的变更源码文件数门槛' },
+  { key: 'diff_review.max_pullbacks_per_diff', group: 'diff_review', type: 'integer', min: 1, max: 5, default: DEFAULT_DIFF_REVIEW.max_pullbacks_per_diff, unit: 'times', desc: '同一 diff 指纹在 Stop 钩子最多触发拉回审查的次数' },
+  { key: 'diff_review.prefer_reviewer', group: 'diff_review', type: 'enum', values: ['auto', 'codex', 'subagent', 'pool'], default: DEFAULT_DIFF_REVIEW.prefer_reviewer, unit: '', desc: '推荐使用的零历史独立审查通道（auto 按双端额度自动选择）' }
 ]);
 
 const PARAM_BY_KEY = Object.freeze(Object.fromEntries(PARAM_CATALOG.map(spec => [spec.key, spec])));
@@ -197,7 +244,7 @@ function coerceParamValue(spec, rawInput) {
       if (spec.nullable) return null;
       throw new Error(`Parameter "${spec.key}" must be a non-empty string`);
     }
-    return s.slice(0, 120);
+    return s.slice(0, 260);
   }
   if (spec.type === 'int_array') {
     let arr;
@@ -295,6 +342,9 @@ function buildDefaultTemplate() {
     agy_host_models: { standard: null, complex: null, expert: null },
     agy_probe: { ...DEFAULT_AGY_PROBE, retry_delays_ms: [...DEFAULT_AGY_PROBE.retry_delays_ms] },
     maintenance: { ...DEFAULT_MAINTENANCE },
+    context_guard: { ...DEFAULT_CONTEXT_GUARD },
+    handoff: { ...DEFAULT_HANDOFF },
+    diff_review: { ...DEFAULT_DIFF_REVIEW },
     agy_model_pools: {},
     thinking_models: { general: null, quant: null, backups: [] },
     projects: {}
@@ -308,6 +358,9 @@ module.exports = {
   DEFAULT_AGY_TIERS,
   DEFAULT_AGY_PROBE,
   DEFAULT_MAINTENANCE,
+  DEFAULT_CONTEXT_GUARD,
+  DEFAULT_HANDOFF,
+  DEFAULT_DIFF_REVIEW,
   PARAM_CATALOG,
   PARAM_BY_KEY,
   PARAM_GROUPS,

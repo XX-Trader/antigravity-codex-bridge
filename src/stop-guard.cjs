@@ -191,6 +191,19 @@ function normalizeTail(text) {
     .trim();
 }
 
+function isWaitingForUserOrQuestion(rawContent) {
+  const cleaned = normalizeTail(rawContent);
+  if (!cleaned) return false;
+  const lines = cleaned.split('\n').map(l => l.trim()).filter(Boolean);
+  if (!lines.length) return false;
+  const lastLine = lines[lines.length - 1];
+  if (/[？?]\s*$/.test(lastLine)) return true;
+  const closingWindow = lines.slice(-2).join('\n').slice(-220);
+  if (USER_WAIT_OR_QUESTION_RE.test(closingWindow)) return true;
+  if (CONDITIONAL_PROMISE_RE.test(closingWindow)) return true;
+  return false;
+}
+
 function detectPrematureActionPromise(rawContent) {
   const cleaned = normalizeTail(rawContent);
   if (!cleaned) return { matched: false, reason: 'empty' };
@@ -362,6 +375,7 @@ module.exports = {
   loadStopGuardState,
   hasActiveCodexTaskForConversation,
   readLastTurnFromTranscript,
+  isWaitingForUserOrQuestion,
   detectPrematureActionPromise,
   evaluateStopGuard
 };

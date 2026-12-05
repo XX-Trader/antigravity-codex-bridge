@@ -9,10 +9,13 @@
 - `src/routing-policy.cjs`：双引擎线性均衡、官方 `agy /usage` 五桶解析、增量转录索引、跨进程单飞共享缓存与单/双边耗尽交接裁决。
 - `src/agy-guard.cjs`：AGY 先审后做门禁（Codex 100% 耗尽时自动免死锁）与智能防死循环熔断。
 - `src/stop-guard.cjs`：Antigravity 原生 `Stop` 钩子防假开工门禁（拦截空手承诺“立即执行”且无活跃后台/Codex 任务的早停，单轮最多拉回一次且默认 fail-open）。
+- `src/context-guard.cjs`：主窗口 `transcript.jsonl` 上下文膨胀守卫（单轮 token 与原生 `CHECKPOINT` 监测，`PreInvocation` 黄/红灯单次提醒，可选 `strict` 红灯软拦直接写源码）。
+- `src/handoff.cjs`：结构化交接校验、在途 Codex/子代理任务硬阻断、自动继承规划主模型与归档旧窗的 `CreateConversation` 换窗接力，以及温/冷历史回忆（`recall`）。
+- `src/diff-review-guard.cjs`：按源码改动规模与 `diff_hash` 去重的功能收口零历史独立 Diff 审查门禁与干净审查包生成。
 - `src/router.cjs`：多项目选择、会话归属及 `PreToolUse` / `PostToolUse` / `SessionStart` / `PreInvocation` / `Stop` 钩子路由。
 - `src/notifier.cjs`：文件事件监听、一次性原生回执投递及宿主单例后台共享额度定时刷新（`startQuotaSyncLoop`）。
 - `src/invoke-codex.ps1`：真实 Codex 启动与无引号 Windows 钩子入口；不改全局 Codex 配置。
-- `scripts/Mode.ps1` / `scripts/mode.cjs`：免重启查看双引擎配额、切换模式、调整线性曲线/缓冲解锁窗口与模型池配置。
+- `scripts/Mode.ps1` / `scripts/mode.cjs`：免重启查看双引擎配额、切换模式、调整线性曲线/缓冲解锁窗口、模型池配置，以及换窗接力（`handoff`）、历史回忆（`recall`）与独立 Diff 审查打包（`review-diff`）。
 - `scripts/Setup.ps1` / `scripts/setup.cjs`：预览、合并安装和按字段回滚。
 - `scripts/test.cjs`、`test/`：不调用模型的测试。
 - `scripts/verify.cjs`：注册检查，以及显式启用的真实 Codex smoke。

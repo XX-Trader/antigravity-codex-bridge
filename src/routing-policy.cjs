@@ -11,6 +11,9 @@ const {
   DEFAULT_AGY_TIERS,
   DEFAULT_AGY_PROBE,
   DEFAULT_MAINTENANCE,
+  DEFAULT_CONTEXT_GUARD,
+  DEFAULT_HANDOFF,
+  DEFAULT_DIFF_REVIEW,
   PARAM_CATALOG,
   PARAM_BY_KEY,
   PARAM_GROUPS,
@@ -38,6 +41,10 @@ const TERMINAL_STATUSES = new Set([
   'review_revise', 'review_needs_evidence'
 ]);
 const REVIEW_GATES = new Set(['off', 'advisory', 'strict']);
+const CONTEXT_GUARD_MODES = new Set(['off', 'advisory', 'strict']);
+const HANDOFF_TITLE_STYLES = new Set(['hash', 'parens']);
+const DIFF_REVIEW_MODES = new Set(['off', 'advisory', 'auto']);
+const DIFF_REVIEWER_PREFS = new Set(['auto', 'codex', 'subagent', 'pool']);
 
 const round2 = value => Math.round(value * 100) / 100;
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
@@ -108,6 +115,9 @@ function defaultPolicy() {
     agy_host_models: { standard: null, complex: null, expert: null },
     agy_probe: { ...DEFAULT_AGY_PROBE, retry_delays_ms: [...DEFAULT_AGY_PROBE.retry_delays_ms] },
     maintenance: { ...DEFAULT_MAINTENANCE },
+    context_guard: { ...DEFAULT_CONTEXT_GUARD },
+    handoff: { ...DEFAULT_HANDOFF },
+    diff_review: { ...DEFAULT_DIFF_REVIEW },
     agy_model_pools: {},
     subagent_default_model: 'flash',
     subagent_research_model: 'flash_lite',
@@ -362,6 +372,60 @@ function parsePolicy(raw) {
     }
     policy.maintenance = mt;
   }
+  if (raw.context_guard && typeof raw.context_guard === 'object' && !Array.isArray(raw.context_guard)) {
+    const cg = { ...base.context_guard };
+    if (raw.context_guard.enabled !== undefined) cg.enabled = Boolean(raw.context_guard.enabled);
+    if (typeof raw.context_guard.mode === 'string' && CONTEXT_GUARD_MODES.has(raw.context_guard.mode.trim().toLowerCase())) {
+      cg.mode = raw.context_guard.mode.trim().toLowerCase();
+    }
+    if (typeof raw.context_guard.warn_tokens === 'number' && Number.isFinite(raw.context_guard.warn_tokens) && raw.context_guard.warn_tokens >= 20000 && raw.context_guard.warn_tokens <= 2000000) {
+      cg.warn_tokens = Math.floor(raw.context_guard.warn_tokens);
+    }
+    if (typeof raw.context_guard.critical_tokens === 'number' && Number.isFinite(raw.context_guard.critical_tokens) && raw.context_guard.critical_tokens >= 40000 && raw.context_guard.critical_tokens <= 3000000) {
+      cg.critical_tokens = Math.floor(raw.context_guard.critical_tokens);
+    }
+    if (cg.critical_tokens < cg.warn_tokens) cg.critical_tokens = cg.warn_tokens;
+    if (typeof raw.context_guard.warn_tool_rounds === 'number' && Number.isFinite(raw.context_guard.warn_tool_rounds) && raw.context_guard.warn_tool_rounds >= 0 && raw.context_guard.warn_tool_rounds <= 500) {
+      cg.warn_tool_rounds = Math.floor(raw.context_guard.warn_tool_rounds);
+    }
+    if (raw.context_guard.checkpoint_triggers_critical !== undefined) {
+      cg.checkpoint_triggers_critical = Boolean(raw.context_guard.checkpoint_triggers_critical);
+    }
+    policy.context_guard = cg;
+  }
+  if (raw.handoff && typeof raw.handoff === 'object' && !Array.isArray(raw.handoff)) {
+    const hf = { ...base.handoff };
+    if (raw.handoff.archive_old_conversation !== undefined) hf.archive_old_conversation = Boolean(raw.handoff.archive_old_conversation);
+    if (raw.handoff.block_on_active_tasks !== undefined) hf.block_on_active_tasks = Boolean(raw.handoff.block_on_active_tasks);
+    if (raw.handoff.storage_dir === null || raw.handoff.storage_dir === '') hf.storage_dir = null;
+    else if (typeof raw.handoff.storage_dir === 'string' && raw.handoff.storage_dir.trim()) {
+      hf.storage_dir = path.resolve(raw.handoff.storage_dir.trim()).slice(0, 260);
+    }
+    if (typeof raw.handoff.title_suffix_style === 'string' && HANDOFF_TITLE_STYLES.has(raw.handoff.title_suffix_style.trim().toLowerCase())) {
+      hf.title_suffix_style = raw.handoff.title_suffix_style.trim().toLowerCase();
+    }
+    if (raw.handoff.inherit_model !== undefined) hf.inherit_model = Boolean(raw.handoff.inherit_model);
+    policy.handoff = hf;
+  }
+  if (raw.diff_review && typeof raw.diff_review === 'object' && !Array.isArray(raw.diff_review)) {
+    const dr = { ...base.diff_review };
+    if (typeof raw.diff_review.mode === 'string' && DIFF_REVIEW_MODES.has(raw.diff_review.mode.trim().toLowerCase())) {
+      dr.mode = raw.diff_review.mode.trim().toLowerCase();
+    }
+    if (typeof raw.diff_review.min_changed_lines === 'number' && Number.isFinite(raw.diff_review.min_changed_lines) && raw.diff_review.min_changed_lines >= 5 && raw.diff_review.min_changed_lines <= 2000) {
+      dr.min_changed_lines = Math.floor(raw.diff_review.min_changed_lines);
+    }
+    if (typeof raw.diff_review.min_changed_files === 'number' && Number.isFinite(raw.diff_review.min_changed_files) && raw.diff_review.min_changed_files >= 1 && raw.diff_review.min_changed_files <= 50) {
+      dr.min_changed_files = Math.floor(raw.diff_review.min_changed_files);
+    }
+    if (typeof raw.diff_review.max_pullbacks_per_diff === 'number' && Number.isFinite(raw.diff_review.max_pullbacks_per_diff) && raw.diff_review.max_pullbacks_per_diff >= 1 && raw.diff_review.max_pullbacks_per_diff <= 5) {
+      dr.max_pullbacks_per_diff = Math.floor(raw.diff_review.max_pullbacks_per_diff);
+    }
+    if (typeof raw.diff_review.prefer_reviewer === 'string' && DIFF_REVIEWER_PREFS.has(raw.diff_review.prefer_reviewer.trim().toLowerCase())) {
+      dr.prefer_reviewer = raw.diff_review.prefer_reviewer.trim().toLowerCase();
+    }
+    policy.diff_review = dr;
+  }
   if (raw.cooldowns && typeof raw.cooldowns === 'object' && !Array.isArray(raw.cooldowns)) {
     policy.cooldowns = {
       codex: parseCooldown(raw.cooldowns.codex),
@@ -602,6 +666,9 @@ function resolveProjectPolicy(policy, projectScope) {
     agy_host_models: { ...base.agy_host_models },
     agy_probe: { ...base.agy_probe, retry_delays_ms: [...base.agy_probe.retry_delays_ms] },
     maintenance: { ...base.maintenance },
+    context_guard: { ...base.context_guard },
+    handoff: { ...base.handoff },
+    diff_review: { ...base.diff_review },
     agy_model_pools: Object.fromEntries(Object.entries(base.agy_model_pools || {}).map(([k, v]) => [k, { ...v }])),
     subagent_default_model: override?.subagent_default_model || base.subagent_default_model,
     subagent_research_model: base.subagent_research_model,
@@ -3504,6 +3571,9 @@ module.exports = {
   DEFAULT_AGY_TIERS,
   DEFAULT_AGY_PROBE,
   DEFAULT_MAINTENANCE,
+  DEFAULT_CONTEXT_GUARD,
+  DEFAULT_HANDOFF,
+  DEFAULT_DIFF_REVIEW,
   PARAM_CATALOG,
   PARAM_BY_KEY,
   PARAM_GROUPS,

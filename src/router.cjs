@@ -24,6 +24,8 @@ const {
   readGuardQuotaCooldown
 } = require('./agy-guard.cjs');
 const { evaluateStopGuard } = require('./stop-guard.cjs');
+const { evaluateContextGuard, checkContextStrictWriteBlock } = require('./context-guard.cjs');
+const { recordDiffReviewActivity, evaluateDiffReviewStopGate } = require('./diff-review-guard.cjs');
 
 const real = p => fs.realpathSync(p);
 const same = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
@@ -136,6 +138,12 @@ function bindOrigin(payload, projects, options = {}) {
       nowMs: options.nowMs
     });
     if (gate.blocked) return { decision: 'deny', reason: gate.reason };
+    const ctxBlock = checkContextStrictWriteBlock(payload, selected.scope, effPolicy, {
+      policyPath,
+      contextGuardStateFile: options.contextGuardStateFile,
+      nowMs: options.nowMs
+    });
+    if (ctxBlock.blocked) return { decision: 'deny', reason: ctxBlock.reason };
     const active = isUnregistered ? { count: 0, tasks: [] } : activeCodexTasks(selected.scope);
     const route = isUnregistered ? null : decideRoute({
       policy: rawPolicy,
@@ -257,6 +265,11 @@ function contextHook(payload, projects, options = {}) {
     transcriptPath: payload?.transcriptPath
   });
   const active = isUnregistered ? { count: 0, tasks: [] } : activeCodexTasks(selected.scope);
+  const ctxGuard = evaluateContextGuard(payload, selected.scope, projectPolicy, {
+    policyPath,
+    contextGuardStateFile: options.contextGuardStateFile,
+    nowMs: options.nowMs
+  });
   const route = decideRoute({
     policy: rawPolicy,
     projectPolicy,
@@ -277,6 +290,7 @@ function contextHook(payload, projects, options = {}) {
     preferred: route.preferred_engine,
     reason: route.reason,
     updated_at: rawPolicy.updated_at || null,
+    context_level: ctxGuard.level,
     quant_reminder: route.thinking_guidance?.matches_required === false ? route.thinking_guidance.required_thinking_model : null,
     pool_stopped: Boolean(route.thinking_guidance?.current_model_pool_stopped),
     agy_alert: route.agy_health?.alert_needed ? `${route.agy_health.status}:${route.agy_health.since || ''}` : null,
@@ -285,7 +299,7 @@ function contextHook(payload, projects, options = {}) {
   const markerFile = options.markerFile || (policyPath ? path.join(path.dirname(policyPath), 'context-hook-state.json') : null);
   const nowMs = options.nowMs ?? Date.now();
   const markerRefreshMs = options.markerRefreshMs ?? 30 * 60 * 1000;
-  if (eventName === 'PreInvocation' && conversationId && markerFile) {
+  if (eventName === 'PreInvocation' && conversationId && markerFile && !ctxGuard.should_notify) {
     const markers = readContextMarker(markerFile);
     const prev = markers[conversationId];
     const prevAtMs = prev?.at ? Date.parse(prev.at) : NaN;
@@ -348,6 +362,7 @@ function contextHook(payload, projects, options = {}) {
   }
   if (route.exhaustion_handover?.guidance) lines.push(`[额度耗尽与交接] ${route.exhaustion_handover.guidance}`);
   if (route.thinking_guidance?.reminder) lines.push(`${route.thinking_guidance.current_model_pool_stopped ? '[模型池硬停告警]' : '[思考模型提示]'} ${route.thinking_guidance.reminder}`);
+  if (ctxGuard.should_notify && ctxGuard.notice) lines.push(ctxGuard.notice);
   if (active.count > 0) lines.push(`[并发防撞] 当前项目有 ${active.count} 个活跃 Codex 任务；AGY 写操作请避开重叠文件或使用 Workspace="share"。`);
 
   return {
@@ -367,6 +382,11 @@ function postToolHook(payload, projects, options = {}) {
     guardStateFile: options.guardStateFile,
     nowMs: options.nowMs
   });
+  recordDiffReviewActivity(payload, selected.scope, selected.policy, {
+    policyPath,
+    diffReviewStateFile: options.diffReviewStateFile,
+    nowMs: options.nowMs
+  });
   return {};
 }
 
@@ -377,7 +397,13 @@ function stopHook(payload, projects, options = {}) {
   if (!scopes.length && !unregisteredCtx) return {};
   const { policyPath, selected } = scopes.length ? effectiveScopePolicy(scopes, options) : unregisteredCtx;
   const activeScopes = scopes.length ? scopes : [selected.scope];
-  return evaluateStopGuard(payload, activeScopes, selected.policy, {
+  const stopReply = evaluateStopGuard(payload, activeScopes, selected.policy, {
+    ...options,
+    policyPath,
+    guardStateFile: options.guardStateFile || defaultGuardStatePath(policyPath, selected.scope)
+  });
+  if (stopReply?.decision === 'continue') return stopReply;
+  return evaluateDiffReviewStopGate(payload, activeScopes, selected.policy, {
     ...options,
     policyPath,
     guardStateFile: options.guardStateFile || defaultGuardStatePath(policyPath, selected.scope)
