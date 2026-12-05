@@ -1,0 +1,6 @@
+{
+  "name": "context_monitor",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Context token monitor sidecar for Antigravity"
+}

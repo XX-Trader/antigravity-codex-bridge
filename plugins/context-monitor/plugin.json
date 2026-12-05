@@ -1,0 +1,7 @@
+{
+  "name": "context-monitor",
+  "displayName": "Context Token Monitor",
+  "version": "1.0.0",
+  "description": "实时监测当前 Antigravity 会话的上下文 Token 水位、红黄绿实体信号灯、原生 CHECKPOINT 压缩次数与规划主模型。",
+  "logo": "assets/logo.svg"
+}

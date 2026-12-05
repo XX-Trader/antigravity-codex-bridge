@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Token 水位",
+  "description": "实时显示当前会话上下文 Token 水位、红黄绿实体信号灯、工具轮次、CHECKPOINT 次数与换窗命令。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Token 水位",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Token 水位"
+      }
+    ]
+  }
+}

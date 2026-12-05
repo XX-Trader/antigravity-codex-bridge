@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="frame-src 'none'; child-src 'none'">
+  <title>Token 水位</title>
+  <script src="/preload.js"></script>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: var(--background, #f6f7f9);
+      --card: var(--card, #ffffff);
+      --muted: var(--muted, #eef0f3);
+      --fg: var(--foreground, #171a1f);
+      --fg-muted: var(--muted-foreground, #5f6874);
+      --border: var(--border, rgba(0, 0, 0, 0.09));
+      --primary: var(--primary, #2563eb);
+      --font: var(--font-family, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif);
+      --mono: var(--editor-font-family, ui-monospace, SFMono-Regular, Consolas, monospace);
+      --green: #16a34a;
+      --yellow: #eab308;
+      --red: #dc2626;
+      --housing: #1c2028;
+      --housing-border: #323947;
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --green: #22c55e;
+      --yellow: #facc15;
+      --red: #ef4444;
+      --housing: #12151b;
+      --housing-border: #2c3342;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--font);
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+    .wrap { display: flex; flex-direction: column; gap: 10px; max-width: 560px; margin: 0 auto; }
+    .topbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .title-group { display: flex; align-items: center; gap: 8px; }
+    .title { font-size: 13.5px; font-weight: 700; margin: 0; }
+    .live-pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 11px; color: var(--fg-muted);
+      background: var(--muted); border: 1px solid var(--border);
+      border-radius: 999px; padding: 2px 8px;
+    }
+    .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+    .live-pill.paused .live-dot { background: var(--fg-muted); }
+    .controls { display: flex; align-items: center; gap: 6px; }
+    select, button {
+      font: inherit; color: var(--fg); background: var(--card);
+      border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; cursor: pointer;
+    }
+    select { max-width: 145px; font-size: 11.5px; font-family: var(--mono); }
+    button:hover { border-color: var(--primary); }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+    }
+
+    /* 物理红黄绿交通信号灯主体 */
+    .hero { display: flex; align-items: center; gap: 14px; }
+    .traffic-housing {
+      flex-shrink: 0;
+      width: 48px;
+      padding: 8px 0;
+      background: linear-gradient(180deg, #252b36 0%, var(--housing) 100%);
+      border: 2px solid var(--housing-border);
+      border-radius: 16px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      box-shadow: inset 0 2px 4px rgba(255, 255, 255, 0.08), 0 4px 12px rgba(0, 0, 0, 0.25);
+    }
+    .lamp {
+      position: relative;
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      border: 1.5px solid rgba(0, 0, 0, 0.55);
+      transition: all 0.25s ease;
+      overflow: hidden;
+    }
+    /* 玻璃高光与遮檐质感 */
+    .lamp::before {
+      content: "";
+      position: absolute;
+      top: 3px;
+      left: 5px;
+      width: 9px;
+      height: 5px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.28);
+      transform: rotate(-18deg);
+    }
+    .lamp-red { background: radial-gradient(circle at 35% 35%, #5c2222, #2b1111); }
+    .lamp-yellow { background: radial-gradient(circle at 35% 35%, #5b4b18, #2b2209); }
+    .lamp-green { background: radial-gradient(circle at 35% 35%, #1d4d2c, #0d2415); }
+
+    .lamp-red.on {
+      background: radial-gradient(circle at 35% 35%, #fca5a5 0%, #ef4444 45%, #b91c1c 100%);
+      box-shadow: 0 0 12px 3px rgba(239, 68, 68, 0.72), 0 0 24px 6px rgba(239, 68, 68, 0.35);
+      animation: pulse-red 1.8s infinite ease-in-out;
+    }
+    .lamp-yellow.on {
+      background: radial-gradient(circle at 35% 35%, #fef08a 0%, #facc15 45%, #ca8a04 100%);
+      box-shadow: 0 0 12px 3px rgba(250, 204, 21, 0.72), 0 0 22px 5px rgba(250, 204, 21, 0.32);
+    }
+    .lamp-green.on {
+      background: radial-gradient(circle at 35% 35%, #86efac 0%, #22c55e 45%, #15803d 100%);
+      box-shadow: 0 0 12px 3px rgba(34, 197, 94, 0.68), 0 0 22px 5px rgba(34, 197, 94, 0.3);
+    }
+    @keyframes pulse-red {
+      0%, 100% { box-shadow: 0 0 10px 2px rgba(239, 68, 68, 0.65), 0 0 20px 4px rgba(239, 68, 68, 0.3); }
+      50% { box-shadow: 0 0 16px 5px rgba(239, 68, 68, 0.92), 0 0 30px 9px rgba(239, 68, 68, 0.45); }
+    }
+
+    .hero-info { flex: 1; min-width: 0; }
+    .status-badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 11.5px; font-weight: 700; padding: 2px 8px; border-radius: 6px;
+    }
+    .status-badge.green { background: rgba(34, 197, 94, 0.14); color: var(--green); }
+    .status-badge.yellow { background: rgba(234, 179, 8, 0.18); color: var(--yellow); }
+    .status-badge.red { background: rgba(239, 68, 68, 0.16); color: var(--red); }
+
+    .token-big {
+      font-family: var(--mono);
+      font-size: 26px;
+      font-weight: 800;
+      letter-spacing: -0.5px;
+      margin: 4px 0 2px;
+      line-height: 1.15;
+    }
+    .token-unit { font-size: 12px; font-weight: 500; color: var(--fg-muted); margin-left: 4px; }
+    .reasons { font-size: 11.5px; color: var(--fg-muted); margin-top: 4px; word-break: break-word; }
+
+    /* 水位刻度进度条 */
+    .gauge-wrap { margin-top: 10px; }
+    .gauge-track {
+      position: relative; height: 10px; border-radius: 999px;
+      background: var(--muted); overflow: visible; border: 1px solid var(--border);
+    }
+    .gauge-fill {
+      height: 100%; border-radius: 999px; transition: width 0.3s ease, background 0.3s ease;
+    }
+    .gauge-mark {
+      position: absolute; top: -3px; bottom: -3px; width: 2px; border-radius: 1px;
+    }
+    .gauge-mark.warn { background: var(--yellow); }
+    .gauge-mark.crit { background: var(--red); }
+    .gauge-labels {
+      display: flex; justify-content: space-between; font-size: 10.5px;
+      color: var(--fg-muted); font-family: var(--mono); margin-top: 4px;
+    }
+
+    /* 6 宫格统计 */
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .stat {
+      background: var(--muted); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px;
+    }
+    .stat-label { font-size: 11px; color: var(--fg-muted); }
+    .stat-val { font-family: var(--mono); font-size: 14px; font-weight: 700; margin-top: 2px; word-break: break-all; }
+    .stat-val.danger { color: var(--red); }
+    .stat-sub { font-size: 10.5px; color: var(--fg-muted); margin-top: 1px; font-family: var(--mono); }
+
+    /* 趋势折线图 */
+    .chart-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 11.5px; color: var(--fg-muted); }
+    svg.trend { width: 100%; height: 86px; display: block; overflow: visible; }
+
+    /* 命令操作 */
+    .cmd-box { display: flex; flex-direction: column; gap: 6px; }
+    .cmd-row { display: flex; align-items: center; gap: 6px; }
+    .cmd-code {
+      flex: 1; min-width: 0; font-family: var(--mono); font-size: 11px;
+      background: var(--muted); border: 1px solid var(--border);
+      border-radius: 6px; padding: 5px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .footer { font-size: 10.5px; color: var(--fg-muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="title-group">
+        <h1 class="title">上下文 Token 水位</h1>
+        <span id="live-pill" class="live-pill"><span class="live-dot"></span><span id="live-text">实时</span></span>
+      </div>
+      <div class="controls">
+        <select id="conv-select" title="选择会话"></select>
+        <button id="refresh-btn" type="button" title="立即刷新">刷新</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="hero">
+        <div id="housing" class="traffic-housing" aria-label="上下文红黄绿信号灯">
+          <div id="lamp-red" class="lamp lamp-red" title="红灯：高退化区或已触发压缩"></div>
+          <div id="lamp-yellow" class="lamp lamp-yellow" title="黄灯：上下文偏重，建议准备收口"></div>
+          <div id="lamp-green" class="lamp lamp-green" title="绿灯：上下文轻量清醒"></div>
+        </div>
+        <div class="hero-info">
+          <span id="status-badge" class="status-badge green">绿灯 · 上下文清醒</span>
+          <div id="token-big" class="token-big">0<span class="token-unit">tokens</span></div>
+          <div id="reasons" class="reasons">正在读取当前会话 transcript.jsonl…</div>
+        </div>
+      </div>
+
+      <div class="gauge-wrap">
+        <div class="gauge-track">
+          <div id="gauge-fill" class="gauge-fill" style="width:0%;background:var(--green)"></div>
+          <div id="mark-warn" class="gauge-mark warn" title="黄灯线"></div>
+          <div id="mark-crit" class="gauge-mark crit" title="红灯线"></div>
+        </div>
+        <div class="gauge-labels">
+          <span>0</span>
+          <span id="lbl-warn">黄灯 180k</span>
+          <span id="lbl-crit">红灯 280k</span>
+          <span id="lbl-scale">350k</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="stat">
+        <div class="stat-label">本窗峰值上下文</div>
+        <div id="st-peak" class="stat-val">-</div>
+        <div id="st-turns" class="stat-sub">用户输入 - 轮</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">原生 CHECKPOINT 压缩</div>
+        <div id="st-ckpt" class="stat-val">0 次</div>
+        <div id="st-rounds" class="stat-sub">工具往返 - 轮</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">规划主模型</div>
+        <div id="st-model" class="stat-val">-</div>
+        <div id="st-latest-model" class="stat-sub">当前响应 -</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">最新缓存命中率</div>
+        <div id="st-cache" class="stat-val">-</div>
+        <div id="st-billed" class="stat-sub">累计消耗 -</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="chart-head">
+        <span>最近响应上下文增长轨迹（仅主窗口，不含子代理）</span>
+        <span id="chart-points">0 个采样点</span>
+      </div>
+      <svg id="trend-svg" class="trend" viewBox="0 0 360 86" preserveAspectRatio="none"></svg>
+    </div>
+
+    <div class="card cmd-box">
+      <div class="cmd-row">
+        <div id="cmd-handoff" class="cmd-code">pwsh -NoProfile -File scripts/Mode.ps1 handoff</div>
+        <button id="copy-handoff" type="button">复制换窗命令</button>
+      </div>
+      <div class="cmd-row">
+        <div id="cmd-recall" class="cmd-code">pwsh -NoProfile -File scripts/Mode.ps1 recall --query ""</div>
+        <button id="copy-recall" type="button">复制回忆命令</button>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span id="ft-source">阈值来源：默认</span>
+      <span id="ft-conv">会话：-</span>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const $ = id => document.getElementById(id);
+      let pinnedConv = '';
+      let timer = null;
+
+      function syncTheme() {
+        const probe = document.createElement('span');
+        probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background, #f6f7f9)';
+        document.documentElement.appendChild(probe);
+        const c = getComputedStyle(probe).color;
+        probe.remove();
+        const nums = (c.match(/[\d.]+/g) || []).map(Number);
+        if (nums.length < 3) return;
+        const scale = c.startsWith('color(') ? 1 : 255;
+        const [r, g, b] = nums.slice(0, 3).map(v => v / scale);
+        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        document.documentElement.dataset.theme = lum < 0.5 ? 'dark' : 'light';
+      }
+      syncTheme();
+      new MutationObserver(syncTheme).observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
+
+      const fmtK = n => n >= 1000000 ? `${(n / 1000000).toFixed(2)}M` : (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n || 0));
+      const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+      function activeQueryConv() {
+        if (pinnedConv) return pinnedConv;
+        const fromSidecar = window.sidecar?.conversationId;
+        if (fromSidecar) return fromSidecar;
+        const params = new URLSearchParams(window.__ANTIGRAVITY_SIDECAR_SEARCH__ || location.search);
+        return params.get('conversationId') || '';
+      }
+
+      async function fetchJson(url) {
+        const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
+        const res = await f(url, { method: 'GET' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      }
+
+      function renderChart(series, warnTokens, critTokens) {
+        const svg = $('trend-svg');
+        const W = 360, H = 86, pad = 6;
+        if (!Array.isArray(series) || series.length === 0) {
+          svg.innerHTML = `<text x="180" y="46" text-anchor="middle" fill="var(--fg-muted)" font-size="11">暂无 token 采样点</text>`;
+          $('chart-points').textContent = '0 个采样点';
+          return;
+        }
+        $('chart-points').textContent = `${series.length} 个采样点`;
+        const maxVal = Math.max(critTokens * 1.15, ...series.map(p => p.tokens || 0), 10000);
+        const toX = i => series.length === 1 ? W / 2 : pad + (i / (series.length - 1)) * (W - pad * 2);
+        const toY = v => H - pad - (Math.min(v, maxVal) / maxVal) * (H - pad * 2);
+
+        const warnY = toY(warnTokens);
+        const critY = toY(critTokens);
+        const pts = series.map((p, i) => `${toX(i).toFixed(1)},${toY(p.tokens).toFixed(1)}`).join(' ');
+        const last = series[series.length - 1];
+        const lastX = toX(series.length - 1).toFixed(1);
+        const lastY = toY(last.tokens).toFixed(1);
+        const ckDots = series.map((p, i) => p.is_checkpoint
+          ? `<circle cx="${toX(i).toFixed(1)}" cy="${toY(p.tokens).toFixed(1)}" r="4" fill="var(--red)" stroke="#fff" stroke-width="1"/>`
+          : '').join('');
+
+        svg.innerHTML = `
+          <line x1="0" y1="${warnY.toFixed(1)}" x2="${W}" y2="${warnY.toFixed(1)}" stroke="var(--yellow)" stroke-width="1" stroke-dasharray="4 3" opacity="0.75"/>
+          <line x1="0" y1="${critY.toFixed(1)}" x2="${W}" y2="${critY.toFixed(1)}" stroke="var(--red)" stroke-width="1" stroke-dasharray="4 3" opacity="0.75"/>
+          <polyline fill="none" stroke="var(--primary)" stroke-width="2" stroke-linejoin="round" points="${pts}"/>
+          ${ckDots}
+          <circle cx="${lastX}" cy="${lastY}" r="3.5" fill="var(--primary)"/>
+        `;
+      }
+
+      function render(data) {
+        const level = data.level || 'green';
+        $('lamp-red').classList.toggle('on', level === 'red');
+        $('lamp-yellow').classList.toggle('on', level === 'yellow');
+        $('lamp-green').classList.toggle('on', level === 'green');
+
+        const badge = $('status-badge');
+        badge.className = `status-badge ${level}`;
+        badge.textContent = level === 'red'
+          ? '红灯 · 建议立即换窗'
+          : (level === 'yellow' ? '黄灯 · 偏重建议收口' : '绿灯 · 上下文清醒');
+
+        const m = data.metrics || {};
+        const cfg = data.config || {};
+        const curTokens = m.latest_context_tokens || 0;
+        $('token-big').innerHTML = `${esc(fmtK(curTokens))}<span class="token-unit">tokens（${esc(curTokens.toLocaleString('en-US'))}）</span>`;
+        $('reasons').textContent = (data.reasons || []).join('；') || (m.available ? '正常' : '暂未找到该会话的 transcript.jsonl');
+
+        const warnT = cfg.warn_tokens || 180000;
+        const critT = cfg.critical_tokens || 280000;
+        const scaleMax = Math.max(Math.round(critT * 1.25), curTokens, 100000);
+        const pct = Math.min(100, Math.round((curTokens / scaleMax) * 1000) / 10);
+        const fill = $('gauge-fill');
+        fill.style.width = `${pct}%`;
+        fill.style.background = `var(--${level})`;
+        $('mark-warn').style.left = `${Math.min(98, (warnT / scaleMax) * 100)}%`;
+        $('mark-crit').style.left = `${Math.min(98, (critT / scaleMax) * 100)}%`;
+        $('lbl-warn').textContent = `黄灯 ${fmtK(warnT)}`;
+        $('lbl-crit').textContent = `红灯 ${fmtK(critT)}`;
+        $('lbl-scale').textContent = fmtK(scaleMax);
+
+        $('st-peak').textContent = m.available ? fmtK(m.max_context_tokens || 0) : '-';
+        $('st-turns').textContent = `用户输入 ${m.user_turns ?? 0} 轮 · 响应 ${m.planner_responses ?? 0} 次`;
+
+        const ckpt = m.checkpoint_count ?? 0;
+        const ckEl = $('st-ckpt');
+        ckEl.textContent = `${ckpt} 次`;
+        ckEl.classList.toggle('danger', ckpt >= 1);
+        $('st-rounds').textContent = `工具往返 ${m.tool_rounds ?? 0} 轮（阈值 ${cfg.warn_tool_rounds ?? 45}）`;
+
+        $('st-model').textContent = m.primary_model || '-';
+        $('st-latest-model').textContent = `最近步骤：${m.latest_model || '-'}`;
+
+        $('st-cache').textContent = m.available ? `${m.cache_hit_percent ?? 0}%` : '-';
+        $('st-billed').textContent = m.available ? `累计 ${fmtK(m.total_billed_tokens || 0)}（含缓存）` : '累计 -';
+
+        renderChart(m.series || [], warnT, critT);
+
+        $('cmd-handoff').textContent = data.commands?.handoff || '';
+        $('cmd-recall').textContent = data.commands?.recall || '';
+
+        const sel = $('conv-select');
+        const list = data.recent_conversations || [];
+        const activeId = data.conversation_id || '';
+        const optionsHtml = [
+          `<option value="">跟随当前会话</option>`,
+          ...list.map(c => `<option value="${esc(c.id)}" ${pinnedConv === c.id ? 'selected' : ''}>${esc(c.id.slice(0, 8))}...</option>`)
+        ].join('');
+        if (sel.innerHTML !== optionsHtml) sel.innerHTML = optionsHtml;
+
+        $('ft-source').textContent = `模式：${cfg.mode || 'advisory'} · 阈值来源：${data.config_source || 'default'}`;
+        $('ft-conv').textContent = `会话：${activeId ? activeId.slice(0, 12) + '…' : '未选定'}${data.fallback_used ? '（最近活跃）' : ''}`;
+      }
+
+      async function tick() {
+        try {
+          const cid = activeQueryConv();
+          const url = cid ? `/api/context?conversationId=${encodeURIComponent(cid)}` : '/api/context';
+          const data = await fetchJson(url);
+          render(data);
+          $('live-pill').classList.remove('paused');
+          $('live-text').textContent = '实时';
+        } catch (err) {
+          $('live-pill').classList.add('paused');
+          $('live-text').textContent = '重试中';
+        }
+      }
+
+      function schedule() {
+        if (timer) clearInterval(timer);
+        const ms = document.hidden ? 15000 : 2000;
+        timer = setInterval(tick, ms);
+      }
+
+      $('conv-select').addEventListener('change', e => {
+        pinnedConv = e.target.value || '';
+        tick();
+      });
+      $('refresh-btn').addEventListener('click', tick);
+      document.addEventListener('visibilitychange', () => {
+        schedule();
+        if (!document.hidden) tick();
+      });
+
+      const bindCopy = (btnId, textId) => {
+        $(btnId).addEventListener('click', async () => {
+          const btn = $(btnId);
+          const orig = btn.textContent;
+          try {
+            await navigator.clipboard.writeText($(textId).textContent);
+            btn.textContent = '已复制';
+            setTimeout(() => { btn.textContent = orig; }, 1200);
+          } catch {}
+        });
+      };
+      bindCopy('copy-handoff', 'cmd-handoff');
+      bindCopy('copy-recall', 'cmd-recall');
+
+      tick();
+      schedule();
+    })();
+  </script>
+</body>
+</html>
