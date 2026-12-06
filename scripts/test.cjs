@@ -7,12 +7,29 @@ if (Number(process.versions.node.split('.')[0]) < 22) throw new Error('Node.js 2
 if (process.platform !== 'win32') throw new Error('The execution integration tests currently require native Windows and PowerShell 7');
 const base = path.resolve(process.env.CODEX_EXECUTOR_TEST_ROOT || path.join(os.tmpdir(), 'antigravity-codex-tests'));
 fs.mkdirSync(base, { recursive: true });
+function pruneStaleTestRuns(baseDir, expireHours) {
+  const hours = Number.isFinite(expireHours) && expireHours >= 1 ? expireHours : 24;
+  const cutoffMs = Date.now() - hours * 3600 * 1000;
+  let entries = [];
+  try { entries = fs.readdirSync(baseDir, { withFileTypes: true }); } catch { return; }
+  for (const e of entries) {
+    if (e.isSymbolicLink() || !e.isDirectory()) continue;
+    if (!/^run-[A-Za-z0-9_-]{6,12}$/.test(e.name)) continue;
+    const fp = path.join(baseDir, e.name);
+    try {
+      const st = fs.lstatSync(fp);
+      if (st.isSymbolicLink() || st.mtimeMs > cutoffMs) continue;
+      fs.rmSync(fp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    } catch {}
+  }
+}
+pruneStaleTestRuns(base, Number(process.env.CODEX_EXECUTOR_TEST_EXPIRE_HOURS || 24));
 const root = fs.mkdtempSync(path.join(base, 'run-'));
 // Fixtures use fake executables, not recursive model delegation. A real bridge
 // child may run npm test; do not let its admission sentinel poison mock tests.
 // Production project registrations and model caches must not leak into fixtures.
 const testEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('CODEX_EXECUTOR_')));
-const result = spawnSync(process.execPath, ['--test', 'test/usage.test.cjs', 'test/model-policy.test.cjs', 'test/routing-policy.test.cjs', 'test/stop-guard.test.cjs', 'test/context-guard.test.cjs', 'test/handoff.test.cjs', 'test/diff-review-guard.test.cjs', 'test/context-monitor-plugin.test.cjs', 'test/server.test.cjs', 'test/setup.test.cjs', 'test/notifications.test.cjs', 'test/concurrency.test.cjs', 'test/loop-guard.test.cjs', 'test/background.test.cjs', 'test/process-query.test.cjs'], { cwd: path.resolve(__dirname, '..'), windowsHide: true, env: { ...testEnv, CODEX_EXECUTOR_CHILD: '0', CODEX_EXECUTOR_TEST_ROOT: root, CODEX_EXECUTOR_PWSH: process.env.CODEX_EXECUTOR_PWSH || 'pwsh.exe' }, encoding: 'utf8', timeout: 1200000 });
+const result = spawnSync(process.execPath, ['--test', 'test/usage.test.cjs', 'test/model-policy.test.cjs', 'test/routing-policy.test.cjs', 'test/stop-guard.test.cjs', 'test/context-guard.test.cjs', 'test/handoff.test.cjs', 'test/diff-review-guard.test.cjs', 'test/subagent-cleanup-guard.test.cjs', 'test/context-monitor-plugin.test.cjs', 'test/server.test.cjs', 'test/setup.test.cjs', 'test/notifications.test.cjs', 'test/concurrency.test.cjs', 'test/loop-guard.test.cjs', 'test/background.test.cjs', 'test/process-query.test.cjs'], { cwd: path.resolve(__dirname, '..'), windowsHide: true, env: { ...testEnv, CODEX_EXECUTOR_CHILD: '0', CODEX_EXECUTOR_TEST_ROOT: root, CODEX_EXECUTOR_PWSH: process.env.CODEX_EXECUTOR_PWSH || 'pwsh.exe' }, encoding: 'utf8', timeout: 1200000 });
 process.stdout.write(result.stdout || ''); process.stderr.write(result.stderr || '');
 if (result.error) process.stderr.write(result.error.stack + '\n');
 if (result.status === 0) {

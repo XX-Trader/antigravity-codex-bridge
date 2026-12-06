@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 const { pathToFileURL } = require('node:url');
 const { inspectConversationContext, classifyContextLevel } = require('../src/context-guard.cjs');
 
@@ -292,8 +293,12 @@ test('context-monitor decodes real annotation titles, updates settings atomicall
   assert.equal(policyAfterPerConv.context_guard.warn_tokens, 180000);
   assert.equal(policyAfterPerConv.context_guard.critical_tokens, 280000);
 
-  // 7. overlay.js & bundled self-contained plugin script exist with transparent glass + interactive chart hooks
-  const overlaySrc = fs.readFileSync(path.resolve(__dirname, '..', 'plugins', 'context-monitor', 'sidecars', 'context_monitor', 'overlay.js'), 'utf8');
+  // 7. modular overlay bundle & bundled self-contained plugin script exist with transparent glass + interactive chart hooks
+  const assembleUrl = pathToFileURL(path.resolve(__dirname, '..', 'plugins', 'context-monitor', 'sidecars', 'context_monitor', 'overlay', 'assemble.mjs')).href;
+  const { OVERLAY_PART_FILES, loadOverlayBundleSource } = await import(assembleUrl);
+  assert.ok(Array.isArray(OVERLAY_PART_FILES) && OVERLAY_PART_FILES.length >= 6);
+  const overlaySrc = loadOverlayBundleSource();
+  assert.doesNotThrow(() => new vm.Script(overlaySrc, { filename: 'overlay-bundle.js' }));
   assert.match(overlaySrc, /__agContextMonitorOverlay/);
   assert.match(overlaySrc, /fillChatInput/);
   assert.match(overlaySrc, /strict=1/);

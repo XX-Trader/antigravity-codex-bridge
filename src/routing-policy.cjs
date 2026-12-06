@@ -115,10 +115,11 @@ function defaultPolicy() {
     agy_tiers: { ...DEFAULT_AGY_TIERS },
     agy_host_models: { standard: null, complex: null, expert: null },
     agy_probe: { ...DEFAULT_AGY_PROBE, retry_delays_ms: [...DEFAULT_AGY_PROBE.retry_delays_ms] },
-    maintenance: { ...DEFAULT_MAINTENANCE },
+    maintenance: { ...DEFAULT_MAINTENANCE, project_tmp_roots: [...DEFAULT_MAINTENANCE.project_tmp_roots] },
     context_guard: { ...DEFAULT_CONTEXT_GUARD },
     handoff: { ...DEFAULT_HANDOFF },
     diff_review: { ...DEFAULT_DIFF_REVIEW },
+    subagent_cleanup: { enabled: true, max_pullbacks_per_set: 1 },
     agy_model_pools: {},
     subagent_default_model: 'flash',
     subagent_research_model: 'flash_lite',
@@ -362,7 +363,7 @@ function parsePolicy(raw) {
     policy.agy_probe = pr;
   }
   if (raw.maintenance && typeof raw.maintenance === 'object' && !Array.isArray(raw.maintenance)) {
-    const mt = { ...base.maintenance };
+    const mt = { ...base.maintenance, project_tmp_roots: [...base.maintenance.project_tmp_roots] };
     if (typeof raw.maintenance.prune_older_than_days === 'number' && Number.isFinite(raw.maintenance.prune_older_than_days) && raw.maintenance.prune_older_than_days >= 1 && raw.maintenance.prune_older_than_days <= 365) {
       mt.prune_older_than_days = raw.maintenance.prune_older_than_days;
     }
@@ -371,6 +372,34 @@ function parsePolicy(raw) {
     }
     if (typeof raw.maintenance.index_wal_compact_kb === 'number' && Number.isFinite(raw.maintenance.index_wal_compact_kb) && raw.maintenance.index_wal_compact_kb >= 8 && raw.maintenance.index_wal_compact_kb <= 4096) {
       mt.index_wal_compact_kb = Math.floor(raw.maintenance.index_wal_compact_kb);
+    }
+    if (raw.maintenance.auto_prune_enabled !== undefined) {
+      mt.auto_prune_enabled = Boolean(raw.maintenance.auto_prune_enabled);
+    }
+    if (typeof raw.maintenance.auto_prune_interval_hours === 'number' && Number.isFinite(raw.maintenance.auto_prune_interval_hours) && raw.maintenance.auto_prune_interval_hours >= 1 && raw.maintenance.auto_prune_interval_hours <= 720) {
+      mt.auto_prune_interval_hours = round2(raw.maintenance.auto_prune_interval_hours);
+    }
+    if (Array.isArray(raw.maintenance.project_tmp_roots)) {
+      const seenTmpRoots = new Set();
+      const cleanedRoots = [];
+      for (const item of raw.maintenance.project_tmp_roots) {
+        if (typeof item !== 'string' || !item.trim()) continue;
+        const trimmed = item.trim();
+        if (!path.isAbsolute(trimmed)) continue;
+        const abs = path.resolve(trimmed).slice(0, 260);
+        const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+        if (seenTmpRoots.has(key)) continue;
+        seenTmpRoots.add(key);
+        cleanedRoots.push(abs);
+        if (cleanedRoots.length >= 16) break;
+      }
+      mt.project_tmp_roots = cleanedRoots;
+    }
+    if (typeof raw.maintenance.project_tmp_expire_days === 'number' && Number.isFinite(raw.maintenance.project_tmp_expire_days) && raw.maintenance.project_tmp_expire_days >= 1 && raw.maintenance.project_tmp_expire_days <= 365) {
+      mt.project_tmp_expire_days = Math.floor(raw.maintenance.project_tmp_expire_days);
+    }
+    if (typeof raw.maintenance.test_fixture_expire_hours === 'number' && Number.isFinite(raw.maintenance.test_fixture_expire_hours) && raw.maintenance.test_fixture_expire_hours >= 1 && raw.maintenance.test_fixture_expire_hours <= 720) {
+      mt.test_fixture_expire_hours = Math.floor(raw.maintenance.test_fixture_expire_hours);
     }
     policy.maintenance = mt;
   }
@@ -453,6 +482,14 @@ function parsePolicy(raw) {
       dr.prefer_reviewer = raw.diff_review.prefer_reviewer.trim().toLowerCase();
     }
     policy.diff_review = dr;
+  }
+  if (raw.subagent_cleanup && typeof raw.subagent_cleanup === 'object' && !Array.isArray(raw.subagent_cleanup)) {
+    const sc = { ...base.subagent_cleanup };
+    if (raw.subagent_cleanup.enabled !== undefined) sc.enabled = Boolean(raw.subagent_cleanup.enabled);
+    if (typeof raw.subagent_cleanup.max_pullbacks_per_set === 'number' && Number.isFinite(raw.subagent_cleanup.max_pullbacks_per_set) && raw.subagent_cleanup.max_pullbacks_per_set >= 1 && raw.subagent_cleanup.max_pullbacks_per_set <= 5) {
+      sc.max_pullbacks_per_set = Math.floor(raw.subagent_cleanup.max_pullbacks_per_set);
+    }
+    policy.subagent_cleanup = sc;
   }
   if (raw.cooldowns && typeof raw.cooldowns === 'object' && !Array.isArray(raw.cooldowns)) {
     policy.cooldowns = {
@@ -697,6 +734,7 @@ function resolveProjectPolicy(policy, projectScope) {
     context_guard: { ...base.context_guard },
     handoff: { ...base.handoff },
     diff_review: { ...base.diff_review },
+    subagent_cleanup: { ...base.subagent_cleanup },
     agy_model_pools: Object.fromEntries(Object.entries(base.agy_model_pools || {}).map(([k, v]) => [k, { ...v }])),
     subagent_default_model: override?.subagent_default_model || base.subagent_default_model,
     subagent_research_model: base.subagent_research_model,
@@ -3534,6 +3572,157 @@ function resolveSharedQuotaSnapshot(scope, projectPolicy, options = {}) {
 const SAFE_PRUNE_TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'timed_out']);
 const DELIVERED_NOTICE_STATES = new Set(['accepted', 'sent', 'superseded', 'suppressed']);
 
+const PROJECT_TMP_BLACKLIST = new Set([
+  'secrets', 'envs', 'toolchains', 'runtime', 'windows', 'backups', 'cache',
+  'mcp连接', 'codex', 'antigravity', 'diskhealth', 'diskcleanup', 'storagemigration', '_待清理观察区'
+]);
+const PROJECT_TMP_PROTECTED_EXTS = new Set([
+  '.bak', '.backup', '.orig', '.db', '.sqlite', '.sqlite3', '.duckdb', '.parquet',
+  '.pem', '.key', '.p12', '.pfx', '.crt', '.cer', '.env', '.lock', '.kdbx'
+]);
+
+function isProtectedTmpFileName(name) {
+  const lower = String(name || '').toLowerCase();
+  if (!lower) return true;
+  if (lower === '.env' || lower.startsWith('.env.')) return true;
+  return PROJECT_TMP_PROTECTED_EXTS.has(path.extname(lower));
+}
+
+function removeEmptySubdirsNoSymlink(dir, removeSelf = false) {
+  if (!dir || !fs.existsSync(dir)) return 0;
+  let removed = 0;
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return 0; }
+  for (const e of entries) {
+    if (e.isSymbolicLink()) continue;
+    if (e.isDirectory()) {
+      removed += removeEmptySubdirsNoSymlink(path.join(dir, e.name), true);
+    }
+  }
+  if (removeSelf) {
+    try {
+      if (fs.readdirSync(dir).length === 0) {
+        fs.rmdirSync(dir);
+        removed += 1;
+      }
+    } catch {}
+  }
+  return removed;
+}
+
+function pruneProjectTmpRoots({ roots = [], expireDays = 7, nowMs = Date.now(), apply = false } = {}) {
+  const safeDays = typeof expireDays === 'number' && Number.isFinite(expireDays) && expireDays >= 1 ? expireDays : 7;
+  const cutoffMs = nowMs - safeDays * 24 * 3600 * 1000;
+  const resolvedRoots = [];
+  const seenRoots = new Set();
+  for (const raw of roots || []) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const abs = path.resolve(raw.trim());
+    const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+    if (seenRoots.has(key) || !fs.existsSync(abs)) continue;
+    try {
+      const st = fs.lstatSync(abs);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+    } catch { continue; }
+    seenRoots.add(key);
+    resolvedRoots.push(abs);
+  }
+
+  const tmpDirs = [];
+  const seenTmpDirs = new Set();
+  const addTmpDir = d => {
+    const key = process.platform === 'win32' ? d.toLowerCase() : d;
+    if (seenTmpDirs.has(key)) return;
+    seenTmpDirs.add(key);
+    tmpDirs.push(d);
+  };
+
+  for (const root of resolvedRoots) {
+    let level1 = [];
+    try { level1 = fs.readdirSync(root, { withFileTypes: true }); } catch { continue; }
+    for (const e1 of level1) {
+      if (e1.isSymbolicLink() || !e1.isDirectory()) continue;
+      const lower1 = e1.name.toLowerCase();
+      if (PROJECT_TMP_BLACKLIST.has(lower1)) continue;
+      const p1 = path.join(root, e1.name);
+      if (lower1 === '.tmp') {
+        addTmpDir(p1);
+        continue;
+      }
+      let level2 = [];
+      try { level2 = fs.readdirSync(p1, { withFileTypes: true }); } catch { continue; }
+      for (const e2 of level2) {
+        if (e2.isSymbolicLink() || !e2.isDirectory()) continue;
+        const lower2 = e2.name.toLowerCase();
+        if (PROJECT_TMP_BLACKLIST.has(lower2)) continue;
+        const p2 = path.join(p1, e2.name);
+        if (lower2 === '.tmp') {
+          addTmpDir(p2);
+          continue;
+        }
+        const p3 = path.join(p2, '.tmp');
+        try {
+          if (fs.existsSync(p3)) {
+            const st3 = fs.lstatSync(p3);
+            if (!st3.isSymbolicLink() && st3.isDirectory()) {
+              addTmpDir(p3);
+            }
+          }
+        } catch {}
+      }
+    }
+  }
+
+  let deletedFiles = 0;
+  let skippedProtectedFiles = 0;
+  let removedEmptyDirs = 0;
+  let freedBytes = 0;
+
+  const walkTmp = dir => {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.isSymbolicLink()) continue;
+      const fp = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        walkTmp(fp);
+      } else if (e.isFile()) {
+        if (isProtectedTmpFileName(e.name)) {
+          skippedProtectedFiles += 1;
+          continue;
+        }
+        try {
+          const st = fs.statSync(fp);
+          if (st.mtimeMs <= cutoffMs) {
+            if (apply) {
+              fs.unlinkSync(fp);
+            }
+            deletedFiles += 1;
+            freedBytes += st.size;
+          }
+        } catch {}
+      }
+    }
+  };
+
+  for (const tmpDir of tmpDirs) {
+    walkTmp(tmpDir);
+    if (apply) {
+      removedEmptyDirs += removeEmptySubdirsNoSymlink(tmpDir, false);
+    }
+  }
+
+  return {
+    roots: resolvedRoots,
+    scanned_tmp_dirs: tmpDirs.length,
+    deleted_files: deletedFiles,
+    skipped_protected_files: skippedProtectedFiles,
+    removed_empty_dirs: removedEmptyDirs,
+    freed_bytes: freedBytes,
+    freed_mb: round2(freedBytes / 1048576)
+  };
+}
+
 function pruneBridgeRuntimeCache(options = {}) {
   const nowMs = options.nowMs ?? Date.now();
   const apply = options.apply === true;
@@ -3559,7 +3748,8 @@ function pruneBridgeRuntimeCache(options = {}) {
     probe_logs: { files: 0, bytes: 0 },
     expired_handoffs: { files: 0, bytes: 0 },
     expired_review_packets: { files: 0, bytes: 0 },
-    stale_handoff_tmp: { files: 0, bytes: 0 }
+    stale_handoff_tmp: { files: 0, bytes: 0 },
+    stale_project_tmp: { files: 0, bytes: 0 }
   };
 
   const recordCandidate = (category, filePath, size) => {
@@ -3775,6 +3965,29 @@ function pruneBridgeRuntimeCache(options = {}) {
     }
   }
 
+  let projectTmpSummary = {
+    roots: [],
+    scanned_tmp_dirs: 0,
+    deleted_files: 0,
+    skipped_protected_files: 0,
+    removed_empty_dirs: 0,
+    freed_bytes: 0,
+    freed_mb: 0
+  };
+  if (!handoffsOnly && options.includeProjectTmp !== false) {
+    const rawTmpRoots = Array.isArray(options.projectTmpRoots)
+      ? options.projectTmpRoots
+      : (Array.isArray(options.policy?.maintenance?.project_tmp_roots) ? options.policy.maintenance.project_tmp_roots : []);
+    if (rawTmpRoots.length > 0) {
+      const expireDays = options.projectTmpExpireDays ?? options.policy?.maintenance?.project_tmp_expire_days ?? DEFAULT_MAINTENANCE.project_tmp_expire_days;
+      projectTmpSummary = pruneProjectTmpRoots({ roots: rawTmpRoots, expireDays, nowMs, apply });
+      candidateFiles += projectTmpSummary.deleted_files;
+      freedBytes += projectTmpSummary.freed_bytes;
+      byCategory.stale_project_tmp.files += projectTmpSummary.deleted_files;
+      byCategory.stale_project_tmp.bytes += projectTmpSummary.freed_bytes;
+    }
+  }
+
   return {
     dry_run: !apply,
     handoffs_only: handoffsOnly,
@@ -3790,8 +4003,56 @@ function pruneBridgeRuntimeCache(options = {}) {
     freed_mb: round2(freedBytes / 1048576),
     by_category: Object.fromEntries(Object.entries(byCategory).map(([k, v]) => [k, { files: v.files, mb: round2(v.bytes / 1048576) }])),
     handoffs: handoffsSummary,
+    project_tmp: projectTmpSummary,
     worktree_audit: worktreeAudit
   };
+}
+
+function runScheduledBridgeMaintenanceIfDue({ dataRoots = [], policy = null, policyPath = null, nowMs = Date.now(), apply = true } = {}) {
+  const effectivePolicy = policy || (policyPath ? loadRoutingPolicy(policyPath) : defaultPolicy());
+  const mt = { ...DEFAULT_MAINTENANCE, ...(effectivePolicy?.maintenance || {}) };
+  if (mt.auto_prune_enabled === false) {
+    return { skipped: true, reason: 'disabled' };
+  }
+  const intervalHours = Math.max(1, Number(mt.auto_prune_interval_hours ?? DEFAULT_MAINTENANCE.auto_prune_interval_hours));
+  const stateFile = policyPath
+    ? path.join(path.dirname(path.resolve(policyPath)), 'auto-prune-state.json')
+    : (dataRoots[0] ? path.join(path.resolve(dataRoots[0]), 'auto-prune-state.json') : null);
+  if (stateFile && fs.existsSync(stateFile)) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      const lastMs = Date.parse(prev?.last_run_at || '');
+      if (Number.isFinite(lastMs) && (nowMs - lastMs) < intervalHours * 3600 * 1000) {
+        return { skipped: true, reason: 'throttled', last_run_at: prev.last_run_at };
+      }
+    } catch {}
+  }
+  const report = pruneBridgeRuntimeCache({
+    dataRoots,
+    policy: effectivePolicy,
+    policyPath,
+    olderThanDays: mt.prune_older_than_days,
+    keepProbeLogs: mt.keep_probe_logs,
+    apply,
+    nowMs
+  });
+  if (apply && stateFile) {
+    try {
+      saveAtomic(stateFile, {
+        schema: 1,
+        last_run_at: new Date(nowMs).toISOString(),
+        candidate_files: report.candidate_files,
+        freed_mb: report.freed_mb,
+        handoffs: {
+          archived: report.handoffs?.archived_files || 0,
+          deleted_handoffs: report.handoffs?.deleted_archived_handoffs || 0,
+          deleted_reviews: report.handoffs?.deleted_review_packets || 0
+        },
+        project_tmp_deleted: report.project_tmp?.deleted_files || 0
+      });
+    } catch {}
+  }
+  return { skipped: false, state_file: stateFile, report };
 }
 
 module.exports = {
@@ -3823,7 +4084,9 @@ module.exports = {
   defaultCodexSessionsDir,
   defaultAgyProbeHome,
   rotateAgyProbeLogs,
+  pruneProjectTmpRoots,
   pruneBridgeRuntimeCache,
+  runScheduledBridgeMaintenanceIfDue,
   takeQuotaRefreshClaim,
   loadRoutingPolicy,
   saveRoutingPolicy,

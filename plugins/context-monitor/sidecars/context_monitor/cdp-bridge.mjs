@@ -2,11 +2,11 @@ import crypto from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import http from 'node:http';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { loadOverlayBundleSource } from './overlay/assemble.mjs';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
 export const OVERLAY_VERSION = '2026.12.06.16';
+export { loadOverlayBundleSource };
 
 export function resolveDevToolsPortCandidates(env = process.env, platform = process.platform, homeDir = homedir()) {
   const out = [];
@@ -276,7 +276,7 @@ export function createCdpOverlayBridge({ getContext, getHistory, updateSettings,
   const injectedTargets = new Set();
 
   function readOverlaySource() {
-    return readFileSync(join(__dirname, 'overlay.js'), 'utf8');
+    return loadOverlayBundleSource();
   }
 
   async function ensureBridgeServer() {

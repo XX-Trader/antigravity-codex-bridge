@@ -31,6 +31,10 @@ const {
   evaluateDiffReviewStopGate,
   buildDiffReviewPromptGuidance
 } = require('./diff-review-guard.cjs');
+const {
+  buildSubagentCleanupReminder,
+  evaluateSubagentCleanupStopGate
+} = require('./subagent-cleanup-guard.cjs');
 
 const real = p => fs.realpathSync(p);
 const same = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
@@ -304,6 +308,7 @@ function contextHook(payload, projects, options = {}) {
     preferredEngine: route.preferred_engine,
     bridgeRoot: options.bridgeRoot
   });
+  const subagentCleanupReminder = buildSubagentCleanupReminder(payload?.transcriptPath, { ...options, projectPolicy });
   const fingerprint = JSON.stringify({
     mode: route.mode,
     preferred: route.preferred_engine,
@@ -311,6 +316,7 @@ function contextHook(payload, projects, options = {}) {
     updated_at: rawPolicy.updated_at || null,
     context_level: ctxGuard.level,
     diff_review_enabled: diffReviewGuidance.enabled,
+    pending_review_subagents: subagentCleanupReminder.key || null,
     pool_linear_ok: Object.fromEntries(Object.entries(route.agy_model_pools || {}).map(([k, v]) => [k, Boolean(v?.linear_quota_available)])),
     quant_reminder: route.thinking_guidance?.matches_required === false ? route.thinking_guidance.required_thinking_model : null,
     pool_stopped: Boolean(route.thinking_guidance?.current_model_pool_stopped),
@@ -393,6 +399,7 @@ function contextHook(payload, projects, options = {}) {
   if (route.exhaustion_handover?.guidance) lines.push(`[额度耗尽与交接] ${route.exhaustion_handover.guidance}`);
   if (route.thinking_guidance?.reminder) lines.push(`${route.thinking_guidance.current_model_pool_stopped ? '[模型池硬停告警]' : '[思考模型提示]'} ${route.thinking_guidance.reminder}`);
   if (ctxGuard.should_notify && ctxGuard.notice) lines.push(ctxGuard.notice);
+  if (subagentCleanupReminder.needed && subagentCleanupReminder.notice) lines.push(subagentCleanupReminder.notice);
   if (active.count > 0) lines.push(`[并发防撞] 当前项目有 ${active.count} 个活跃 Codex 任务；AGY 写操作请避开重叠文件或使用 Workspace="share"。`);
 
   return {
@@ -446,6 +453,9 @@ function stopHook(payload, projects, options = {}) {
     const fallbackPolicyPath = options.policyPath || defaultPolicyPath(projects?.[0] || null);
     if (!fallbackPolicyPath) return {};
     const rawPolicy = options.policy || loadRoutingPolicy(fallbackPolicyPath, { defaultMode: options.defaultMode || 'auto', nowMs: options.nowMs });
+    let excludedScopes = [];
+    let excludedPolicy = rawPolicy;
+    let excludedGuardFile = options.guardStateFile || defaultGuardStatePath(fallbackPolicyPath, null);
     if (isBridgeSelfWorkspace(workspaces, options) && workspaces.length) {
       let selfRoot;
       try { selfRoot = real(workspaces[0]); } catch { selfRoot = path.resolve(workspaces[0]); }
@@ -453,6 +463,9 @@ function stopHook(payload, projects, options = {}) {
       const selfGuardFile = options.guardStateFile || defaultGuardStatePath(fallbackPolicyPath, selfScope);
       const selfGuardCooldown = readGuardQuotaCooldown(selfGuardFile, options.nowMs);
       const selfPolicy = { ...resolveProjectPolicy(rawPolicy, selfScope), ...(selfGuardCooldown ? { guard_quota_cooldown: selfGuardCooldown } : {}) };
+      excludedScopes = [selfScope];
+      excludedPolicy = selfPolicy;
+      excludedGuardFile = selfGuardFile;
       let selfAgyPacing = null;
       let selfAgyPools = null;
       try {
@@ -476,13 +489,19 @@ function stopHook(payload, projects, options = {}) {
       const diffReply = evaluateDiffReviewStopGate(payload, [selfScope], selfPolicy, {
         ...options,
         policyPath: fallbackPolicyPath,
-        guardStateFile: options.guardStateFile || defaultGuardStatePath(fallbackPolicyPath, selfScope),
+        guardStateFile: selfGuardFile,
         codexExhausted: true,
         agyPacing: selfAgyPacing,
         agyModelPools: selfAgyPools
       });
       if (diffReply?.decision === 'continue') return diffReply;
     }
+    const excludedCleanupReply = evaluateSubagentCleanupStopGate(payload, excludedScopes, excludedPolicy, {
+      ...options,
+      policyPath: fallbackPolicyPath,
+      guardStateFile: excludedGuardFile
+    });
+    if (excludedCleanupReply?.decision === 'continue') return excludedCleanupReply;
     return evaluateContextStopAutoHandoff(payload, [], rawPolicy, {
       ...options,
       policyPath: fallbackPolicyPath,
@@ -536,6 +555,12 @@ function stopHook(payload, projects, options = {}) {
     agyModelPools: stopAgyModelPools
   });
   if (diffReply?.decision === 'continue') return diffReply;
+  const cleanupReply = evaluateSubagentCleanupStopGate(payload, activeScopes, stopProjectPolicy, {
+    ...options,
+    policyPath,
+    guardStateFile: stopGuardFile
+  });
+  if (cleanupReply?.decision === 'continue') return cleanupReply;
   return evaluateContextStopAutoHandoff(payload, activeScopes, selected.policy, {
     ...options,
     policyPath,
