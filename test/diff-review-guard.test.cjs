@@ -7,6 +7,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
   const {
   isSourceFile,
+  isTestFile,
   isQuantStrategySourceFile,
   inspectWorkingTreeDiff,
   pickQuotaPreferredEngine,
@@ -110,12 +111,12 @@ test('Stop hook skips small or doc-only changes, pulls back once for significant
   }, projects, { policyPath, nowMs: BASE_NOW + 1000 });
   assert.deepEqual(smallStop, {});
 
-  // Now make a significant 50-line source change -> Stop hook should pull back once
+  // Now make a significant 50-line source change -> Stop hook should pull back once (fixture min_changed_lines=40)
   const bigLines = Array.from({ length: 50 }, (_, i) => `const v${i} = ${i};`).join('\n') + '\n';
   fs.writeFileSync(path.join(project, 'src', 'app.js'), bigLines, 'utf8');
-  const diffInfo = inspectWorkingTreeDiff(project);
+  const diffInfo = inspectWorkingTreeDiff(project, { diffReviewConfig: { min_changed_lines: 40, min_changed_files: 3 } });
   assert.equal(diffInfo.is_significant, true);
-  assert.ok(diffInfo.source_changed_lines >= 45);
+  assert.ok(diffInfo.prod_added_lines >= 45);
 
   const firstStop = stopHook({
     conversationId: CONV_A,
@@ -175,7 +176,7 @@ test('Stop hook skips small or doc-only changes, pulls back once for significant
 
 test('buildReviewDiffPacket produces clean diff packet and supports --mark-reviewed', t => {
   const { root, project, data, policyPath } = makeGitFixture(t);
-  const bigLines = Array.from({ length: 45 }, (_, i) => `export const x${i} = ${i};`).join('\n') + '\n';
+  const bigLines = Array.from({ length: 160 }, (_, i) => `export const x${i} = ${i};`).join('\n') + '\n';
   fs.writeFileSync(path.join(project, 'src', 'new_module.js'), bigLines, 'utf8');
 
   const storageDir = path.join(root, 'handoffs');
@@ -184,7 +185,7 @@ test('buildReviewDiffPacket produces clean diff packet and supports --mark-revie
     scope: { project, data },
     policyPath,
     storageDir,
-    goal: '新增模块 x0..x44',
+    goal: '新增模块 x0..x159',
     testSummary: '单元测试全绿',
     conversationId: CONV_A,
     markReviewed: true,
@@ -197,7 +198,8 @@ test('buildReviewDiffPacket produces clean diff packet and supports --mark-revie
   assert.equal(fs.existsSync(pkt.packet_file), true);
   assert.match(pkt.packet_file, /[\\/]reviews[\\/]\d{4}-\d{2}-\d{2}[\\/]\d{8}-\d{4}-review-diff-/);
   const content = fs.readFileSync(pkt.packet_file, 'utf8');
-  assert.match(content, /新增模块 x0\.\.x44/);
+  assert.match(content, /新增模块 x0\.\.x159/);
+  assert.match(content, /快审控耗原则/);
   assert.match(content, /new_module\.js/);
 
   // Since marked_reviewed=true, evaluateDiffReviewStopGate must pass cleanly
@@ -260,8 +262,8 @@ test('non-quant complex changes pick Gemini vs Codex by quota and NEVER auto-pic
     }
   });
 
-  // High-risk path (src/router.js) with >= 15 changed lines -> classified as complex/high-risk
-  const routerLines = Array.from({ length: 24 }, (_, i) => `export const routeStep${i} = ${i};`).join('\n') + '\n';
+  // High-risk path (src/router.js) with >= 40 added production lines -> classified as complex/high-risk
+  const routerLines = Array.from({ length: 45 }, (_, i) => `export const routeStep${i} = ${i};`).join('\n') + '\n';
   fs.writeFileSync(path.join(project, 'src', 'router.js'), routerLines, 'utf8');
   postToolHook({
     conversationId: CONV_A,
@@ -311,7 +313,8 @@ test('non-quant complex changes pick Gemini vs Codex by quota and NEVER auto-pic
   });
   assert.equal(pktGeminiMore.ok, true);
   assert.equal(pktGeminiMore.is_complex, true);
-  assert.match(pktGeminiMore.recommended_reviewer, /^新建 invoke_subagent\(Model="inherit"/);
+  assert.match(pktGeminiMore.recommended_reviewer, /^新建 invoke_subagent\(TypeName="research", Model="inherit"/);
+  assert.match(pktGeminiMore.recommended_reviewer, /manage_subagents\(kill\)/);
   assert.match(pktGeminiMore.recommended_reviewer, /Gemini 可用余量 70% ≥ Codex 余量 30%/);
   assert.doesNotMatch(pktGeminiMore.recommended_reviewer, /claude-opus-5-5-high/);
 
@@ -401,7 +404,7 @@ test('non-quant complex changes pick Gemini vs Codex by quota and NEVER auto-pic
   fs.mkdirSync(path.join(project, 'src', 'strategies'), { recursive: true });
   fs.writeFileSync(
     path.join(project, 'src', 'strategies', 'momentum_strategy.py'),
-    Array.from({ length: 24 }, (_, i) => `signal_${i} = ${i} * 0.1`).join('\n') + '\n',
+    Array.from({ length: 35 }, (_, i) => `signal_${i} = ${i} * 0.1`).join('\n') + '\n',
     'utf8'
   );
   // 2b-1) When Claude has NO linear quota (ahead of linear pace: 84.99% used vs 32.31% target, 4.49 days left), Claude MUST be blocked!
@@ -596,4 +599,54 @@ test('non-quant complex changes pick Gemini vs Codex by quota and NEVER auto-pic
 
   assert.equal(evaluateReviewPoolEligibility({ poolName: 'claude', isQuantOnly: true }, claudeLinearExhausted).eligible, false);
   assert.equal(evaluateReviewPoolEligibility({ poolName: 'claude', isQuantOnly: true }, claudeLinearOk).eligible, true);
+});
+
+test('Plan B tiered diff-review ignores pure deletions, test-only additions, and small edits under default 150-line threshold', t => {
+  const { project, git } = makeGitFixture(t);
+  assert.equal(isTestFile('test/foo.test.cjs'), true);
+  assert.equal(isTestFile('src/app.spec.ts'), true);
+  assert.equal(isTestFile('src/test_router.py'), true);
+  assert.equal(isTestFile('pkg/router_test.go'), true);
+  assert.equal(isTestFile('src/app.js'), false);
+
+  // Commit a 220-line legacy file, then DELETE 200 lines of it -> pure deletion MUST NOT trigger review!
+  const legacyLines = Array.from({ length: 220 }, (_, i) => `const legacy${i} = ${i};`).join('\n') + '\n';
+  fs.writeFileSync(path.join(project, 'src', 'legacy.js'), legacyLines, 'utf8');
+  git('add', '.');
+  git('commit', '-m', 'add legacy');
+
+  fs.writeFileSync(path.join(project, 'src', 'legacy.js'), 'const legacy0 = 0;\n', 'utf8');
+  const pureDeleteDiff = inspectWorkingTreeDiff(project);
+  assert.equal(pureDeleteDiff.available, true);
+  assert.ok(pureDeleteDiff.deleted_lines >= 200);
+  assert.equal(pureDeleteDiff.prod_added_lines, 0);
+  assert.equal(pureDeleteDiff.is_significant, false, 'Pure code deletions must NEVER trigger automatic diff review');
+
+  // Add 220 lines in test files (both tests/ dir and root test_*.py) -> test-only additions MUST NOT trigger review!
+  fs.mkdirSync(path.join(project, 'tests'), { recursive: true });
+  fs.writeFileSync(path.join(project, 'tests', 'router.test.js'), Array.from({ length: 220 }, (_, i) => `assert(${i} === ${i});`).join('\n') + '\n', 'utf8');
+  fs.writeFileSync(path.join(project, 'src', 'test_router.py'), Array.from({ length: 60 }, (_, i) => `assert ${i} == ${i}`).join('\n') + '\n', 'utf8');
+  const testOnlyDiff = inspectWorkingTreeDiff(project);
+  assert.equal(testOnlyDiff.prod_added_lines, 0);
+  assert.equal(testOnlyDiff.is_significant, false, 'Test-only additions (even mentioning router) must NEVER trigger automatic diff review');
+
+  // Trailing-newline boundary: 39-line untracked high-risk file MUST count as 39 lines (<40), not 40!
+  fs.writeFileSync(path.join(project, 'src', 'router.js'), Array.from({ length: 39 }, (_, i) => `const r${i} = ${i};`).join('\n') + '\n', 'utf8');
+  const exact39Diff = inspectWorkingTreeDiff(project);
+  assert.equal(exact39Diff.prod_added_lines, 39);
+  assert.equal(exact39Diff.is_significant, false, '39-line untracked high-risk file must not off-by-one into >=40');
+
+  // Staged + unstaged edit to the same file must NOT double-count added lines against HEAD
+  fs.writeFileSync(path.join(project, 'src', 'app.js'), Array.from({ length: 80 }, (_, i) => `const a${i} = ${i};`).join('\n') + '\n', 'utf8');
+  git('add', 'src/app.js');
+  fs.writeFileSync(path.join(project, 'src', 'app.js'), Array.from({ length: 82 }, (_, i) => `const a${i} = ${i};`).join('\n') + '\n', 'utf8');
+  const stagedAndUnstaged = inspectWorkingTreeDiff(project);
+  assert.ok(stagedAndUnstaged.prod_added_lines < 130, `Expected no double-count (<130), got ${stagedAndUnstaged.prod_added_lines}`);
+  assert.equal(stagedAndUnstaged.is_significant, false, 'Small edits (<150 total prod added & <40 high-risk added) must NOT trigger review');
+
+  // Once total added production lines reaches >= 150 -> triggers cleanly
+  fs.writeFileSync(path.join(project, 'src', 'app.js'), Array.from({ length: 135 }, (_, i) => `const a${i} = ${i};`).join('\n') + '\n', 'utf8');
+  const largeDiff = inspectWorkingTreeDiff(project);
+  assert.equal(largeDiff.is_significant, true);
+  assert.ok(largeDiff.prod_added_lines >= 150);
 });

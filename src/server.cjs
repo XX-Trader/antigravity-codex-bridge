@@ -190,12 +190,15 @@ function handoffObject(body) {
   }
   return null;
 }
+const HIGH_RISK_SKIP_REVIEW_RE = /策略|因子|回测|选股|择时|仓位|下单|风控|数据库迁移|架构重构|重设计|删除表|清空数据|(?:^|[^a-zA-Z0-9])(?:strateg(?:y|ies)|alpha|factor(?:s)?|backtest(?:er|ing)?|signal(?:s)?|portfolio|rebalanc(?:e|er|ing)|order|trade|migration|schema|architect(?:ure)?|refactor|drop\s+table|truncate)(?:[^a-zA-Z0-9]|$)/i;
+
 function reviewVersion(job) {
   return crypto.createHash('sha256').update(JSON.stringify({ job_id: job.job_id, cwd: job.cwd, sandbox: job.sandbox,
     prompt: job.prompt, original: job.request_context?.original_text ?? null,
     followups: (job.request_context?.followups || []).map(row => row.text),
     review_followup: job.review_followup || null, execution_followup: job.execution_followup || null,
     execution_constraints: job.execution_constraints || [], review_route: job.review_route || null, review_only: job.review_only === true,
+    ...(job.skip_review ? { skip_review: true } : {}),
     ...(job.context_review ? { context_review: job.context_review } : {}), ...(job.execution_route ? { execution_route: job.execution_route } : {}) }), 'utf8').digest('hex');
 }
 function contextReview(job, history) {
@@ -698,7 +701,7 @@ class Broker {
     } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   }
   summary(job, sharedNotificationContext = null) {
-    return { ...Object.fromEntries(['job_id', 'status', 'cwd', 'sandbox', 'thread_id', 'topic_id', 'topic', 'conversation_id', 'created_at', 'started_at', 'ended_at', 'exit_code', 'error', 'worker_pid', 'child_pid', 'parent_job_id', 'attempt', 'capacity_retry_at', 'execution_used_ms', 'timeout_seconds', 'termination', 'prior_status', 'chat_title', 'notification_error', 'concurrency', 'handoff', 'plan_decision', 'stage', 'plan_review', 'review_followup', 'execution_block', 'execution_followup', 'execution_constraints', 'execution_state', 'verification_state', 'background_commands', 'execution_route', 'configuration_error', 'context_review', 'review_route', 'review_only', 'loop_guard', 'loop_reset', 'execution_report', 'repair_round_failed'].filter(k => job[k] !== undefined).map(k => [k, job[k]])), request_context: requestContextSummary(job), execution_environment: job.sandbox === 'danger-full-access' ? 'host' : 'sandbox', chat: chatAccess(job.thread_id), notification: job.job_id ? notificationSummary(this.jobPath(job.job_id), sharedNotificationContext) : null, model: job.settings?.model || null, reasoning_effort: job.settings?.reasoning_effort || null, service_tier: job.settings?.service_tier || null, web_search: job.settings?.web_search || null, attempt_total: job.attempts?.length || 0, attempts: (job.attempts || []).slice(-6) };
+    return { ...Object.fromEntries(['job_id', 'status', 'cwd', 'sandbox', 'thread_id', 'topic_id', 'topic', 'conversation_id', 'created_at', 'started_at', 'ended_at', 'exit_code', 'error', 'worker_pid', 'child_pid', 'parent_job_id', 'attempt', 'capacity_retry_at', 'execution_used_ms', 'timeout_seconds', 'termination', 'prior_status', 'chat_title', 'notification_error', 'concurrency', 'handoff', 'plan_decision', 'stage', 'plan_review', 'review_followup', 'execution_block', 'execution_followup', 'execution_constraints', 'execution_state', 'verification_state', 'background_commands', 'execution_route', 'configuration_error', 'context_review', 'review_route', 'review_only', 'skip_review', 'loop_guard', 'loop_reset', 'execution_report', 'repair_round_failed'].filter(k => job[k] !== undefined).map(k => [k, job[k]])), request_context: requestContextSummary(job), execution_environment: job.sandbox === 'danger-full-access' ? 'host' : 'sandbox', chat: chatAccess(job.thread_id), notification: job.job_id ? notificationSummary(this.jobPath(job.job_id), sharedNotificationContext) : null, model: job.settings?.model || null, reasoning_effort: job.settings?.reasoning_effort || null, service_tier: job.settings?.service_tier || null, web_search: job.settings?.web_search || null, attempt_total: job.attempts?.length || 0, attempts: (job.attempts || []).slice(-6) };
   }
   start(input, resumption = null) {
     if (process.env.CODEX_EXECUTOR_CHILD === '1') throw new Error('Recursive Codex delegation is disabled');
@@ -711,6 +714,7 @@ class Broker {
     if (input.reasoning_effort !== undefined && !efforts.has(input.reasoning_effort)) throw new Error('reasoning_effort must be low, medium or high');
     if (input.model !== undefined) selectedModel(input.model, this.settings.model_aliases);
     if (input.review_only !== undefined && typeof input.review_only !== 'boolean') throw new Error('review_only must be boolean');
+    if (input.skip_review !== undefined && typeof input.skip_review !== 'boolean') throw new Error('skip_review must be boolean');
     const cwd = fs.realpathSync(input.cwd || this.settings.project);
     if (!fs.statSync(cwd).isDirectory() || !withinProjectOrWorktree(this.settings.project, cwd)) throw new Error('cwd is outside the configured project');
     const sandbox = executionSandbox(input, this.settings);
@@ -731,6 +735,19 @@ class Broker {
     const review_route = reviewRoute(input, taskSettings, parent || topicParent);
     const review_only = input.review_only ?? parent?.review_only ?? topicParent?.review_only ?? false;
     if (!review_only && (parent?.review_only || topicParent?.review_only) && (typeof input.user_followup !== 'string' || !input.user_followup.trim())) throw new Error('Moving from review-only to execution requires the actual human instruction in user_followup');
+    const skip_review = input.skip_review === true;
+    if (skip_review) {
+      if (review_only) throw new Error('skip_review cannot be combined with review_only');
+      if (input.review_category === 'quant') throw new Error('skip_review cannot be used with explicit review_category="quant"');
+      if (parent || topicParent || resumption || input.parent_job_id || input.topic_id || input.session_id || input.review_followup !== undefined || input.plan_decision !== undefined || input.execution_followup !== undefined) {
+        throw new Error('skip_review is only allowed for brand-new standalone matters, never continuations or pending reviews/decisions');
+      }
+      if (input.execution_tier !== 'simple' || execution_route.tier !== 'simple') throw new Error('skip_review is only allowed for execution_tier="simple" low-risk mechanical tasks');
+      const riskText = [input.user_request, input.user_followup, input.prompt, input.topic].filter(Boolean).join('\n');
+      if (HIGH_RISK_SKIP_REVIEW_RE.test(riskText)) {
+        throw new Error('skip_review cannot bypass first-round review for strategy/backtest/trade/migration/architecture tasks');
+      }
+    }
     const id = crypto.randomBytes(12).toString('hex');
     const dir = path.dirname(this.jobPath(id));
     const topicId = parent?.topic_id || input.topic_id || id, sessionId = parent?.thread_id || topicParent?.thread_id || resumption?.id || null;
@@ -747,7 +764,7 @@ class Broker {
       const context_review = contextReview({ review_only, thread_id: sessionId, topic_id: topicId, cwd }, matterJobs);
       if (taskSettings.execution_models) {
         if (!review_only) assertAvailable(taskSettings, taskSettings.model);
-        if (!context_review) assertAvailable(taskSettings, review_route.model);
+        if (!context_review && !skip_review) assertAvailable(taskSettings, review_route.model);
       }
       const decided = new Set(matterJobs.map(j => j.plan_decision?.refusal_job_id).filter(Boolean));
       const resetAt = matterJobs.filter(j => j.loop_reset).map(j => j.created_at).sort().at(-1);
@@ -804,14 +821,16 @@ class Broker {
       fs.mkdirSync(dir);
       const job = {
         job_id: id, status: 'queued', created_at: stamp(), cwd, sandbox,
-        prompt: input.prompt, request_context, stage: context_review ? 'execute' : 'review', ...(context_review ? { context_review } : {}), ...(humanReset ? { loop_reset: { human_reply_job_id: id, refusal_job_id: plan_decision.refusal_job_id } } : {}), ...(review_followup ? { review_followup } : {}), ...(plan_decision ? { plan_decision } : {}), ...(execution_followup ? { execution_followup, execution_constraints } : {}), timeout_seconds: input.timeout_seconds ?? 0,
+        prompt: input.prompt, request_context, stage: (context_review || skip_review) ? 'execute' : 'review', ...(context_review ? { context_review } : {}), ...(skip_review ? { skip_review: true } : {}), ...(humanReset ? { loop_reset: { human_reply_job_id: id, refusal_job_id: plan_decision.refusal_job_id } } : {}), ...(review_followup ? { review_followup } : {}), ...(plan_decision ? { plan_decision } : {}), ...(execution_followup ? { execution_followup, execution_constraints } : {}), timeout_seconds: input.timeout_seconds ?? 0,
         settings: taskSettings, execution_route, review_route, review_only, concurrency: 'unlimited', notification_schema: 2, topic_id: topicId, topic: parent?.topic || topicParent?.topic || input.topic?.trim() || taskTitle({ prompt: input.prompt }),
         ...(input.conversation_id ? { conversation_id: input.conversation_id } : {}),
         ...(parent ? { parent_job_id: parent.job_id, thread_id: parent.thread_id, ...(parent.chat_title ? { chat_title: parent.chat_title } : {}) } : {}),
         ...(!parent && topicParent?.thread_id ? { parent_job_id: topicParent.job_id, thread_id: topicParent.thread_id } : {}),
         ...(resumption ? { resumed_session: true, thread_id: resumption.id } : {})
       };
-      job.plan_review = { status: context_review ? 'context' : 'pending', plan_sha256: reviewVersion(job), allowed_scope: [], evidence: [] };
+      job.plan_review = skip_review && !context_review
+        ? { status: 'skipped_simple', source: 'simple_fast_path', plan_sha256: reviewVersion(job), allowed_scope: [], evidence: [], reason: 'Simple-tier low-risk mechanical task fast path (first-round review skipped)' }
+        : { status: context_review ? 'context' : 'pending', plan_sha256: reviewVersion(job), allowed_scope: [], evidence: [] };
       save(path.join(dir, 'job.json'), job);
       const worker = spawn(process.execPath, [__filename, '--worker', path.join(dir, 'job.json')], {
         detached: true, windowsHide: true, stdio: 'ignore', env: process.env
@@ -1547,7 +1566,7 @@ async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay
     // Reattach an explicitly restarted owned worker to its saved wait. Never
     // launch another model or replay the command before collecting that result.
     update({ status: 'running', started_at: job.started_at || stamp(), worker_pid: process.pid, attempts: recovery ? job.attempts || [] : [] });
-    notify('started', 'started', job.context_review ? '已续接原会话，由 Codex 结合上下文核查本轮方案。' : '已开始独立核查方案；审核通过后才进入执行。');
+    notify('started', 'started', job.context_review ? '已续接原会话，由 Codex 结合上下文核查本轮方案。' : (job.skip_review ? '轻量明确任务（simple）已启用免首轮审核直通，直接进入执行。' : '已开始独立核查方案；审核通过后才进入执行。'));
     if (recovery) {
       executionUsed += Math.max(0, Date.now() - Date.parse(recovery.started_at));
       if (!await collectBackground(recovery.id)) return;
@@ -1561,7 +1580,19 @@ async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay
       validateJobModels(job, policySettings);
       if (!reviewing) {
         const validContext = job.context_review && job.plan_review.status === 'context' && JSON.stringify(job.context_review) === JSON.stringify(inheritedReview);
-        if (!(job.context_review ? validContext : job.plan_review.status === 'approved') || job.plan_review.plan_sha256 !== reviewVersion(job)) throw new Error('Review or saved session context does not match this execution input; execution was not started');
+        const fastPathRiskText = [job.request_context?.original_text, ...(job.request_context?.followups || []).map(r => r.text), job.prompt, job.topic].filter(Boolean).join('\n');
+        const validSimpleFastPath = job.skip_review === true
+          && !job.review_only
+          && !job.parent_job_id
+          && !job.resumed_session
+          && !job.review_followup
+          && !job.plan_decision
+          && !job.execution_followup
+          && job.execution_route?.tier === 'simple'
+          && job.plan_review?.status === 'skipped_simple'
+          && job.plan_review?.source === 'simple_fast_path'
+          && !HIGH_RISK_SKIP_REVIEW_RE.test(fastPathRiskText);
+        if (!(job.context_review ? validContext : (validSimpleFastPath || job.plan_review.status === 'approved')) || job.plan_review.plan_sha256 !== reviewVersion(job)) throw new Error('Review or saved session context does not match this execution input; execution was not started');
       }
       update({ attempt, status: 'running', capacity_retry_at: null });
       if (attempt > 1) notify(`resumed-${attempt}`, 'resumed', `原模型、原会话续跑，第 ${attempt} 次启动。`);
@@ -1724,6 +1755,7 @@ const requestFields = {
   execution_tier: { type: 'string', enum: ['simple', 'standard', 'complex', 'expert'], description: 'Execution difficulty tier: simple small changes/queries, standard well-defined implementation, complex cross-module diagnosis/exploration, expert exceptionally difficult problems requiring the highest configured capability. The local policy maps tiers to approved execution models. Omit on continuation to retain its model.' },
   review_category: { type: 'string', enum: ['general', 'quant'], description: 'Review domain, independent of the execution model. Inferred from project/task context when omitted.' },
   review_only: { type: 'boolean', description: 'True for plan-review-only requests: approval ends the job without execution. Continuations retain this mode; moving to implementation requires an actual human instruction in user_followup.' },
+  skip_review: { type: 'boolean', description: 'Optional fast path strictly for execution_tier="simple" low-risk mechanical tasks (small edits, file cleanup, single-step verified script runs). Skips the first-round independent review turn to save latency and tokens. Rejected for non-simple tiers, review_only, or strategy/backtest/trade/migration/architecture tasks.' },
   user_request: { type: 'string', minLength: 1, maxLength: 60000, description: 'Verbatim human request, separate from prompt (the planner summary/implementation advice). Supply on new matters. Immutable once captured; omit or repeat exactly on continuation. Never invent missing original text.' },
   user_followup: { type: 'string', minLength: 1, maxLength: 60000, description: 'Verbatim new human clarification/decision, appended to the saved request history. Not a replacement summary or evidence of approval by itself.' },
   review_followup: { ...object({ review_job_id: idSchema, response: { type: 'string', minLength: 1, maxLength: 8000 } }, ['review_job_id', 'response']), description: 'Respond to an unresolved technical review in the same matter: explain revisions or added evidence. This never approves the plan; Codex reviews the new version before execution. Human scope/authorization changes still require plan_decision and the actual user reply.' },

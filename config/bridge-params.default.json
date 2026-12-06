@@ -100,10 +100,10 @@
   },
   "diff_review": {
     "mode": "auto",
-    "min_changed_lines": 40,
-    "min_changed_files": 3,
-    "complex_min_changed_lines": 150,
-    "complex_min_changed_files": 5,
+    "min_changed_lines": 150,
+    "min_changed_files": 5,
+    "complex_min_changed_lines": 200,
+    "complex_min_changed_files": 6,
     "max_pullbacks_per_diff": 1,
     "prefer_reviewer": "auto"
   },

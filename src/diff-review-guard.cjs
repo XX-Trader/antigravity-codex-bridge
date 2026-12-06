@@ -30,6 +30,7 @@ const INDEPENDENT_REVIEW_ROLE_RE = /(?:diff.?review|independent.?review|code.?re
 const NON_SOURCE_EXT_RE = /\.(?:md|markdown|txt|rst|png|jpe?g|gif|svg|webp|ico|pdf|zip|gz|tar|exe|dll|so|dylib|bin|parquet|log)$/i;
 const LOCK_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|poetry\.lock)$/i;
 const IGNORED_DIR_RE = /(?:^|[/\\])(?:\.tmp|cache|dist|target|node_modules|\.git)(?:[/\\]|$)/i;
+const TEST_FILE_RE = /(?:^|[/\\])(?:tests?|__tests__|spec|fixtures?|mocks?)(?:[/\\]|$)|(?:^|[/\\])test_[^/\\]+$|(?:[._](?:test|spec))\.[^./\\]+$/i;
 const HIGH_RISK_PATH_RE = /(?:^|[/\\._-])(?:router|guard|policy|auth|migration|schema|strategy|backtest|order|trade|server|notifier|handoff|context)(?:[/\\._-]|$)/i;
 const QUANT_STRATEGY_EN_RE = /(?:^|[/\\._-])(?:strateg(?:y|ies)|alpha|factor(?:s)?|signal(?:s)?|portfolio|position|sizing|risk.?model|rebalanc(?:e|er|ing)|scoring|ranking|selector|timing|execution.?engine|backtest(?:er|ing)?|simulator)(?:[/\\._-]|$)/i;
 const QUANT_STRATEGY_ZH_RE = /(?:策略|因子|信号|选股|择时|仓位|回测)/;
@@ -90,6 +91,12 @@ function isSourceFile(relPath) {
   return true;
 }
 
+function isTestFile(relPath) {
+  const normalized = String(relPath || '').replace(/\\/g, '/').trim();
+  if (!normalized) return false;
+  return TEST_FILE_RE.test(normalized);
+}
+
 function runGit(projectRoot, args, maxBuffer = 2 * 1024 * 1024) {
   if (!projectRoot || !fs.existsSync(projectRoot)) return { ok: false, stdout: '' };
   const res = spawnSync('git', ['-C', projectRoot, ...args], {
@@ -114,24 +121,45 @@ function parseNumstat(output) {
     const deleted = parts[1] === '-' ? 0 : (Number(parts[1]) || 0);
     const file = parts.slice(2).join('\t').trim();
     if (!file) continue;
-    map.set(file, (map.get(file) || 0) + added + deleted);
+    const prev = map.get(file) || { added: 0, deleted: 0, total: 0 };
+    map.set(file, {
+      added: prev.added + added,
+      deleted: prev.deleted + deleted,
+      total: prev.total + added + deleted
+    });
   }
   return map;
 }
 
 function inspectWorkingTreeDiff(projectRoot, options = {}) {
   const cfg = { ...DEFAULT_DIFF_REVIEW, ...(options.diffReviewConfig || {}) };
-  if (!projectRoot || !fs.existsSync(projectRoot)) {
-    return { available: false, is_significant: false, is_complex: false, is_quant_strategy_change: false, source_files: [], source_changed_lines: 0, high_risk_hits: [], quant_strategy_hits: [], diff_hash: null };
-  }
+  const emptyResult = available => ({
+    available,
+    is_significant: false,
+    is_complex: false,
+    is_quant_strategy_change: false,
+    source_files: [],
+    prod_source_files: [],
+    source_changed_lines: 0,
+    added_lines: 0,
+    deleted_lines: 0,
+    prod_added_lines: 0,
+    high_risk_hits: [],
+    quant_strategy_hits: [],
+    diff_hash: null
+  });
+  if (!projectRoot || !fs.existsSync(projectRoot)) return emptyResult(false);
   const inside = runGit(projectRoot, ['rev-parse', '--is-inside-work-tree']);
-  if (!inside.ok || inside.stdout.trim() !== 'true') {
-    return { available: false, is_significant: false, is_complex: false, is_quant_strategy_change: false, source_files: [], source_changed_lines: 0, high_risk_hits: [], quant_strategy_hits: [], diff_hash: null };
-  }
+  if (!inside.ok || inside.stdout.trim() !== 'true') return emptyResult(false);
 
   const statusRes = runGit(projectRoot, ['status', '--porcelain', '-uall']);
-  const unstagedNum = parseNumstat(runGit(projectRoot, ['diff', '--numstat']).stdout);
-  const cachedNum = parseNumstat(runGit(projectRoot, ['diff', '--cached', '--numstat']).stdout);
+  const headNumRes = runGit(projectRoot, ['diff', 'HEAD', '--numstat', '--no-renames']);
+  const numstatMaps = headNumRes.ok
+    ? [parseNumstat(headNumRes.stdout)]
+    : [
+        parseNumstat(runGit(projectRoot, ['diff', '--numstat', '--no-renames']).stdout),
+        parseNumstat(runGit(projectRoot, ['diff', '--cached', '--numstat', '--no-renames']).stdout)
+      ];
 
   const trackedSet = new Set();
   const untrackedSource = [];
@@ -148,17 +176,21 @@ function inspectWorkingTreeDiff(projectRoot, options = {}) {
     }
   }
 
-  const lineCountByFile = new Map();
-  for (const [file, lines] of unstagedNum.entries()) {
-    if (isSourceFile(file)) {
-      trackedSet.add(file);
-      lineCountByFile.set(file, (lineCountByFile.get(file) || 0) + lines);
-    }
-  }
-  for (const [file, lines] of cachedNum.entries()) {
-    if (isSourceFile(file)) {
-      trackedSet.add(file);
-      lineCountByFile.set(file, (lineCountByFile.get(file) || 0) + lines);
+  const statsByFile = new Map();
+  const mergeStat = (file, stat) => {
+    const prev = statsByFile.get(file) || { added: 0, deleted: 0, total: 0 };
+    statsByFile.set(file, {
+      added: prev.added + (stat.added || 0),
+      deleted: prev.deleted + (stat.deleted || 0),
+      total: prev.total + (stat.total || 0)
+    });
+  };
+  for (const numMap of numstatMaps) {
+    for (const [file, stat] of numMap.entries()) {
+      if (isSourceFile(file)) {
+        trackedSet.add(file);
+        mergeStat(file, stat);
+      }
     }
   }
 
@@ -169,24 +201,38 @@ function inspectWorkingTreeDiff(projectRoot, options = {}) {
       const stat = fs.statSync(abs);
       if (stat.isFile() && stat.size <= 512 * 1024) {
         const content = fs.readFileSync(abs, 'utf8');
-        const lineCount = content ? content.split(/\r?\n/).length : 0;
-        lineCountByFile.set(rel, lineCount);
+        const lineCount = content ? content.replace(/\r?\n$/, '').split(/\r?\n/).length : 0;
+        mergeStat(rel, { added: lineCount, deleted: 0, total: lineCount });
         untrackedDigests.push(`${rel}:${crypto.createHash('sha256').update(content.slice(0, 16384)).digest('hex').slice(0, 12)}`);
       }
     } catch {}
   }
 
   const sourceFiles = [...new Set([...trackedSet, ...untrackedSource])].sort();
-  if (!sourceFiles.length) {
-    return { available: true, is_significant: false, is_complex: false, is_quant_strategy_change: false, source_files: [], source_changed_lines: 0, high_risk_hits: [], quant_strategy_hits: [], diff_hash: null };
-  }
+  if (!sourceFiles.length) return emptyResult(true);
 
   let totalLines = 0;
-  for (const f of sourceFiles) totalLines += lineCountByFile.get(f) || 0;
-  const highRiskHits = sourceFiles.filter(f => HIGH_RISK_PATH_RE.test(f));
-  const quantStrategyHits = sourceFiles.filter(f => isQuantStrategySourceFile(f));
-  let quantStrategyLines = 0;
-  for (const f of quantStrategyHits) quantStrategyLines += lineCountByFile.get(f) || 0;
+  let totalAdded = 0;
+  let totalDeleted = 0;
+  let prodAddedLines = 0;
+  const prodSourceFiles = [];
+  for (const f of sourceFiles) {
+    const st = statsByFile.get(f) || { added: 0, deleted: 0, total: 0 };
+    totalLines += st.total;
+    totalAdded += st.added;
+    totalDeleted += st.deleted;
+    if (!isTestFile(f) && st.added > 0) {
+      prodSourceFiles.push(f);
+      prodAddedLines += st.added;
+    }
+  }
+  const highRiskHits = prodSourceFiles.filter(f => HIGH_RISK_PATH_RE.test(f));
+  let highRiskAddedLines = 0;
+  for (const f of highRiskHits) highRiskAddedLines += (statsByFile.get(f)?.added || 0);
+
+  const quantStrategyHits = prodSourceFiles.filter(f => isQuantStrategySourceFile(f));
+  let quantStrategyAddedLines = 0;
+  for (const f of quantStrategyHits) quantStrategyAddedLines += (statsByFile.get(f)?.added || 0);
 
   const hash = crypto.createHash('sha256');
   hash.update(sourceFiles.join('\n') + '\n');
@@ -202,14 +248,16 @@ function inspectWorkingTreeDiff(projectRoot, options = {}) {
   if (untrackedDigests.length) hash.update(untrackedDigests.join('\n'));
   const diffHash = hash.digest('hex').slice(0, 16);
 
-  const isQuantStrategyChange = quantStrategyHits.length > 0 && quantStrategyLines >= 15;
-  const isSignificant = totalLines >= (cfg.min_changed_lines ?? 40)
-    || sourceFiles.length >= (cfg.min_changed_files ?? 3)
-    || (totalLines >= 15 && highRiskHits.length > 0)
+  // Plan B tiered gate: pure deletions and test-only edits never trigger auto-review;
+  // only substantial NEW production code (or >=40 added lines in high-risk / >=30 in quant strategy) triggers.
+  const isQuantStrategyChange = quantStrategyHits.length > 0 && quantStrategyAddedLines >= 30;
+  const isSignificant = prodAddedLines >= (cfg.min_changed_lines ?? 150)
+    || prodSourceFiles.length >= (cfg.min_changed_files ?? 5)
+    || (highRiskAddedLines >= 40 && highRiskHits.length > 0)
     || isQuantStrategyChange;
-  const isComplex = totalLines >= (cfg.complex_min_changed_lines ?? 150)
-    || sourceFiles.length >= (cfg.complex_min_changed_files ?? 5)
-    || (totalLines >= 15 && highRiskHits.length > 0)
+  const isComplex = prodAddedLines >= (cfg.complex_min_changed_lines ?? 200)
+    || prodSourceFiles.length >= (cfg.complex_min_changed_files ?? 6)
+    || (highRiskAddedLines >= 40 && highRiskHits.length > 0)
     || isQuantStrategyChange;
 
   return {
@@ -218,7 +266,11 @@ function inspectWorkingTreeDiff(projectRoot, options = {}) {
     is_complex: isComplex,
     is_quant_strategy_change: isQuantStrategyChange,
     source_files: sourceFiles,
+    prod_source_files: prodSourceFiles,
     source_changed_lines: totalLines,
+    added_lines: totalAdded,
+    deleted_lines: totalDeleted,
+    prod_added_lines: prodAddedLines,
     high_risk_hits: highRiskHits,
     quant_strategy_hits: quantStrategyHits,
     diff_hash: diffHash
@@ -391,9 +443,9 @@ function formatGeminiStrongReviewer(modelName, projectPolicy = {}) {
   const complexName = String(projectPolicy?.agy_host_models?.complex || '').trim();
   const targetLabel = expertName || complexName || '顶配 Gemini';
   if (weakHost) {
-    return `切换至 Gemini 强模型（${targetLabel}）后新建 invoke_subagent(Model="inherit", Role="Independent Diff Reviewer")（当前主窗为常规/轻量模型，禁止直接自审）`;
+    return `切换至 Gemini 强模型（${targetLabel}）后新建 invoke_subagent(TypeName="research", Model="inherit", Role="Independent Diff Reviewer")（当前主窗为常规/轻量模型，禁止直接自审；审完回报后立即 manage_subagents(kill) 清理）`;
   }
-  return `新建 invoke_subagent(Model="inherit", Role="Independent Diff Reviewer")（继承 Gemini 强模型独立零历史审查）`;
+  return `新建 invoke_subagent(TypeName="research", Model="inherit", Role="Independent Diff Reviewer")（继承 Gemini 强模型纯只读快审，限定仅读审查包与改动片段，回报后立即 manage_subagents(kill) 清理）`;
 }
 
 function evaluateReviewPoolEligibility(pool, agyModelPools = null) {
@@ -621,12 +673,12 @@ function buildDiffReviewPromptGuidance(projectPolicy, convId, options = {}) {
       ? `；仅当本次改动属于「量化策略编写」（策略/因子/信号/选股/择时/仓位/回测核心源码）且 Claude 池具备剩余天数与正向线性额度（当前：${quantPoolCheck.okNote}）时，方可使用 Claude 强模型池（${formatPoolRunCmd(modePs1Path, quantStrategyPool, options.projectRoot || '')}），量化项目中的其它代码（数据采集/清洗/UI/运维/工具等）严禁动用 Claude 池`
       : `；量化策略编写仅在 Claude 池同时具备剩余天数与正向线性额度时方可使用，当前 ${quantPoolCheck.blockNote}，因此本次量化策略改动亦改用 Gemini 强模型或 Codex 独立审查`)
     : '';
-  const complexLines = eff.cfg.complex_min_changed_lines ?? 150;
-  const complexFiles = eff.cfg.complex_min_changed_files ?? 5;
+  const minLines = eff.cfg.min_changed_lines ?? 150;
+  const minFiles = eff.cfg.min_changed_files ?? 5;
   return {
     enabled: true,
     source: eff.source,
-    line: `复杂改动自动强模型审核：当前状态=已开启（底栏「审核」开关可按窗控制并自动继承）。凡完成复杂/高风险源码改动（净变动≥${complexLines}行、源码≥${complexFiles}文件或核心路径变动≥15行，以及常规重要源码改动）后，无需等待用户催促，必须自动先运行 \`pwsh -NoProfile -File "${modePs1Path}" review-diff --project "${String(options.projectRoot || '').replace(/\\/g, '/')}"\` 打包干净差异，再自动交由最强独立审查模型（${strongHintGeneral}${quantStrategyExtra}）独立挑刺复核后再回复用户；禁止轻量主窗或写代码的同一子代理自检。`
+    line: `复杂改动自动强模型审核：当前状态=已开启（底栏「审核」开关可按窗控制并自动继承）。小修、纯删除、文档与纯测试改动无需审核；仅在完成大块业务源码改动并准备收口交付时（新增业务源码≥${minLines}行、含新增代码业务源码≥${minFiles}文件、核心路径新增≥40行或量化策略核心新增≥30行），先运行 \`pwsh -NoProfile -File "${modePs1Path}" review-diff --project "${String(options.projectRoot || '').replace(/\\/g, '/')}"\` 打包干净差异，再交由最强独立审查模型（${strongHintGeneral}${quantStrategyExtra}）一次性独立挑刺后回复用户；审完收到一次性审核子代理结论后立即调用 \`manage_subagents(Action="kill")\` 清理，避免挂留闲置审核子代理；禁止轻量主窗或写代码的同一子代理自检。`
   };
 }
 
@@ -717,7 +769,7 @@ function evaluateDiffReviewStopGate(payload, scopes, projectPolicy, options = {}
     : '';
   return {
     decision: 'continue',
-    reason: `[BRIDGE_DIFF_REVIEW_GUARD] 检测到本会话刚刚在 AGY 侧完成了${severityTag}（${diffInfo.source_files.length} 个源码文件，净变动 ${diffInfo.source_changed_lines} 行${highRiskNote}，diff=${diffInfo.diff_hash}），且尚未做过零历史上下文独立审查。为避免同窗自审盲区，请先运行 \`pwsh -NoProfile -File "${modePs1Path}" review-diff --project "${String(projectRoot || '').replace(/\\/g, '/')}"\` 打包干净的审查材料（仅含用户要求 + git diff + 测试结果），再交由 ${recReviewer} 独立挑刺后回复用户；不要让写代码的同一个复用子代理自检。`
+    reason: `[BRIDGE_DIFF_REVIEW_GUARD] 检测到本会话刚刚在 AGY 侧完成了${severityTag}（含新增业务源码 ${diffInfo.prod_source_files?.length ?? diffInfo.source_files.length} 个文件、新增 ${diffInfo.prod_added_lines ?? diffInfo.source_changed_lines} 行${highRiskNote}，diff=${diffInfo.diff_hash}），且尚未做过零历史上下文独立审查。为避免同窗自审盲区并控制审查耗时，请先运行 \`pwsh -NoProfile -File "${modePs1Path}" review-diff --project "${String(projectRoot || '').replace(/\\/g, '/')}"\` 打包干净的审查材料（仅含用户要求 + git diff + 测试结果），再交由 ${recReviewer} 一次性快审挑刺（收到审核结论后立即 \`manage_subagents(Action="kill")\` 清理一次性审核子代理）后回复用户；不要让写代码的同一个复用子代理自检。`
   };
 }
 
@@ -791,15 +843,16 @@ function buildReviewDiffPacket(options = {}) {
     '',
     '## 审查指令（面向独立审查者）',
     '',
-    '- 你是全新隔离的独立审查者，不继承写代码窗口的任何假设或辩解。',
-    '- 请只依据下面的「用户原始要求」「测试结果」和「真实源码 Diff」，按严重程度挑出逻辑漏洞、边界漏判、状态污染、硬编码和假测试。',
+    '- 你是全新隔离的只读独立审查者，不继承写代码窗口的任何假设或辩解。',
+    '- **快审控耗原则**：优先直接依据下方「用户原始要求」「测试结果」和「真实源码 Diff」判定；仅对确实存疑的改动函数补读上下文（全轮读文件原则上 ≤5 次，严禁全仓漫游、严禁重跑耗时测试）。',
+    '- 按严重程度（P0/P1/P2）输出精简分级缺陷清单（含精确路径与行号，无缺陷写 NO_DEFECTS_FOUND），通过 `send_message` 一次发回主代理后立即结束，不展开冗长复述。',
     '',
     `## 生成信息`,
     `- **生成时间**：\`${new Date(nowMs).toISOString()}\``,
     `- **项目根**：\`${projectRoot}\``,
     `- **改动评级**：\`${diffInfo.is_quant_strategy_change ? 'quant-strategy/high-risk（量化策略编写）' : (diffInfo.is_complex ? 'complex/high-risk（复杂/高风险）' : 'significant（重要）')}\``,
     `- **推荐强模型审查通道**：${recommended}`,
-    `- **源码变更文件（${diffInfo.source_files.length} 个，共 ${diffInfo.source_changed_lines} 行）**：`,
+    `- **源码变更文件（总计 ${diffInfo.source_files.length} 个、增删 ${diffInfo.source_changed_lines} 行；含新增业务源码 ${diffInfo.prod_source_files?.length ?? diffInfo.source_files.length} 个、新增 ${diffInfo.prod_added_lines ?? diffInfo.source_changed_lines} 行）**：`,
     ...diffInfo.source_files.map(f => `  - \`${f}\`${diffInfo.high_risk_hits.includes(f) ? ' ⚠️(核心路径)' : ''}`),
     '',
     '## 用户原始要求与验收条件',
@@ -848,7 +901,11 @@ function buildReviewDiffPacket(options = {}) {
     is_complex: diffInfo.is_complex,
     is_quant_strategy_change: Boolean(diffInfo.is_quant_strategy_change),
     source_files: diffInfo.source_files,
+    prod_source_files: diffInfo.prod_source_files || [],
     source_changed_lines: diffInfo.source_changed_lines,
+    added_lines: diffInfo.added_lines ?? diffInfo.source_changed_lines,
+    deleted_lines: diffInfo.deleted_lines ?? 0,
+    prod_added_lines: diffInfo.prod_added_lines ?? diffInfo.source_changed_lines,
     high_risk_hits: diffInfo.high_risk_hits,
     quant_strategy_hits: diffInfo.quant_strategy_hits || [],
     packet_file: packetFile,
@@ -861,6 +918,7 @@ module.exports = {
   defaultDiffReviewStatePath,
   loadDiffReviewState,
   isSourceFile,
+  isTestFile,
   isQuantStrategySourceFile,
   inspectWorkingTreeDiff,
   isQuantReviewProject,

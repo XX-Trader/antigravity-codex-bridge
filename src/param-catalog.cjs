@@ -104,10 +104,10 @@ const DEFAULT_HANDOFF = Object.freeze({
 
 const DEFAULT_DIFF_REVIEW = Object.freeze({
   mode: 'auto',
-  min_changed_lines: 40,
-  min_changed_files: 3,
-  complex_min_changed_lines: 150,
-  complex_min_changed_files: 5,
+  min_changed_lines: 150,
+  min_changed_files: 5,
+  complex_min_changed_lines: 200,
+  complex_min_changed_files: 6,
   max_pullbacks_per_diff: 1,
   prefer_reviewer: 'auto'
 });
@@ -210,10 +210,10 @@ const PARAM_CATALOG = Object.freeze([
 
   // 11. Independent diff review
   { key: 'diff_review.mode', group: 'diff_review', type: 'enum', values: ['off', 'advisory', 'auto'], default: DEFAULT_DIFF_REVIEW.mode, unit: '', desc: '重要代码改动收口独立零历史 Diff 审查门禁（off 关闭 / advisory 仅记录 / auto 自动拉回 1 次）' },
-  { key: 'diff_review.min_changed_lines', group: 'diff_review', type: 'integer', min: 5, max: 2000, default: DEFAULT_DIFF_REVIEW.min_changed_lines, unit: 'lines', desc: '触发独立 Diff 审查的源码净增删行数门槛' },
-  { key: 'diff_review.min_changed_files', group: 'diff_review', type: 'integer', min: 1, max: 50, default: DEFAULT_DIFF_REVIEW.min_changed_files, unit: 'files', desc: '触发独立 Diff 审查的变更源码文件数门槛' },
-  { key: 'diff_review.complex_min_changed_lines', group: 'diff_review', type: 'integer', min: 20, max: 5000, default: DEFAULT_DIFF_REVIEW.complex_min_changed_lines, unit: 'lines', desc: '升级为复杂/高风险大改（优先异构强模型审查）的源码净增删行数门槛' },
-  { key: 'diff_review.complex_min_changed_files', group: 'diff_review', type: 'integer', min: 2, max: 100, default: DEFAULT_DIFF_REVIEW.complex_min_changed_files, unit: 'files', desc: '升级为复杂/高风险大改（优先异构强模型审查）的变更源码文件数门槛' },
+  { key: 'diff_review.min_changed_lines', group: 'diff_review', type: 'integer', min: 5, max: 2000, default: DEFAULT_DIFF_REVIEW.min_changed_lines, unit: 'lines', desc: '触发独立 Diff 审查的新增业务源码行数门槛（排除纯删除、文档与纯测试）' },
+  { key: 'diff_review.min_changed_files', group: 'diff_review', type: 'integer', min: 1, max: 50, default: DEFAULT_DIFF_REVIEW.min_changed_files, unit: 'files', desc: '触发独立 Diff 审查的含新增代码业务源码文件数门槛' },
+  { key: 'diff_review.complex_min_changed_lines', group: 'diff_review', type: 'integer', min: 20, max: 5000, default: DEFAULT_DIFF_REVIEW.complex_min_changed_lines, unit: 'lines', desc: '升级为复杂/高风险大改（优先异构强模型审查）的新增业务源码行数门槛' },
+  { key: 'diff_review.complex_min_changed_files', group: 'diff_review', type: 'integer', min: 2, max: 100, default: DEFAULT_DIFF_REVIEW.complex_min_changed_files, unit: 'files', desc: '升级为复杂/高风险大改（优先异构强模型审查）的含新增代码业务源码文件数门槛' },
   { key: 'diff_review.max_pullbacks_per_diff', group: 'diff_review', type: 'integer', min: 1, max: 5, default: DEFAULT_DIFF_REVIEW.max_pullbacks_per_diff, unit: 'times', desc: '同一 diff 指纹在 Stop 钩子最多触发拉回审查的次数' },
   { key: 'diff_review.prefer_reviewer', group: 'diff_review', type: 'enum', values: ['auto', 'codex', 'subagent', 'pool'], default: DEFAULT_DIFF_REVIEW.prefer_reviewer, unit: '', desc: '推荐使用的零历史独立审查通道（auto 按改动复杂度与双端额度自动选择强模型）' }
 ]);
