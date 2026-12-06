@@ -48,6 +48,35 @@ function isQuantStrategySourceFile(relPath) {
 
 const MAX_CONVERSATION_STATES = 40;
 const MAX_DIFF_PACKET_BYTES = 80 * 1024;
+const MAX_UNTRACKED_FILE_BYTES = 512 * 1024;
+
+function unquoteGitPath(raw) {
+  let s = String(raw || '').trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    const inner = s.slice(1, -1);
+    const bytes = [];
+    for (let i = 0; i < inner.length; i += 1) {
+      if (inner[i] === '\\' && i + 1 < inner.length) {
+        const next = inner[i + 1];
+        if (/[0-7]/.test(next) && i + 3 < inner.length && /^[0-7]{3}$/.test(inner.slice(i + 1, i + 4))) {
+          bytes.push(parseInt(inner.slice(i + 1, i + 4), 8));
+          i += 3;
+          continue;
+        }
+        const escMap = { n: 0x0a, r: 0x0d, t: 0x09, '"': 0x22, '\\': 0x5c };
+        if (Object.hasOwn(escMap, next)) {
+          bytes.push(escMap[next]);
+          i += 1;
+          continue;
+        }
+      }
+      const chBuf = Buffer.from(inner[i], 'utf8');
+      for (const b of chBuf) bytes.push(b);
+    }
+    s = Buffer.from(bytes).toString('utf8');
+  }
+  return s.replace(/\\/g, '/');
+}
 
 function defaultDiffReviewStatePath(policyPath, scope) {
   if (policyPath) return path.join(path.dirname(policyPath), 'diff-review-state.json');
@@ -119,7 +148,7 @@ function parseNumstat(output) {
     if (parts.length < 3) continue;
     const added = parts[0] === '-' ? 0 : (Number(parts[0]) || 0);
     const deleted = parts[1] === '-' ? 0 : (Number(parts[1]) || 0);
-    const file = parts.slice(2).join('\t').trim();
+    const file = unquoteGitPath(parts.slice(2).join('\t'));
     if (!file) continue;
     const prev = map.get(file) || { added: 0, deleted: 0, total: 0 };
     map.set(file, {
@@ -152,13 +181,13 @@ function inspectWorkingTreeDiff(projectRoot, options = {}) {
   const inside = runGit(projectRoot, ['rev-parse', '--is-inside-work-tree']);
   if (!inside.ok || inside.stdout.trim() !== 'true') return emptyResult(false);
 
-  const statusRes = runGit(projectRoot, ['status', '--porcelain', '-uall']);
-  const headNumRes = runGit(projectRoot, ['diff', 'HEAD', '--numstat', '--no-renames']);
+  const statusRes = runGit(projectRoot, ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall']);
+  const headNumRes = runGit(projectRoot, ['-c', 'core.quotepath=false', 'diff', 'HEAD', '--numstat', '--no-renames']);
   const numstatMaps = headNumRes.ok
     ? [parseNumstat(headNumRes.stdout)]
     : [
-        parseNumstat(runGit(projectRoot, ['diff', '--numstat', '--no-renames']).stdout),
-        parseNumstat(runGit(projectRoot, ['diff', '--cached', '--numstat', '--no-renames']).stdout)
+        parseNumstat(runGit(projectRoot, ['-c', 'core.quotepath=false', 'diff', '--numstat', '--no-renames']).stdout),
+        parseNumstat(runGit(projectRoot, ['-c', 'core.quotepath=false', 'diff', '--cached', '--numstat', '--no-renames']).stdout)
       ];
 
   const trackedSet = new Set();
@@ -167,7 +196,8 @@ function inspectWorkingTreeDiff(projectRoot, options = {}) {
     if (!line.trim()) continue;
     const code = line.slice(0, 2);
     const rawPath = line.slice(3).trim();
-    const rel = rawPath.includes(' -> ') ? rawPath.split(' -> ').pop().trim() : rawPath;
+    const isRenameOrCopy = code[0] === 'R' || code[0] === 'C' || code[1] === 'R' || code[1] === 'C';
+    const rel = unquoteGitPath(isRenameOrCopy && rawPath.includes(' -> ') ? rawPath.split(' -> ').pop() : rawPath);
     if (!rel || !isSourceFile(rel)) continue;
     if (code === '??') {
       untrackedSource.push(rel);
@@ -199,7 +229,7 @@ function inspectWorkingTreeDiff(projectRoot, options = {}) {
     const abs = path.join(projectRoot, rel);
     try {
       const stat = fs.statSync(abs);
-      if (stat.isFile() && stat.size <= 512 * 1024) {
+      if (stat.isFile() && stat.size <= MAX_UNTRACKED_FILE_BYTES) {
         const content = fs.readFileSync(abs, 'utf8');
         const lineCount = content ? content.replace(/\r?\n$/, '').split(/\r?\n/).length : 0;
         mergeStat(rel, { added: lineCount, deleted: 0, total: lineCount });
@@ -238,11 +268,11 @@ function inspectWorkingTreeDiff(projectRoot, options = {}) {
   hash.update(sourceFiles.join('\n') + '\n');
   if (trackedSet.size) {
     const trackedList = [...trackedSet].sort();
-    const diffBody = runGit(projectRoot, ['diff', 'HEAD', '--', ...trackedList]);
+    const diffBody = runGit(projectRoot, ['-c', 'core.quotepath=false', 'diff', 'HEAD', '--', ...trackedList]);
     if (diffBody.ok) hash.update(diffBody.stdout);
     else {
-      hash.update(runGit(projectRoot, ['diff', '--', ...trackedList]).stdout);
-      hash.update(runGit(projectRoot, ['diff', '--cached', '--', ...trackedList]).stdout);
+      hash.update(runGit(projectRoot, ['-c', 'core.quotepath=false', 'diff', '--', ...trackedList]).stdout);
+      hash.update(runGit(projectRoot, ['-c', 'core.quotepath=false', 'diff', '--cached', '--', ...trackedList]).stdout);
     }
   }
   if (untrackedDigests.length) hash.update(untrackedDigests.join('\n'));
@@ -675,10 +705,13 @@ function buildDiffReviewPromptGuidance(projectPolicy, convId, options = {}) {
     : '';
   const minLines = eff.cfg.min_changed_lines ?? 150;
   const minFiles = eff.cfg.min_changed_files ?? 5;
+  const quantFormulaGuidance = isQuant
+    ? '；量化/公式改动除常规工程挑刺外，必须按审查包内《公式与量化逻辑专项审校清单》深度审校量纲与除零/NaN边界、复权与滑窗衰减、隐变量共线混淆、T0/T1前瞻泄漏及正反转化/反事实少数派路径，若 Diff 超 80 KiB 截断须定向补读被截断的核心公式函数'
+    : '';
   return {
     enabled: true,
     source: eff.source,
-    line: `复杂改动自动强模型审核：当前状态=已开启（底栏「审核」开关可按窗控制并自动继承）。小修、纯删除、文档与纯测试改动无需审核；仅在完成大块业务源码改动并准备收口交付时（新增业务源码≥${minLines}行、含新增代码业务源码≥${minFiles}文件、核心路径新增≥40行或量化策略核心新增≥30行），先运行 \`pwsh -NoProfile -File "${modePs1Path}" review-diff --project "${String(options.projectRoot || '').replace(/\\/g, '/')}"\` 打包干净差异，再交由最强独立审查模型（${strongHintGeneral}${quantStrategyExtra}）一次性独立挑刺后回复用户；审完收到一次性审核子代理结论后立即调用 \`manage_subagents(Action="kill")\` 清理，避免挂留闲置审核子代理；禁止轻量主窗或写代码的同一子代理自检。`
+    line: `复杂改动自动强模型审核：当前状态=已开启（底栏「审核」开关可按窗控制并自动继承）。小修、纯删除、文档与纯测试改动无需审核；仅在完成大块业务源码改动并准备收口交付时（新增业务源码≥${minLines}行、含新增代码业务源码≥${minFiles}文件、核心路径新增≥40行或量化策略核心新增≥30行），先运行 \`pwsh -NoProfile -File "${modePs1Path}" review-diff --project "${String(options.projectRoot || '').replace(/\\/g, '/')}"\` 打包干净差异，再交由最强独立审查模型（${strongHintGeneral}${quantStrategyExtra}）一次性独立挑刺后回复用户${quantFormulaGuidance}；审完收到一次性审核子代理结论后立即调用 \`manage_subagents(Action="kill")\` 清理，避免挂留闲置审核子代理；禁止轻量主窗或写代码的同一子代理自检。`
   };
 }
 
@@ -763,14 +796,302 @@ function evaluateDiffReviewStopGate(payload, scopes, projectPolicy, options = {}
     preferredEngine: options.preferredEngine || null,
     modePs1Path
   });
-  const severityTag = diffInfo.is_complex ? '复杂/高风险源码改动' : '重要源码改动';
-  const highRiskNote = diffInfo.high_risk_hits?.length
-    ? `，命中核心路径：${diffInfo.high_risk_hits.slice(0, 4).join(', ')}`
+  const isQuantAudit = Boolean(diffInfo.is_quant_strategy_change || isQuantReviewProject(projectPolicy));
+  const severityTag = diffInfo.is_quant_strategy_change
+    ? '量化策略/高风险源码改动'
+    : (diffInfo.is_complex ? '复杂/高风险源码改动' : '重要源码改动');
+  const focusHits = [...new Set([...(diffInfo.quant_strategy_hits || []), ...(diffInfo.high_risk_hits || [])])];
+  const highRiskNote = focusHits.length
+    ? `，命中核心路径：${focusHits.slice(0, 4).join(', ')}`
+    : '';
+  const quantFormulaNote = isQuantAudit
+    ? '；本次涉及量化项目/策略公式，除工程缺陷外，必须按审查包内《公式与量化逻辑专项审校清单》逐项深审量纲与除零/NaN边界、复权/滑窗衰减、隐变量共线混淆、T0/T1前瞻泄漏及正反转化/反事实少数派路径（若 Diff 被 80 KiB 截断须定向补读核心公式完整定义）'
     : '';
   return {
     decision: 'continue',
-    reason: `[BRIDGE_DIFF_REVIEW_GUARD] 检测到本会话刚刚在 AGY 侧完成了${severityTag}（含新增业务源码 ${diffInfo.prod_source_files?.length ?? diffInfo.source_files.length} 个文件、新增 ${diffInfo.prod_added_lines ?? diffInfo.source_changed_lines} 行${highRiskNote}，diff=${diffInfo.diff_hash}），且尚未做过零历史上下文独立审查。为避免同窗自审盲区并控制审查耗时，请先运行 \`pwsh -NoProfile -File "${modePs1Path}" review-diff --project "${String(projectRoot || '').replace(/\\/g, '/')}"\` 打包干净的审查材料（仅含用户要求 + git diff + 测试结果），再交由 ${recReviewer} 一次性快审挑刺（收到审核结论后立即 \`manage_subagents(Action="kill")\` 清理一次性审核子代理）后回复用户；不要让写代码的同一个复用子代理自检。`
+    reason: `[BRIDGE_DIFF_REVIEW_GUARD] 检测到本会话刚刚在 AGY 侧完成了${severityTag}（含新增业务源码 ${diffInfo.prod_source_files?.length ?? diffInfo.source_files.length} 个文件、新增 ${diffInfo.prod_added_lines ?? diffInfo.source_changed_lines} 行${highRiskNote}，diff=${diffInfo.diff_hash}），且尚未做过零历史上下文独立审查。为避免同窗自审盲区并控制审查耗时，请先运行 \`pwsh -NoProfile -File "${modePs1Path}" review-diff --project "${String(projectRoot || '').replace(/\\/g, '/')}"\` 打包干净的审查材料（仅含用户要求 + git diff + 测试结果），再交由 ${recReviewer} 一次性快审挑刺${quantFormulaNote}（收到审核结论后立即 \`manage_subagents(Action="kill")\` 清理一次性审核子代理）后回复用户；不要让写代码的同一个复用子代理自检。`
   };
+}
+
+function truncateUtf8AtLineBoundary(text, maxBytes) {
+  const str = String(text || '');
+  const limit = Number.isFinite(maxBytes) ? Math.floor(maxBytes) : 0;
+  if (limit <= 0 || !str) return '';
+  const buf = Buffer.from(str, 'utf8');
+  if (buf.length <= limit) return str;
+  let end = limit;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  const lastNewline = end > 0 ? buf.lastIndexOf(0x0a, end - 1) : -1;
+  if (lastNewline > 0) {
+    end = lastNewline + 1;
+  }
+  return buf.subarray(0, end).toString('utf8');
+}
+
+function stripDiffSidePrefix(rawPath, prefix) {
+  const unquoted = unquoteGitPath(rawPath);
+  return unquoted.startsWith(prefix) ? unquoted.slice(prefix.length) : unquoted;
+}
+
+function parseGitDiffHeaderFile(line) {
+  const clean = String(line || '').replace(/\r?\n$/, '');
+  if (!clean.startsWith('diff --git ')) return null;
+  const rest = clean.slice('diff --git '.length).trim();
+  if (!rest) return null;
+  // Quoted second path: diff --git ("a/..."|a/...) "b/..."
+  if (rest.endsWith('"')) {
+    let i = rest.length - 2;
+    while (i >= 0) {
+      if (rest[i] === '"') {
+        let bs = 0;
+        for (let j = i - 1; j >= 0 && rest[j] === '\\'; j -= 1) bs += 1;
+        if (bs % 2 === 0) break;
+      }
+      i -= 1;
+    }
+    if (i >= 0) {
+      const bToken = rest.slice(i);
+      const bPath = stripDiffSidePrefix(bToken, 'b/');
+      if (bPath) return bPath;
+    }
+  }
+  // Exact symmetric unquoted path: a/<p> b/<p> (handles paths containing " b/")
+  if (rest.startsWith('a/') && rest.length >= 5 && rest.length % 2 === 1) {
+    const mid = (rest.length - 1) / 2;
+    if (rest[mid] === ' ' && rest.slice(mid + 1, mid + 3) === 'b/') {
+      const left = rest.slice(2, mid);
+      const right = rest.slice(mid + 3);
+      if (left && left === right) return right;
+    }
+  }
+  const fallback = rest.match(/^a\/(.+?)\s+b\/(.+)$/);
+  return fallback ? unquoteGitPath(fallback[2]) : null;
+}
+
+function parsePlusMinusHeaderFile(line) {
+  const clean = String(line || '').replace(/\r?\n$/, '');
+  const plusMatch = clean.match(/^\+\+\+\s+(.+?)(?:\s+\(untracked\))?$/);
+  if (plusMatch) {
+    const token = plusMatch[1].trim();
+    if (token !== '/dev/null') return stripDiffSidePrefix(token, 'b/');
+    return null;
+  }
+  const minusMatch = clean.match(/^---\s+(.+)$/);
+  if (minusMatch) {
+    const token = minusMatch[1].trim();
+    if (token !== '/dev/null') return stripDiffSidePrefix(token, 'a/');
+  }
+  return null;
+}
+
+function splitRawDiffIntoFileSections(rawDiff) {
+  const text = String(rawDiff || '');
+  if (!text) return [];
+  const lines = text.split(/(?<=\n)/);
+  const sections = [];
+  let current = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const isGitHeader = line.startsWith('diff --git ');
+    const isUntrackedHeader = line.startsWith('--- /dev/null')
+      && i + 1 < lines.length
+      && /^\+\+\+\s+(?:"?b\/)/.test(lines[i + 1])
+      && (!current || current.hasBody || /\(untracked\)\r?\n?$/.test(lines[i + 1]));
+    if (isGitHeader || isUntrackedHeader) {
+      if (current && current.text) sections.push({ file: current.file, text: current.text });
+      const file = isGitHeader ? parseGitDiffHeaderFile(line) : parsePlusMinusHeaderFile(lines[i + 1]);
+      current = { file, text: line, hasBody: false, hasPlusFile: false };
+    } else if (current) {
+      current.text += line;
+      if (line.startsWith('+++ ')) {
+        current.hasBody = true;
+        const plusFile = parsePlusMinusHeaderFile(line);
+        if (plusFile) {
+          current.file = plusFile;
+          current.hasPlusFile = true;
+        }
+      } else if (line.startsWith('--- ') && !current.hasPlusFile) {
+        const minusFile = parsePlusMinusHeaderFile(line);
+        if (minusFile && !current.file) current.file = minusFile;
+      } else if (line.startsWith('@@ ')) {
+        current.hasBody = true;
+      }
+    } else {
+      const file = parseGitDiffHeaderFile(line) || parsePlusMinusHeaderFile(line);
+      current = { file, text: line, hasBody: line.startsWith('+++ ') || line.startsWith('@@ '), hasPlusFile: line.startsWith('+++ ') && Boolean(file) };
+    }
+  }
+  if (current && current.text) sections.push({ file: current.file, text: current.text });
+  return sections;
+}
+
+function orderDiffSourceFiles(diffInfo = {}) {
+  const files = Array.isArray(diffInfo.source_files) ? [...diffInfo.source_files] : [];
+  const quantSet = new Set(diffInfo.quant_strategy_hits || []);
+  const highRiskSet = new Set(diffInfo.high_risk_hits || []);
+  const prodSet = new Set(diffInfo.prod_source_files || []);
+  const rank = file => {
+    if (quantSet.has(file)) return 0;
+    if (highRiskSet.has(file)) return 1;
+    if (prodSet.has(file)) return 2;
+    return 3;
+  };
+  return files.sort((a, b) => {
+    const diff = rank(a) - rank(b);
+    return diff !== 0 ? diff : a.localeCompare(b);
+  });
+}
+
+function orderDiffSections(sections, diffInfo = {}) {
+  if (!Array.isArray(sections) || sections.length <= 1) return Array.isArray(sections) ? sections : [];
+  const orderedFiles = orderDiffSourceFiles(diffInfo);
+  const posMap = new Map(orderedFiles.map((f, idx) => [f, idx]));
+  const fallbackRank = file => {
+    if (!file) return Number.MAX_SAFE_INTEGER;
+    if (posMap.has(file)) return posMap.get(file);
+    if (isQuantStrategySourceFile(file)) return -3;
+    if (HIGH_RISK_PATH_RE.test(file)) return -2;
+    if (!isTestFile(file)) return -1;
+    return orderedFiles.length + 1;
+  };
+  return sections
+    .map((sec, idx) => ({ sec, idx, rank: fallbackRank(sec?.file) }))
+    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
+    .map(item => item.sec);
+}
+
+function formatUntrackedDiffText(normRel, content) {
+  const lines = String(content || '').replace(/\r?\n$/, '').split(/\r?\n/);
+  const body = content ? lines.map(l => `+${l}`).join('\n') + '\n' : '';
+  return `--- /dev/null\n+++ b/${normRel} (untracked)\n${body}`;
+}
+
+function collectDiffSectionsForFiles(projectRoot, orderedFiles) {
+  if (!orderedFiles.length) return [];
+  const statusRes = runGit(projectRoot, ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall']);
+  const untrackedSet = new Set();
+  for (const line of String(statusRes.stdout || '').split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    if (line.slice(0, 2) === '??') {
+      const rel = unquoteGitPath(line.slice(3));
+      if (rel) untrackedSet.add(rel);
+    }
+  }
+  const hasHead = runGit(projectRoot, ['rev-parse', '--verify', 'HEAD']).ok;
+  const sections = [];
+  for (const rel of orderedFiles) {
+    const normRel = unquoteGitPath(rel);
+    if (untrackedSet.has(normRel)) {
+      const abs = path.join(projectRoot, normRel);
+      try {
+        const st = fs.statSync(abs);
+        if (!st.isFile()) continue;
+        if (st.size > MAX_UNTRACKED_FILE_BYTES) {
+          sections.push({ file: normRel, text: '', omitted: true });
+          continue;
+        }
+        const content = fs.readFileSync(abs, 'utf8');
+        const text = formatUntrackedDiffText(normRel, content);
+        if (text.trim()) sections.push({ file: normRel, text });
+      } catch {
+        sections.push({ file: normRel, text: '', omitted: true });
+      }
+      continue;
+    }
+    if (hasHead) {
+      const r = runGit(projectRoot, ['-c', 'core.quotepath=false', 'diff', 'HEAD', '--', normRel]);
+      if (!r.ok) {
+        sections.push({ file: normRel, text: '', omitted: true });
+      } else if (r.stdout && r.stdout.trim()) {
+        sections.push({ file: normRel, text: r.stdout });
+      }
+    } else {
+      const u = runGit(projectRoot, ['-c', 'core.quotepath=false', 'diff', '--', normRel]);
+      const s = runGit(projectRoot, ['-c', 'core.quotepath=false', 'diff', '--cached', '--', normRel]);
+      if (!u.ok || !s.ok) {
+        sections.push({ file: normRel, text: '', omitted: true });
+      } else {
+        const text = [u.stdout, s.stdout].filter(Boolean).join('\n');
+        if (text && text.trim()) sections.push({ file: normRel, text });
+      }
+    }
+  }
+  return sections;
+}
+
+function assembleBoundedDiffSections(sections, maxBytes = MAX_DIFF_PACKET_BYTES) {
+  const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : MAX_DIFF_PACKET_BYTES;
+  const chunks = [];
+  const truncatedFiles = [];
+  const omittedFiles = [];
+  let usedBytes = 0;
+  let truncated = false;
+
+  for (const sec of sections) {
+    const file = sec?.file || null;
+    if (sec?.omitted === true) {
+      truncated = true;
+      if (file && !omittedFiles.includes(file) && !truncatedFiles.includes(file)) {
+        omittedFiles.push(file);
+      }
+      continue;
+    }
+    const text = String(sec?.text || '');
+    if (!text) continue;
+    const sepBytes = chunks.length > 0 ? 1 : 0;
+    const remaining = limit - usedBytes - sepBytes;
+    if (remaining <= 0) {
+      truncated = true;
+      if (file && !omittedFiles.includes(file) && !truncatedFiles.includes(file)) {
+        omittedFiles.push(file);
+      }
+      continue;
+    }
+    const secBytes = Buffer.byteLength(text, 'utf8');
+    if (secBytes <= remaining) {
+      chunks.push(text);
+      usedBytes += sepBytes + secBytes;
+    } else {
+      truncated = true;
+      const sliced = truncateUtf8AtLineBoundary(text, remaining);
+      if (sliced && sliced.trim()) {
+        chunks.push(sliced);
+        if (file && !truncatedFiles.includes(file)) {
+          truncatedFiles.push(file);
+        }
+      } else if (file && !omittedFiles.includes(file) && !truncatedFiles.includes(file)) {
+        omittedFiles.push(file);
+      }
+      usedBytes = limit;
+    }
+  }
+
+  return {
+    rawDiff: chunks.join('\n'),
+    truncated,
+    truncatedFiles,
+    omittedFiles
+  };
+}
+
+function buildQuantFormulaChecklistLines({ isQuantStrategy = false, isQuantProject = false } = {}) {
+  if (!isQuantStrategy && !isQuantProject) return [];
+  const lead = isQuantStrategy
+    ? '本次命中**量化策略/核心公式编写改动**，严禁仅做表面工程挑刺，必须结合完整公式定义逐项深入推导并核验以下 5 项：'
+    : '当前属于**量化项目（`review_category=quant`）**；凡本次改动涉及因子、信号、回测、仓位、统计口径或数学/金融公式（含研究脚本），必须结合完整公式定义逐项核验以下 5 项：';
+  return [
+    '## 公式与量化逻辑专项审校清单',
+    '',
+    lead,
+    '1. **量纲、单位与数值边界**：核对公式分子/分母量纲及单位一致性（元/股/手、百分比/小数、日频/年化等），严查除零、极小分母、`NaN`/`Inf`、空序列、极值截断与浮点精度边界。',
+    '2. **复权/除权漂移、时间/换手衰减与滑窗热身**：核对前复权/后复权/不复权口径一致性与除权除息跳变处理，检查时间衰减/换手衰减系数、指数平滑及滚动窗口热身期（`min_periods`/首日初始化）与样本不足时的默认行为。',
+    '3. **隐变量共线与口径混淆**：核对新因子/指标是否无意混入价格位置/区间分位、市值、波动率、流动性/成交额或行业暴露等隐变量导致共线混淆或虚假显著，确认去极值/标准化/中性化截面与计算顺序正确。',
+    '4. **T0/T1 时钟对齐与前瞻泄漏（PIT）**：核对信号生成时刻（T0）与成交/收益归因时刻（T1）的严格因果对齐，严查误用未来收盘价/未来极值/未来公告/全样本统计量或同日不可得数据造成前瞻泄漏。',
+    '5. **未覆盖分支与反事实路径**：核对正反转化边界（多/空、强/弱、涨跌停/停牌/一字板、开闭区间 `>`/`>=`）、少数派/极端行情分支与反事实路径（条件不满足、缺失值回退、信号翻转或空仓过渡）是否遗漏或静默失效。',
+    ''
+  ];
 }
 
 function buildReviewDiffPacket(options = {}) {
@@ -789,31 +1110,13 @@ function buildReviewDiffPacket(options = {}) {
     return { ok: true, empty: true, reason: '工作区没有源码改动，无需生成独立 Diff 审查包。', diff: diffInfo };
   }
 
-  let rawDiff = '';
-  if (options.rawDiffText !== undefined) {
-    rawDiff = String(options.rawDiffText);
-  } else {
-    const trackedRes = runGit(projectRoot, ['diff', 'HEAD', '--', ...diffInfo.source_files]);
-    rawDiff = trackedRes.ok ? trackedRes.stdout : (
-      runGit(projectRoot, ['diff', '--', ...diffInfo.source_files]).stdout + '\n' +
-      runGit(projectRoot, ['diff', '--cached', '--', ...diffInfo.source_files]).stdout
-    );
-    for (const rel of diffInfo.source_files) {
-      const statusCheck = runGit(projectRoot, ['status', '--porcelain', '--', rel]);
-      if (statusCheck.stdout.startsWith('??')) {
-        try {
-          const content = fs.readFileSync(path.join(projectRoot, rel), 'utf8');
-          rawDiff += `\n--- /dev/null\n+++ b/${rel} (untracked)\n${content}\n`;
-        } catch {}
-      }
-    }
-  }
-
-  let truncated = false;
-  if (Buffer.byteLength(rawDiff, 'utf8') > MAX_DIFF_PACKET_BYTES) {
-    rawDiff = Buffer.from(rawDiff, 'utf8').subarray(0, MAX_DIFF_PACKET_BYTES).toString('utf8');
-    truncated = true;
-  }
+  const maxDiffBytes = Number.isFinite(options.maxDiffBytes) && options.maxDiffBytes > 0
+    ? Math.floor(options.maxDiffBytes)
+    : MAX_DIFF_PACKET_BYTES;
+  const diffSections = options.rawDiffText !== undefined
+    ? orderDiffSections(splitRawDiffIntoFileSections(String(options.rawDiffText)), diffInfo)
+    : collectDiffSectionsForFiles(projectRoot, orderDiffSourceFiles(diffInfo));
+  const { rawDiff, truncated, truncatedFiles, omittedFiles } = assembleBoundedDiffSections(diffSections, maxDiffBytes);
 
   const handoffCfg = { ...DEFAULT_HANDOFF, ...(projectPolicy.handoff || {}) };
   const handoffDir = resolveHandoffDir(projectPolicy, options.scope, projectRoot, options);
@@ -838,22 +1141,68 @@ function buildReviewDiffPacket(options = {}) {
     modePs1Path
   });
 
+  const isQuantProject = isQuantReviewProject(projectPolicy);
+  const includeQuantChecklist = Boolean(diffInfo.is_quant_strategy_change || isQuantProject);
+  const quantChecklistLines = buildQuantFormulaChecklistLines({
+    isQuantStrategy: Boolean(diffInfo.is_quant_strategy_change),
+    isQuantProject
+  });
+
+  const readBudgetRule = truncated
+    ? (includeQuantChecklist
+      ? '- **快审控耗原则**：优先直接依据下方「用户原始要求」「测试结果」和「真实源码 Diff」判定；仅对确实存疑的改动函数补读上下文（常规场景全轮读文件原则上 ≤5 次，**但对下方明确列出的被截断/未收入文件及核心公式定义函数，允许突破 5 次限制定向补读完整定义**，严禁无关全仓漫游、严禁重跑耗时测试）。'
+      : '- **快审控耗原则**：优先直接依据下方「用户原始要求」「测试结果」和「真实源码 Diff」判定；仅对确实存疑的改动函数补读上下文（常规场景全轮读文件原则上 ≤5 次，**但对下方明确列出的被截断/未收入文件及核心逻辑函数，允许突破 5 次限制定向补读完整定义**，严禁无关全仓漫游、严禁重跑耗时测试）。')
+    : (includeQuantChecklist
+      ? '- **快审控耗原则**：优先直接依据下方「用户原始要求」「测试结果」和「真实源码 Diff」判定；对改动涉及的公式函数或存疑逻辑须补读完整函数上下文（全轮读文件原则上 ≤5 次，若核心公式跨越多文件允许定向补读其完整定义，严禁全仓漫游、严禁重跑耗时测试）。'
+      : '- **快审控耗原则**：优先直接依据下方「用户原始要求」「测试结果」和「真实源码 Diff」判定；仅对确实存疑的改动函数补读上下文（全轮读文件原则上 ≤5 次，严禁全仓漫游、严禁重跑耗时测试）。');
+
+  const reviewerInstructions = [
+    '- 你是全新隔离的只读独立审查者，不继承写代码窗口的任何假设或辩解。',
+    readBudgetRule,
+    ...(includeQuantChecklist
+      ? ['- **量化公式深度审校**：严禁仅做表面工程挑刺；必须逐行推导改动涉及的数学/金融公式并对照下方《公式与量化逻辑专项审校清单》逐项核验（含正反转化与反事实少数派路径），若 Diff 上下文不完整必须回读完整公式定义。']
+      : []),
+    '- 按严重程度（P0/P1/P2）输出精简分级缺陷清单（含精确路径与行号，无缺陷写 NO_DEFECTS_FOUND），通过 `send_message` 一次发回主代理后立即结束，不展开冗长复述。'
+  ];
+
+  const truncationNoticeLines = [];
+  if (truncated) {
+    const maxKb = Math.max(1, Math.round(maxDiffBytes / 1024));
+    const focusNoun = includeQuantChecklist ? '核心逻辑与公式定义' : '核心逻辑与边界处理';
+    const focusTargets = includeQuantChecklist ? '核心公式、策略计算、边界条件与风控函数' : '核心逻辑、状态机、边界条件与高风险函数';
+    truncationNoticeLines.push('');
+    truncationNoticeLines.push(`> **[截断告警] Diff 超过 ${maxKb} KiB 上限或存在超大单文件已按文件/行边界截断，请勿遗漏被截断部分的${focusNoun}。**`);
+    if (truncatedFiles.length) {
+      truncationNoticeLines.push(`> - **部分截断文件**：${truncatedFiles.map(f => `\`${f}\``).join('、')}`);
+    }
+    if (omittedFiles.length) {
+      truncationNoticeLines.push(`> - **完全未收入 Diff 的文件**：${omittedFiles.map(f => `\`${f}\``).join('、')}`);
+    }
+    truncationNoticeLines.push(`> - **定向补读要求**：对上述被截断/未收入文件（尤其是${focusTargets}），**允许突破常规 5 次读文件限制直接读取工作区完整函数定义核对**，严禁因截断跳过审查。`);
+  }
+
   const packetBody = [
     `# 零历史独立代码审查包（diff=${diffInfo.diff_hash}）`,
     '',
     '## 审查指令（面向独立审查者）',
     '',
-    '- 你是全新隔离的只读独立审查者，不继承写代码窗口的任何假设或辩解。',
-    '- **快审控耗原则**：优先直接依据下方「用户原始要求」「测试结果」和「真实源码 Diff」判定；仅对确实存疑的改动函数补读上下文（全轮读文件原则上 ≤5 次，严禁全仓漫游、严禁重跑耗时测试）。',
-    '- 按严重程度（P0/P1/P2）输出精简分级缺陷清单（含精确路径与行号，无缺陷写 NO_DEFECTS_FOUND），通过 `send_message` 一次发回主代理后立即结束，不展开冗长复述。',
+    ...reviewerInstructions,
     '',
+    ...quantChecklistLines,
     `## 生成信息`,
     `- **生成时间**：\`${new Date(nowMs).toISOString()}\``,
     `- **项目根**：\`${projectRoot}\``,
     `- **改动评级**：\`${diffInfo.is_quant_strategy_change ? 'quant-strategy/high-risk（量化策略编写）' : (diffInfo.is_complex ? 'complex/high-risk（复杂/高风险）' : 'significant（重要）')}\``,
     `- **推荐强模型审查通道**：${recommended}`,
     `- **源码变更文件（总计 ${diffInfo.source_files.length} 个、增删 ${diffInfo.source_changed_lines} 行；含新增业务源码 ${diffInfo.prod_source_files?.length ?? diffInfo.source_files.length} 个、新增 ${diffInfo.prod_added_lines ?? diffInfo.source_changed_lines} 行）**：`,
-    ...diffInfo.source_files.map(f => `  - \`${f}\`${diffInfo.high_risk_hits.includes(f) ? ' ⚠️(核心路径)' : ''}`),
+    ...diffInfo.source_files.map(f => {
+      const tags = [];
+      if (diffInfo.quant_strategy_hits?.includes(f)) tags.push('📈(量化策略)');
+      if (diffInfo.high_risk_hits?.includes(f)) tags.push('⚠️(核心路径)');
+      if (truncatedFiles.includes(f)) tags.push('✂️(Diff部分截断-须补读)');
+      if (omittedFiles.includes(f)) tags.push('✂️(Diff未收入-须补读)');
+      return `  - \`${f}\`${tags.length ? ' ' + tags.join(' ') : ''}`;
+    }),
     '',
     '## 用户原始要求与验收条件',
     '',
@@ -868,7 +1217,7 @@ function buildReviewDiffPacket(options = {}) {
     '```diff',
     rawDiff.trim() || '(空)',
     '```',
-    ...(truncated ? ['', '> [注意] Diff 超过 80KB 已截断，请直接读取工作区对应大文件补充核对。'] : []),
+    ...truncationNoticeLines,
     ''
   ].join('\n');
 
@@ -900,6 +1249,10 @@ function buildReviewDiffPacket(options = {}) {
     is_significant: diffInfo.is_significant,
     is_complex: diffInfo.is_complex,
     is_quant_strategy_change: Boolean(diffInfo.is_quant_strategy_change),
+    quant_formula_checklist_included: includeQuantChecklist,
+    truncated,
+    truncated_files: truncatedFiles,
+    omitted_files: omittedFiles,
     source_files: diffInfo.source_files,
     prod_source_files: diffInfo.prod_source_files || [],
     source_changed_lines: diffInfo.source_changed_lines,
@@ -932,5 +1285,12 @@ module.exports = {
   recordDiffReviewActivity,
   markDiffReviewed,
   evaluateDiffReviewStopGate,
+  truncateUtf8AtLineBoundary,
+  unquoteGitPath,
+  splitRawDiffIntoFileSections,
+  orderDiffSourceFiles,
+  orderDiffSections,
+  assembleBoundedDiffSections,
+  buildQuantFormulaChecklistLines,
   buildReviewDiffPacket
 };

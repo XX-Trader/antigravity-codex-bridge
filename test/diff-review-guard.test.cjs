@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-  const {
+const {
   isSourceFile,
   isTestFile,
   isQuantStrategySourceFile,
@@ -14,6 +14,10 @@ const { spawnSync } = require('node:child_process');
   evaluateReviewPoolEligibility,
   recordDiffReviewActivity,
   evaluateDiffReviewStopGate,
+  truncateUtf8AtLineBoundary,
+  splitRawDiffIntoFileSections,
+  orderDiffSourceFiles,
+  assembleBoundedDiffSections,
   buildReviewDiffPacket
 } = require('../src/diff-review-guard.cjs');
 const { postToolHook, stopHook, contextHook } = require('../src/router.cjs');
@@ -649,4 +653,304 @@ test('Plan B tiered diff-review ignores pure deletions, test-only additions, and
   const largeDiff = inspectWorkingTreeDiff(project);
   assert.equal(largeDiff.is_significant, true);
   assert.ok(largeDiff.prod_added_lines >= 150);
+});
+
+test('quant strategy and quant-project review packets + hooks include formula & counterfactual audit checklist while general projects stay clean', t => {
+  const { root, project, data, transcriptPath, policyPath } = makeGitFixture(t);
+  const generalProjects = [{ project, data, review_category: 'general' }];
+  const quantProjects = [{ project, data, review_category: 'quant' }];
+  const storageDir = path.join(root, 'handoffs');
+
+  // 1) General project non-strategy change -> NO quant formula checklist in packet or hooks
+  fs.writeFileSync(path.join(project, 'src', 'router.js'), Array.from({ length: 45 }, (_, i) => `export const step${i} = ${i};`).join('\n') + '\n', 'utf8');
+  postToolHook({
+    conversationId: CONV_A,
+    workspacePaths: [project],
+    toolCall: { name: 'write_file', args: { Path: path.join(project, 'src', 'router.js') } }
+  }, generalProjects, { policyPath, nowMs: BASE_NOW });
+
+  const generalPkt = buildReviewDiffPacket({
+    projectRoot: project,
+    scope: { project, data, review_category: 'general' },
+    projectPolicy: { review_category: 'general' },
+    policyPath,
+    storageDir,
+    nowMs: BASE_NOW + 100
+  });
+  assert.equal(generalPkt.ok, true);
+  assert.equal(generalPkt.quant_formula_checklist_included, false);
+  const generalBody = fs.readFileSync(generalPkt.packet_file, 'utf8');
+  assert.doesNotMatch(generalBody, /公式与量化逻辑专项审校清单/);
+
+  const generalPrompt = contextHook({
+    hookEventName: 'SessionStart',
+    conversationId: CONV_A,
+    workspacePaths: [project],
+    transcriptPath,
+    modelName: 'gemini-4-neon-high'
+  }, generalProjects, { policyPath, nowMs: BASE_NOW + 150 });
+  assert.doesNotMatch(generalPrompt?.injectSteps?.[0]?.systemMessage?.systemMessage || '', /公式与量化逻辑专项审校清单/);
+
+  const generalStop = stopHook({
+    conversationId: CONV_A,
+    workspacePaths: [project],
+    transcriptPath,
+    terminationReason: 'NO_TOOL_CALL'
+  }, generalProjects, { policyPath, nowMs: BASE_NOW + 200 });
+  assert.equal(generalStop.decision, 'continue');
+  assert.doesNotMatch(generalStop.reason, /公式与量化逻辑专项审校清单/);
+
+  // 2) Quant project touching a non-strategy file (review_category === 'quant', is_quant_strategy_change === false)
+  //    -> conditional quant formula checklist MUST still be appended
+  const quantNonStrategyPkt = buildReviewDiffPacket({
+    projectRoot: project,
+    scope: { project, data, review_category: 'quant' },
+    projectPolicy: { review_category: 'quant' },
+    policyPath,
+    storageDir,
+    nowMs: BASE_NOW + 300
+  });
+  assert.equal(quantNonStrategyPkt.ok, true);
+  assert.equal(quantNonStrategyPkt.is_quant_strategy_change, false);
+  assert.equal(quantNonStrategyPkt.quant_formula_checklist_included, true);
+  const quantNonStrategyBody = fs.readFileSync(quantNonStrategyPkt.packet_file, 'utf8');
+  assert.match(quantNonStrategyBody, /## 公式与量化逻辑专项审校清单/);
+  assert.match(quantNonStrategyBody, /review_category=quant/);
+  assert.match(quantNonStrategyBody, /量纲、单位与数值边界/);
+  assert.match(quantNonStrategyBody, /复权\/除权漂移、时间\/换手衰减与滑窗热身/);
+  assert.match(quantNonStrategyBody, /隐变量共线与口径混淆/);
+  assert.match(quantNonStrategyBody, /价格位置\/区间分位、市值、波动率/);
+  assert.match(quantNonStrategyBody, /T0\/T1 时钟对齐与前瞻泄漏/);
+  assert.match(quantNonStrategyBody, /未覆盖分支与反事实路径/);
+
+  // 3) Quant strategy factor file (does NOT match HIGH_RISK_PATH_RE, only QUANT_STRATEGY_EN_RE)
+  fs.rmSync(path.join(project, 'src', 'router.js'));
+  fs.mkdirSync(path.join(project, 'src', 'factors'), { recursive: true });
+  const factorLines = Array.from({ length: 35 }, (_, i) => `def factor_term_${i}(close, vol): return close / (vol + 1e-9) + ${i}`).join('\n') + '\n';
+  fs.writeFileSync(path.join(project, 'src', 'factors', 'alpha_calc.py'), factorLines, 'utf8');
+
+  const quantStrategyPkt = buildReviewDiffPacket({
+    projectRoot: project,
+    scope: { project, data, review_category: 'quant' },
+    projectPolicy: { review_category: 'quant' },
+    policyPath,
+    storageDir,
+    nowMs: BASE_NOW + 400
+  });
+  assert.equal(quantStrategyPkt.ok, true);
+  assert.equal(quantStrategyPkt.is_quant_strategy_change, true);
+  assert.equal(quantStrategyPkt.quant_formula_checklist_included, true);
+  const quantStrategyBody = fs.readFileSync(quantStrategyPkt.packet_file, 'utf8');
+  assert.match(quantStrategyBody, /量化公式深度审校/);
+  assert.match(quantStrategyBody, /本次命中\*\*量化策略\/核心公式编写改动\*\*/);
+  assert.match(quantStrategyBody, /src\/factors\/alpha_calc\.py` 📈\(量化策略\)/);
+
+  // Quant hooks (SessionStart + Stop) must inject formula/counterfactual/truncation audit dimensions and hit strategy path
+  const quantPrompt = contextHook({
+    hookEventName: 'SessionStart',
+    conversationId: CONV_A,
+    workspacePaths: [project],
+    transcriptPath,
+    modelName: 'gemini-4-carbon-high'
+  }, quantProjects, { policyPath, nowMs: BASE_NOW + 450 });
+  const quantMsg = quantPrompt?.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.match(quantMsg, /公式与量化逻辑专项审校清单/);
+  assert.match(quantMsg, /T0\/T1前瞻泄漏/);
+  assert.match(quantMsg, /反事实少数派路径/);
+  assert.match(quantMsg, /80 KiB 截断须定向补读/);
+
+  const quantStop = stopHook({
+    conversationId: CONV_A,
+    workspacePaths: [project],
+    transcriptPath,
+    modelName: 'gemini-4-carbon-high',
+    terminationReason: 'NO_TOOL_CALL'
+  }, quantProjects, { policyPath, nowMs: BASE_NOW + 500 });
+  assert.equal(quantStop.decision, 'continue');
+  assert.match(quantStop.reason, /量化策略\/高风险源码改动/);
+  assert.match(quantStop.reason, /src\/factors\/alpha_calc\.py/);
+  assert.match(quantStop.reason, /公式与量化逻辑专项审校清单/);
+  assert.match(quantStop.reason, /反事实少数派路径/);
+  assert.match(quantStop.reason, /80 KiB 截断须定向补读/);
+});
+
+test('80 KiB diff truncation prioritizes quant/high-risk files, avoids UTF-8 splitting, lists truncated/omitted files, and relaxes read cap', t => {
+  const { root, project, data, policyPath, git } = makeGitFixture(t);
+  const storageDir = path.join(root, 'handoffs');
+
+  // Unit-level UTF-8 safe line-boundary truncation check (including fractional maxBytes -> no U+FFFD)
+  const zhSample = '第一行中文注释\n第二行核心公式推导\n第三行尾部\n';
+  const cutMidChar = truncateUtf8AtLineBoundary(zhSample, 25);
+  assert.equal(cutMidChar.includes('\uFFFD'), false);
+  assert.ok(Buffer.byteLength(cutMidChar, 'utf8') <= 25);
+  assert.equal(cutMidChar, '第一行中文注释\n');
+
+  const singleLongZh = '中文无换行测试字符'.repeat(10);
+  const cutSingleLine = truncateUtf8AtLineBoundary(singleLongZh, 10);
+  assert.equal(cutSingleLine.includes('\uFFFD'), false);
+  assert.ok(Buffer.byteLength(cutSingleLine, 'utf8') <= 10);
+  assert.equal(cutSingleLine, '中文无');
+
+  const cutFractional = truncateUtf8AtLineBoundary('中文测试', 4.5);
+  assert.equal(cutFractional.includes('\uFFFD'), false);
+  assert.equal(cutFractional, '中');
+
+  // Verify priority ordering puts quant strategy > high-risk > regular prod > tests
+  const ordered = orderDiffSourceFiles({
+    source_files: ['tests/a.test.py', 'src/aaa_regular.py', 'src/router.py', 'src/strategies/zzz_alpha.py'],
+    prod_source_files: ['src/aaa_regular.py', 'src/router.py', 'src/strategies/zzz_alpha.py'],
+    high_risk_hits: ['src/router.py'],
+    quant_strategy_hits: ['src/strategies/zzz_alpha.py']
+  });
+  assert.deepEqual(ordered, ['src/strategies/zzz_alpha.py', 'src/router.py', 'src/aaa_regular.py', 'tests/a.test.py']);
+
+  // Create a real git diff mixing tracked + untracked + Chinese/space filename + oversized untracked (>512 KiB):
+  // - src/策略 因子.py (untracked with Chinese & space, prioritized FIRST as quant strategy)
+  // - src/aaa_huge_adapter.py (TRACKED modified ~95 KB with Chinese comments -> partially truncated)
+  // - src/bbb_tail_helper.py (TRACKED modified ~5 KB -> completely omitted by 80 KiB cap)
+  // - src/ccc_oversized.py (untracked >512 KiB -> omitted safely without blowing memory or silently disappearing)
+  fs.writeFileSync(path.join(project, 'src', 'aaa_huge_adapter.py'), 'INIT = 0\n', 'utf8');
+  fs.writeFileSync(path.join(project, 'src', 'bbb_tail_helper.py'), 'INIT = 0\n', 'utf8');
+  git('add', 'src/aaa_huge_adapter.py', 'src/bbb_tail_helper.py');
+  git('commit', '-m', 'add tracked adapter and helper');
+
+  const strategyContent = Array.from({ length: 40 }, (_, i) => `def core_formula_${i}(px, mv): return (px - ${i}) / (mv + 1e-8) # 核心公式`).join('\n') + '\n';
+  fs.writeFileSync(path.join(project, 'src', '策略 因子.py'), strategyContent, 'utf8');
+
+  const hugeAdapterContent = Array.from({ length: 1400 }, (_, i) => `ADAPTER_ROW_${i} = "中文注释与大数据填充_${i}_" + "${'x'.repeat(30)}"`).join('\n') + '\n';
+  fs.writeFileSync(path.join(project, 'src', 'aaa_huge_adapter.py'), hugeAdapterContent, 'utf8');
+
+  const tailHelperContent = Array.from({ length: 120 }, (_, i) => `def helper_${i}(): return ${i}`).join('\n') + '\n';
+  fs.writeFileSync(path.join(project, 'src', 'bbb_tail_helper.py'), tailHelperContent, 'utf8');
+
+  fs.writeFileSync(path.join(project, 'src', 'ccc_oversized.py'), 'DATA = "' + 'z'.repeat(530 * 1024) + '"\n', 'utf8');
+
+  const pkt = buildReviewDiffPacket({
+    projectRoot: project,
+    scope: { project, data, review_category: 'quant' },
+    projectPolicy: { review_category: 'quant' },
+    policyPath,
+    storageDir,
+    nowMs: BASE_NOW + 600
+  });
+  assert.equal(pkt.ok, true);
+  assert.equal(pkt.truncated, true);
+  assert.deepEqual(pkt.truncated_files, ['src/aaa_huge_adapter.py']);
+  assert.deepEqual(pkt.omitted_files, ['src/bbb_tail_helper.py', 'src/ccc_oversized.py']);
+
+  const body = fs.readFileSync(pkt.packet_file, 'utf8');
+  assert.equal(body.includes('\uFFFD'), false, 'UTF-8 truncation must never emit replacement chars');
+  // Core quant strategy file (with Chinese + space filename) was prioritized first, so its full formulas appear and it is NOT truncated
+  assert.match(body, /\+def core_formula_39/);
+  assert.doesNotMatch(body, /策略 因子\.py`[^\n]*Diff部分截断/);
+  // Truncated and omitted files are explicitly flagged both in header list and in truncation alert block
+  assert.match(body, /src\/aaa_huge_adapter\.py` ✂️\(Diff部分截断-须补读\)/);
+  assert.match(body, /src\/bbb_tail_helper\.py` ✂️\(Diff未收入-须补读\)/);
+  assert.match(body, /src\/ccc_oversized\.py` ✂️\(Diff未收入-须补读\)/);
+  assert.match(body, /\[截断告警\] Diff 超过 80 KiB 上限或存在超大单文件已按文件\/行边界截断/);
+  assert.match(body, /部分截断文件\*\*：`src\/aaa_huge_adapter\.py`/);
+  assert.match(body, /完全未收入 Diff 的文件\*\*：`src\/bbb_tail_helper\.py`、`src\/ccc_oversized\.py`/);
+  assert.match(body, /允许突破 5 次限制定向补读完整定义/);
+  assert.match(body, /允许突破常规 5 次读文件限制直接读取工作区完整函数定义核对/);
+
+  // Verify splitRawDiffIntoFileSections handles paths containing " b/" and quoted paths cleanly
+  const trickyDiff = [
+    'diff --git a/src/a b/c.py b/src/a b/c.py',
+    '--- a/src/a b/c.py',
+    '+++ b/src/a b/c.py',
+    '@@ -1 +1,2 @@',
+    '+x = 1',
+    'diff --git "a/src/q \\"name\\".py" "b/src/q \\"name\\".py"',
+    '--- "a/src/q \\"name\\".py"',
+    '+++ "b/src/q \\"name\\".py"',
+    '@@ -1 +1,2 @@',
+    '+y = 2'
+  ].join('\n') + '\n';
+  const trickySections = splitRawDiffIntoFileSections(trickyDiff);
+  assert.equal(trickySections.length, 2);
+  assert.equal(trickySections[0].file, 'src/a b/c.py');
+  assert.equal(trickySections[1].file, 'src/q "name".py');
+
+  // Verify buildReviewDiffPacket({ rawDiffText }) prioritizes strategy files ahead of large boilerplate AND uses general wording on non-quant projects
+  const reversedRawDiff = [
+    'diff --git a/src/aaa_boilerplate.py b/src/aaa_boilerplate.py',
+    '--- a/src/aaa_boilerplate.py',
+    '+++ b/src/aaa_boilerplate.py',
+    '@@ -0,0 +1,20 @@',
+    ...Array.from({ length: 20 }, (_, i) => `+boiler_${i} = "${'b'.repeat(40)}"`),
+    'diff --git a/src/strategies/core_alpha.py b/src/strategies/core_alpha.py',
+    '--- a/src/strategies/core_alpha.py',
+    '+++ b/src/strategies/core_alpha.py',
+    '@@ -0,0 +1,5 @@',
+    '+def exact_alpha_formula(x): return x / 2.0'
+  ].join('\n') + '\n';
+  const rawPkt = buildReviewDiffPacket({
+    projectRoot: project,
+    scope: { project, data, review_category: 'quant' },
+    projectPolicy: { review_category: 'quant' },
+    policyPath,
+    storageDir,
+    rawDiffText: reversedRawDiff,
+    maxDiffBytes: 350,
+    diffInspector: () => ({
+      available: true,
+      is_significant: true,
+      is_complex: true,
+      is_quant_strategy_change: true,
+      source_files: ['src/aaa_boilerplate.py', 'src/strategies/core_alpha.py'],
+      prod_source_files: ['src/aaa_boilerplate.py', 'src/strategies/core_alpha.py'],
+      source_changed_lines: 25,
+      added_lines: 25,
+      deleted_lines: 0,
+      prod_added_lines: 25,
+      high_risk_hits: [],
+      quant_strategy_hits: ['src/strategies/core_alpha.py'],
+      diff_hash: 'rawprio123456789'
+    }),
+    nowMs: BASE_NOW + 700
+  });
+  assert.equal(rawPkt.ok, true);
+  assert.equal(rawPkt.truncated, true);
+  assert.deepEqual(rawPkt.truncated_files, ['src/aaa_boilerplate.py']);
+  const rawBody = fs.readFileSync(rawPkt.packet_file, 'utf8');
+  assert.match(rawBody, /def exact_alpha_formula/);
+
+  // Non-quant project truncation packet must use general engineering wording (no quant/strategy jargon)
+  const generalTruncPkt = buildReviewDiffPacket({
+    projectRoot: project,
+    scope: { project, data, review_category: 'general' },
+    projectPolicy: { review_category: 'general' },
+    policyPath,
+    storageDir,
+    rawDiffText: reversedRawDiff,
+    maxDiffBytes: 220,
+    diffInspector: () => ({
+      available: true,
+      is_significant: true,
+      is_complex: true,
+      is_quant_strategy_change: false,
+      source_files: ['src/aaa_boilerplate.py'],
+      prod_source_files: ['src/aaa_boilerplate.py'],
+      source_changed_lines: 20,
+      added_lines: 20,
+      deleted_lines: 0,
+      prod_added_lines: 20,
+      high_risk_hits: [],
+      quant_strategy_hits: [],
+      diff_hash: 'gentrunc12345678'
+    }),
+    nowMs: BASE_NOW + 800
+  });
+  assert.equal(generalTruncPkt.truncated, true);
+  const generalTruncBody = fs.readFileSync(generalTruncPkt.packet_file, 'utf8');
+  assert.match(generalTruncBody, /核心逻辑函数/);
+  assert.doesNotMatch(generalTruncBody, /核心公式、策略计算/);
+
+  // Explicit omitted flag in assembleBoundedDiffSections marks truncated + omittedFiles
+  const omittedRes = assembleBoundedDiffSections([
+    { file: 'src/small.js', text: '+const ok = 1;\n' },
+    { file: 'src/giant_over_2mb.js', text: '', omitted: true }
+  ], 1024);
+  assert.equal(omittedRes.truncated, true);
+  assert.deepEqual(omittedRes.omittedFiles, ['src/giant_over_2mb.js']);
 });
