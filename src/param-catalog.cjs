@@ -1,5 +1,65 @@
 'use strict';
 
+const os = require('node:os');
+const path = require('node:path');
+
+const MAX_SAFE_PATH_LENGTH = 260;
+
+function normalizePathForCompare(p) {
+  const resolved = path.resolve(p).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function getForbiddenTmpRootSet() {
+  const forbidden = new Set();
+  const add = p => {
+    if (typeof p === 'string' && p.trim()) forbidden.add(normalizePathForCompare(p));
+  };
+  try { add(os.homedir()); } catch {}
+  if (process.platform === 'win32') {
+    const sysDrive = process.env.SystemDrive || 'C:';
+    add(path.join(sysDrive, path.sep, 'Windows'));
+    add(path.join(sysDrive, path.sep, 'Users'));
+    add(path.join(sysDrive, path.sep, 'Program Files'));
+    add(path.join(sysDrive, path.sep, 'Program Files (x86)'));
+    add(path.join(sysDrive, path.sep, 'ProgramData'));
+  } else {
+    for (const p of ['/home', '/Users', '/etc', '/usr', '/var', '/bin', '/sbin', '/lib', '/System', '/Applications']) {
+      add(p);
+    }
+  }
+  return forbidden;
+}
+
+function validateSafeTmpRoot(rawInput) {
+  if (typeof rawInput !== 'string') {
+    return { ok: false, reason: 'path must be a string' };
+  }
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    return { ok: false, reason: 'path must be non-empty' };
+  }
+  if (trimmed.length > MAX_SAFE_PATH_LENGTH) {
+    return { ok: false, reason: `path length exceeds ${MAX_SAFE_PATH_LENGTH} characters` };
+  }
+  if (!path.isAbsolute(trimmed)) {
+    return { ok: false, reason: 'path must be absolute' };
+  }
+  const abs = path.resolve(trimmed);
+  if (abs.length > MAX_SAFE_PATH_LENGTH) {
+    return { ok: false, reason: `resolved path length exceeds ${MAX_SAFE_PATH_LENGTH} characters` };
+  }
+  const parsed = path.parse(abs);
+  if (parsed.root && normalizePathForCompare(abs) === normalizePathForCompare(parsed.root)) {
+    return { ok: false, reason: 'filesystem or drive root is not allowed' };
+  }
+  const forbidden = getForbiddenTmpRootSet();
+  if (forbidden.has(normalizePathForCompare(abs))) {
+    return { ok: false, reason: 'user home or protected system directory is not allowed' };
+  }
+  return { ok: true, value: abs };
+}
+
 // Single source of truth for all user-tunable runtime parameters in routing-policy.json.
 // Standardized naming convention:
 //   *_percent  : percentage (0..100)
@@ -74,7 +134,12 @@ const DEFAULT_AGY_PROBE = Object.freeze({
 const DEFAULT_MAINTENANCE = Object.freeze({
   prune_older_than_days: 7,
   keep_probe_logs: 10,
-  index_wal_compact_kb: 64
+  index_wal_compact_kb: 64,
+  auto_prune_enabled: true,
+  auto_prune_interval_hours: 24,
+  project_tmp_roots: Object.freeze([]),
+  project_tmp_expire_days: 7,
+  test_fixture_expire_hours: 24
 });
 
 const DEFAULT_CONTEXT_GUARD = Object.freeze({
@@ -184,6 +249,11 @@ const PARAM_CATALOG = Object.freeze([
   { key: 'maintenance.prune_older_than_days', group: 'maintenance', type: 'number', min: 1, max: 365, default: DEFAULT_MAINTENANCE.prune_older_than_days, unit: 'days', desc: 'prune-cache 默认清理多少天前的终态冗余日志（天）' },
   { key: 'maintenance.keep_probe_logs', group: 'maintenance', type: 'integer', min: 1, max: 100, default: DEFAULT_MAINTENANCE.keep_probe_logs, unit: 'files', desc: '探针 CLI 日志轮转保留最新文件数' },
   { key: 'maintenance.index_wal_compact_kb', group: 'maintenance', type: 'integer', min: 8, max: 4096, default: DEFAULT_MAINTENANCE.index_wal_compact_kb, unit: 'KB', desc: '任务增量索引 WAL 触发压缩合并到快照的体积阈值（KB）' },
+  { key: 'maintenance.auto_prune_enabled', group: 'maintenance', type: 'boolean', default: DEFAULT_MAINTENANCE.auto_prune_enabled, unit: '', desc: '宿主单例后台是否定期自动运行全项目安全自清理（桥接日志、超期交接单/审查包、已登记项目 .tmp）' },
+  { key: 'maintenance.auto_prune_interval_hours', group: 'maintenance', type: 'number', min: 1, max: 720, default: DEFAULT_MAINTENANCE.auto_prune_interval_hours, unit: 'h', desc: '宿主后台自动自清理的最小运行间隔（小时，默认 24）' },
+  { key: 'maintenance.project_tmp_roots', group: 'maintenance', type: 'string_array', pathMode: 'safe_tmp_root', maxLength: 16, default: DEFAULT_MAINTENANCE.project_tmp_roots, unit: '', desc: '参与自动清理超期 .tmp/ 临时文件的外部产物根目录列表（逗号分隔，仅限安全的绝对目录路径；仅清理 .tmp 内普通文件，高危后缀永不删）' },
+  { key: 'maintenance.project_tmp_expire_days', group: 'maintenance', type: 'integer', min: 1, max: 365, default: DEFAULT_MAINTENANCE.project_tmp_expire_days, unit: 'days', desc: '已登记 project_tmp_roots 下 .tmp/ 普通临时文件保留天数（默认 7 天）' },
+  { key: 'maintenance.test_fixture_expire_hours', group: 'maintenance', type: 'integer', min: 1, max: 720, default: DEFAULT_MAINTENANCE.test_fixture_expire_hours, unit: 'h', desc: '本仓库 npm test 启动时自动回收超过 N 小时的旧 run-* 失败夹具（默认 24 小时）' },
 
   // 9. Context guard
   { key: 'context_guard.enabled', group: 'context_guard', type: 'boolean', default: DEFAULT_CONTEXT_GUARD.enabled, unit: '', desc: '是否启用单窗上下文膨胀监控与提醒' },
@@ -291,6 +361,49 @@ function coerceParamValue(spec, rawInput) {
     }
     return out;
   }
+  if (spec.type === 'string_array') {
+    let arr;
+    if (Array.isArray(rawInput)) {
+      arr = rawInput;
+    } else {
+      const s = String(rawInput).trim();
+      if (!s) {
+        arr = [];
+      } else if (s.startsWith('[')) {
+        try { arr = JSON.parse(s); } catch { throw new Error(`Parameter "${spec.key}" must be a JSON array or comma-separated strings`); }
+      } else {
+        arr = s.split(/[,;]/).map(v => v.trim()).filter(Boolean);
+      }
+    }
+    if (!Array.isArray(arr) || arr.length > (spec.maxLength || 16)) {
+      throw new Error(`Parameter "${spec.key}" must be a string array of length 0..${spec.maxLength || 16}`);
+    }
+    const seen = new Set();
+    const out = [];
+    for (const item of arr) {
+      if (typeof item !== 'string') throw new Error(`Parameter "${spec.key}" items must be strings`);
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      let val;
+      if (spec.pathMode === 'safe_tmp_root') {
+        const checked = validateSafeTmpRoot(trimmed);
+        if (!checked.ok) {
+          throw new Error(`Parameter "${spec.key}" has invalid root "${trimmed}": ${checked.reason}`);
+        }
+        val = checked.value;
+      } else {
+        if (trimmed.length > MAX_SAFE_PATH_LENGTH) {
+          throw new Error(`Parameter "${spec.key}" item length exceeds ${MAX_SAFE_PATH_LENGTH} characters`);
+        }
+        val = path.isAbsolute(trimmed) ? path.resolve(trimmed) : trimmed;
+      }
+      const dedupKey = process.platform === 'win32' ? val.toLowerCase() : val;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      out.push(val);
+    }
+    return out;
+  }
   throw new Error(`Unsupported parameter type "${spec.type}" for "${spec.key}"`);
 }
 
@@ -361,7 +474,7 @@ function buildDefaultTemplate() {
     agy_tiers: { ...DEFAULT_AGY_TIERS },
     agy_host_models: { standard: null, complex: null, expert: null },
     agy_probe: { ...DEFAULT_AGY_PROBE, retry_delays_ms: [...DEFAULT_AGY_PROBE.retry_delays_ms] },
-    maintenance: { ...DEFAULT_MAINTENANCE },
+    maintenance: { ...DEFAULT_MAINTENANCE, project_tmp_roots: [...DEFAULT_MAINTENANCE.project_tmp_roots] },
     context_guard: { ...DEFAULT_CONTEXT_GUARD },
     handoff: { ...DEFAULT_HANDOFF },
     diff_review: { ...DEFAULT_DIFF_REVIEW },
@@ -389,5 +502,6 @@ module.exports = {
   setParamValue,
   resetParamValue,
   listParams,
-  buildDefaultTemplate
+  buildDefaultTemplate,
+  validateSafeTmpRoot
 };

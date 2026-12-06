@@ -699,6 +699,25 @@ function startQuotaSyncLoop(broker, options = {}) {
       const report = await broker.quota({ background: true });
       try { notifyAgyHealthIfNeeded(broker, report, options); } catch {}
       try { notifyAgyQuotaUsageIfNeeded(broker, report, options); } catch {}
+      if (options.enableAutoPrune === true) {
+        try {
+          const { defaultPolicyPath, loadRoutingPolicy, runScheduledBridgeMaintenanceIfDue } = require('./routing-policy.cjs');
+          const policyPath = options.policyPath || defaultPolicyPath(broker?.settings || null);
+          const policy = options.policy || (policyPath ? loadRoutingPolicy(policyPath) : null);
+          const dataRoots = Array.isArray(options.dataRoots) && options.dataRoots.length
+            ? options.dataRoots
+            : (broker?.settings?.data ? [broker.settings.data] : (broker?.jobs ? [path.dirname(broker.jobs)] : []));
+          runScheduledBridgeMaintenanceIfDue({
+            dataRoots,
+            policy,
+            policyPath,
+            nowMs: options.nowMs ?? Date.now(),
+            apply: true
+          });
+        } catch (pruneErr) {
+          process.stderr.write(`Scheduled bridge maintenance: ${pruneErr?.message || pruneErr}\n`);
+        }
+      }
       return report;
     } catch (error) {
       process.stderr.write(`Shared quota sync: ${error.message}\n`);
@@ -747,7 +766,13 @@ if (require.main === module) {
       const eventDirectory = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ? path.resolve(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR, '../events') : null;
       const receiptCache = createReceiptCache();
       const watchers = projects.map(p => watch(new Broker(p), (recipient, message) => nativeSend(executable, recipient, message), { generation, owns: owner.owns, reconcile: event => recordedReceipt(eventDirectory, event, receiptCache) }));
-      const quotaSync = projects[0] ? startQuotaSyncLoop(new Broker(projects[0]), { owns: owner.owns }) : null;
+      const quotaSync = projects[0]
+        ? startQuotaSyncLoop(new Broker(projects[0]), {
+            owns: owner.owns,
+            dataRoots: projects.map(p => p.data).filter(Boolean),
+            enableAutoPrune: true
+          })
+        : null;
       save(path.join(settings.data, 'notification-host.json'), { ...owner.host, projects: projects.map(p => p.project), watcher_count: watchers.length, shared_quota_sync: Boolean(quotaSync) });
       const ownership = fs.watch(settings.data, (_event, name) => { if (String(name) === 'notification-host.json' && !owner.owns()) { quotaSync?.close(); for (const w of watchers) w.close(); ownership.close(); } });
       ownership.on('error', error => { process.stderr.write(`Ownership watcher degraded; periodic fencing remains active: ${error.message}\n`); ownership.close(); });

@@ -21,7 +21,8 @@ const {
   setParamValue,
   resetParamValue,
   listParams,
-  buildDefaultTemplate
+  buildDefaultTemplate,
+  validateSafeTmpRoot
 } = require('./param-catalog.cjs');
 
 const MODE_ALIASES = Object.freeze({
@@ -383,10 +384,9 @@ function parsePolicy(raw) {
       const seenTmpRoots = new Set();
       const cleanedRoots = [];
       for (const item of raw.maintenance.project_tmp_roots) {
-        if (typeof item !== 'string' || !item.trim()) continue;
-        const trimmed = item.trim();
-        if (!path.isAbsolute(trimmed)) continue;
-        const abs = path.resolve(trimmed).slice(0, 260);
+        const checked = validateSafeTmpRoot(item);
+        if (!checked.ok) continue;
+        const abs = checked.value;
         const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
         if (seenTmpRoots.has(key)) continue;
         seenTmpRoots.add(key);
@@ -730,7 +730,7 @@ function resolveProjectPolicy(policy, projectScope) {
     agy_tiers: { ...base.agy_tiers },
     agy_host_models: { ...base.agy_host_models },
     agy_probe: { ...base.agy_probe, retry_delays_ms: [...base.agy_probe.retry_delays_ms] },
-    maintenance: { ...base.maintenance },
+    maintenance: { ...base.maintenance, project_tmp_roots: [...(base.maintenance.project_tmp_roots || [])] },
     context_guard: { ...base.context_guard },
     handoff: { ...base.handoff },
     diff_review: { ...base.diff_review },
@@ -3574,33 +3574,60 @@ const DELIVERED_NOTICE_STATES = new Set(['accepted', 'sent', 'superseded', 'supp
 
 const PROJECT_TMP_BLACKLIST = new Set([
   'secrets', 'envs', 'toolchains', 'runtime', 'windows', 'backups', 'cache',
-  'mcp连接', 'codex', 'antigravity', 'diskhealth', 'diskcleanup', 'storagemigration', '_待清理观察区'
+  'codex', 'antigravity', '.git', 'node_modules', '.venv', 'venv', '__pycache__', '.hg', '.svn'
 ]);
 const PROJECT_TMP_PROTECTED_EXTS = new Set([
   '.bak', '.backup', '.orig', '.db', '.sqlite', '.sqlite3', '.duckdb', '.parquet',
+  '.wal', '.shm', '.journal',
   '.pem', '.key', '.p12', '.pfx', '.crt', '.cer', '.env', '.lock', '.kdbx'
 ]);
+const PROJECT_TMP_PROTECTED_SUFFIX_RE = /-(?:wal|shm|journal)$/i;
+const MAX_TMP_WALK_DEPTH = 12;
+
+function isPathInsideBase(targetReal, baseReal) {
+  const normTarget = process.platform === 'win32' ? targetReal.toLowerCase() : targetReal;
+  const normBase = process.platform === 'win32' ? baseReal.toLowerCase() : baseReal;
+  if (normTarget === normBase) return true;
+  const prefix = normBase.endsWith(path.sep) ? normBase : normBase + path.sep;
+  return normTarget.startsWith(prefix);
+}
+
+function normalizeDirKey(dir) {
+  const resolved = path.resolve(dir).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
 
 function isProtectedTmpFileName(name) {
   const lower = String(name || '').toLowerCase();
   if (!lower) return true;
   if (lower === '.env' || lower.startsWith('.env.')) return true;
+  if (PROJECT_TMP_PROTECTED_SUFFIX_RE.test(lower)) return true;
   return PROJECT_TMP_PROTECTED_EXTS.has(path.extname(lower));
 }
 
-function removeEmptySubdirsNoSymlink(dir, removeSelf = false) {
-  if (!dir || !fs.existsSync(dir)) return 0;
+function removeEmptySubdirsNoSymlink(dir, { removeSelf = false, cutoffMs = null, touchedDirs = null, depth = 0 } = {}) {
+  if (!dir || depth > MAX_TMP_WALK_DEPTH || !fs.existsSync(dir)) return 0;
   let removed = 0;
   let entries;
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return 0; }
   for (const e of entries) {
     if (e.isSymbolicLink()) continue;
     if (e.isDirectory()) {
-      removed += removeEmptySubdirsNoSymlink(path.join(dir, e.name), true);
+      removed += removeEmptySubdirsNoSymlink(path.join(dir, e.name), {
+        removeSelf: true,
+        cutoffMs,
+        touchedDirs,
+        depth: depth + 1
+      });
     }
   }
   if (removeSelf) {
     try {
+      const st = fs.lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return removed;
+      const wasTouched = Boolean(touchedDirs && touchedDirs.has(normalizeDirKey(dir)));
+      const isExpired = typeof cutoffMs === 'number' && Number.isFinite(cutoffMs) && st.mtimeMs <= cutoffMs;
+      if (!wasTouched && !isExpired) return removed;
       if (fs.readdirSync(dir).length === 0) {
         fs.rmdirSync(dir);
         removed += 1;
@@ -3614,30 +3641,41 @@ function pruneProjectTmpRoots({ roots = [], expireDays = 7, nowMs = Date.now(), 
   const safeDays = typeof expireDays === 'number' && Number.isFinite(expireDays) && expireDays >= 1 ? expireDays : 7;
   const cutoffMs = nowMs - safeDays * 24 * 3600 * 1000;
   const resolvedRoots = [];
+  const rootRealMap = new Map();
   const seenRoots = new Set();
   for (const raw of roots || []) {
-    if (typeof raw !== 'string' || !raw.trim()) continue;
-    const abs = path.resolve(raw.trim());
+    const checked = validateSafeTmpRoot(raw);
+    if (!checked.ok) continue;
+    const abs = checked.value;
     const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
     if (seenRoots.has(key) || !fs.existsSync(abs)) continue;
     try {
       const st = fs.lstatSync(abs);
       if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      const real = fs.realpathSync(abs);
+      seenRoots.add(key);
+      resolvedRoots.push(abs);
+      rootRealMap.set(abs, real);
     } catch { continue; }
-    seenRoots.add(key);
-    resolvedRoots.push(abs);
   }
 
   const tmpDirs = [];
   const seenTmpDirs = new Set();
-  const addTmpDir = d => {
-    const key = process.platform === 'win32' ? d.toLowerCase() : d;
-    if (seenTmpDirs.has(key)) return;
-    seenTmpDirs.add(key);
-    tmpDirs.push(d);
+  const addTmpDir = (d, rootReal) => {
+    try {
+      const st = fs.lstatSync(d);
+      if (st.isSymbolicLink() || !st.isDirectory()) return;
+      const real = fs.realpathSync(d);
+      if (!isPathInsideBase(real, rootReal)) return;
+      const key = process.platform === 'win32' ? real.toLowerCase() : real;
+      if (seenTmpDirs.has(key)) return;
+      seenTmpDirs.add(key);
+      tmpDirs.push({ path: d, real });
+    } catch {}
   };
 
   for (const root of resolvedRoots) {
+    const rootReal = rootRealMap.get(root);
     let level1 = [];
     try { level1 = fs.readdirSync(root, { withFileTypes: true }); } catch { continue; }
     for (const e1 of level1) {
@@ -3646,7 +3684,7 @@ function pruneProjectTmpRoots({ roots = [], expireDays = 7, nowMs = Date.now(), 
       if (PROJECT_TMP_BLACKLIST.has(lower1)) continue;
       const p1 = path.join(root, e1.name);
       if (lower1 === '.tmp') {
-        addTmpDir(p1);
+        addTmpDir(p1, rootReal);
         continue;
       }
       let level2 = [];
@@ -3657,18 +3695,13 @@ function pruneProjectTmpRoots({ roots = [], expireDays = 7, nowMs = Date.now(), 
         if (PROJECT_TMP_BLACKLIST.has(lower2)) continue;
         const p2 = path.join(p1, e2.name);
         if (lower2 === '.tmp') {
-          addTmpDir(p2);
+          addTmpDir(p2, rootReal);
           continue;
         }
         const p3 = path.join(p2, '.tmp');
-        try {
-          if (fs.existsSync(p3)) {
-            const st3 = fs.lstatSync(p3);
-            if (!st3.isSymbolicLink() && st3.isDirectory()) {
-              addTmpDir(p3);
-            }
-          }
-        } catch {}
+        if (fs.existsSync(p3)) {
+          addTmpDir(p3, rootReal);
+        }
       }
     }
   }
@@ -3678,24 +3711,45 @@ function pruneProjectTmpRoots({ roots = [], expireDays = 7, nowMs = Date.now(), 
   let removedEmptyDirs = 0;
   let freedBytes = 0;
 
-  const walkTmp = dir => {
+  const markTouchedAncestors = (dir, stopDir, touchedDirs) => {
+    const stopKey = normalizeDirKey(stopDir);
+    let cur = path.resolve(dir);
+    for (let i = 0; i <= MAX_TMP_WALK_DEPTH + 1; i++) {
+      const curKey = normalizeDirKey(cur);
+      if (curKey === stopKey) break;
+      touchedDirs.add(curKey);
+      const parent = path.dirname(cur);
+      if (!parent || parent === cur) break;
+      cur = parent;
+    }
+  };
+
+  const walkTmp = (dir, tmpRootPath, tmpRootReal, touchedDirs, depth = 0) => {
+    if (depth > MAX_TMP_WALK_DEPTH) return;
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
       if (e.isSymbolicLink()) continue;
       const fp = path.join(dir, e.name);
-      if (e.isDirectory()) {
-        walkTmp(fp);
-      } else if (e.isFile()) {
+      let st;
+      try { st = fs.lstatSync(fp); } catch { continue; }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        try {
+          const subReal = fs.realpathSync(fp);
+          if (!isPathInsideBase(subReal, tmpRootReal)) continue;
+        } catch { continue; }
+        walkTmp(fp, tmpRootPath, tmpRootReal, touchedDirs, depth + 1);
+      } else if (st.isFile()) {
         if (isProtectedTmpFileName(e.name)) {
           skippedProtectedFiles += 1;
           continue;
         }
         try {
-          const st = fs.statSync(fp);
           if (st.mtimeMs <= cutoffMs) {
             if (apply) {
               fs.unlinkSync(fp);
+              markTouchedAncestors(dir, tmpRootPath, touchedDirs);
             }
             deletedFiles += 1;
             freedBytes += st.size;
@@ -3705,10 +3759,16 @@ function pruneProjectTmpRoots({ roots = [], expireDays = 7, nowMs = Date.now(), 
     }
   };
 
-  for (const tmpDir of tmpDirs) {
-    walkTmp(tmpDir);
+  for (const tmpEntry of tmpDirs) {
+    const touchedDirs = new Set();
+    walkTmp(tmpEntry.path, tmpEntry.path, tmpEntry.real, touchedDirs, 0);
     if (apply) {
-      removedEmptyDirs += removeEmptySubdirsNoSymlink(tmpDir, false);
+      removedEmptyDirs += removeEmptySubdirsNoSymlink(tmpEntry.path, {
+        removeSelf: false,
+        cutoffMs,
+        touchedDirs,
+        depth: 0
+      });
     }
   }
 
@@ -4014,7 +4074,10 @@ function runScheduledBridgeMaintenanceIfDue({ dataRoots = [], policy = null, pol
   if (mt.auto_prune_enabled === false) {
     return { skipped: true, reason: 'disabled' };
   }
-  const intervalHours = Math.max(1, Number(mt.auto_prune_interval_hours ?? DEFAULT_MAINTENANCE.auto_prune_interval_hours));
+  const rawInterval = Number(mt.auto_prune_interval_hours);
+  const intervalHours = Number.isFinite(rawInterval) && rawInterval >= 1
+    ? rawInterval
+    : DEFAULT_MAINTENANCE.auto_prune_interval_hours;
   const stateFile = policyPath
     ? path.join(path.dirname(path.resolve(policyPath)), 'auto-prune-state.json')
     : (dataRoots[0] ? path.join(path.resolve(dataRoots[0]), 'auto-prune-state.json') : null);
@@ -4022,7 +4085,7 @@ function runScheduledBridgeMaintenanceIfDue({ dataRoots = [], policy = null, pol
     try {
       const prev = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
       const lastMs = Date.parse(prev?.last_run_at || '');
-      if (Number.isFinite(lastMs) && (nowMs - lastMs) < intervalHours * 3600 * 1000) {
+      if (Number.isFinite(lastMs) && nowMs >= lastMs && (nowMs - lastMs) < intervalHours * 3600 * 1000) {
         return { skipped: true, reason: 'throttled', last_run_at: prev.last_run_at };
       }
     } catch {}

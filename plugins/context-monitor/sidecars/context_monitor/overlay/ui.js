@@ -475,4 +475,3 @@
       renderCurrentChart(inst);
     }
   });
-

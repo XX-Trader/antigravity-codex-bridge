@@ -276,4 +276,3 @@
     else if (copied) showToast('✓ 已复制 review-diff 命令', targetInst?.pillHost);
     else showToast('操作未完成，请重试', targetInst?.pillHost);
   }
-

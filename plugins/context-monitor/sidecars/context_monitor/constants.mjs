@@ -29,4 +29,3 @@ export const DEFAULT_DIFF_REVIEW = Object.freeze({
   complex_min_changed_files: 5,
   prefer_reviewer: 'auto'
 });
-

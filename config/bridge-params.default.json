@@ -73,7 +73,12 @@
   "maintenance": {
     "prune_older_than_days": 7,
     "keep_probe_logs": 10,
-    "index_wal_compact_kb": 64
+    "index_wal_compact_kb": 64,
+    "auto_prune_enabled": true,
+    "auto_prune_interval_hours": 24,
+    "project_tmp_roots": [],
+    "project_tmp_expire_days": 7,
+    "test_fixture_expire_hours": 24
   },
   "context_guard": {
     "enabled": true,

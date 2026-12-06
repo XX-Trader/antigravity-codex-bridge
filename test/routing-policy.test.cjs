@@ -2501,3 +2501,252 @@ test('auto mode enforces Codex priority writes while preserving read-only, expli
   );
   assert.equal(forgedRun.decision, 'deny');
 });
+
+test('pruneProjectTmpRoots, 24h runScheduledBridgeMaintenanceIfDue, Mode.ps1 string_array params, and notifier enableAutoPrune work safely across projects', async t => {
+  const {
+    pruneProjectTmpRoots,
+    runScheduledBridgeMaintenanceIfDue,
+    defaultPolicy,
+    loadRoutingPolicy,
+    saveRoutingPolicy
+  } = require('../src/routing-policy.cjs');
+  const { startQuotaSyncLoop } = require('../src/notifier.cjs');
+  const f = fixture(t);
+  const now = Date.now();
+  const DAY_MS = 24 * 3600 * 1000;
+  const HOUR_MS = 3600 * 1000;
+
+  const dataStore = path.join(f.root, 'external-data-store');
+  const projATmp = path.join(dataStore, 'project-a', '.tmp', 'nested');
+  const projBTmp = path.join(dataStore, 'project-b', 'feature-x', '.tmp');
+  const projAResearch = path.join(dataStore, 'project-a', 'research');
+  const secretsTmp = path.join(dataStore, 'Secrets', '.tmp');
+  const toolchainsTmp = path.join(dataStore, 'Toolchains', 'node', '.tmp');
+  for (const d of [projATmp, projBTmp, projAResearch, secretsTmp, toolchainsTmp]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+
+  const writeAged = (fp, text, ageMs) => {
+    fs.writeFileSync(fp, text, 'utf8');
+    const ts = new Date(now - ageMs);
+    fs.utimesSync(fp, ts, ts);
+  };
+
+  // Should be cleaned (> 7d inside .tmp/)
+  const oldTmp1 = path.join(projATmp, 'scratch.log');
+  const oldTmp2 = path.join(projBTmp, 'dump.json');
+  writeAged(oldTmp1, 'stale1', 10 * DAY_MS);
+  writeAged(oldTmp2, 'stale2', 8 * DAY_MS);
+
+  // Should NEVER be cleaned (fresh < 7d, or protected extensions, or non-.tmp dir, or blacklisted dir)
+  const freshTmp = path.join(projBTmp, 'fresh.txt');
+  const bakFile = path.join(projBTmp, 'extensions.json.bak');
+  const dbFile = path.join(projBTmp, 'cache.sqlite');
+  const parquetFile = path.join(projBTmp, 'kline.parquet');
+  const envFile = path.join(projBTmp, '.env.local');
+  const lockFile = path.join(projBTmp, 'job.lock');
+  const researchFile = path.join(projAResearch, 'important-note.md');
+  const secretFile = path.join(secretsTmp, 'token.txt');
+  const toolFile = path.join(toolchainsTmp, 'tool.tmp');
+  writeAged(freshTmp, 'fresh', 2 * DAY_MS);
+  for (const fp of [bakFile, dbFile, parquetFile, envFile, lockFile, researchFile, secretFile, toolFile]) {
+    writeAged(fp, 'protected', 30 * DAY_MS);
+  }
+
+  // 1) Dry-run mutates nothing
+  const dry = pruneProjectTmpRoots({ roots: [dataStore], expireDays: 7, nowMs: now, apply: false });
+  assert.equal(dry.scanned_tmp_dirs, 2);
+  assert.equal(dry.deleted_files, 2);
+  assert.equal(dry.skipped_protected_files, 5);
+  assert.equal(fs.existsSync(oldTmp1), true);
+  assert.equal(fs.existsSync(oldTmp2), true);
+
+  // 2) Mode.ps1 params set supports string_array for maintenance.project_tmp_roots
+  const setRes = JSON.parse(await runModeCli(['params', 'set', '--key', 'maintenance.project_tmp_roots', '--value', dataStore, '--policy', f.policyPath]));
+  assert.deepEqual(setRes.value, [path.resolve(dataStore)]);
+  const loadedPolicy = loadRoutingPolicy(f.policyPath, { forceReload: true });
+  assert.deepEqual(loadedPolicy.maintenance.project_tmp_roots, [path.resolve(dataStore)]);
+
+  // 3) Scheduled 24h maintenance runs once, throttles at +1h, runs again at +25h, and respects auto_prune_enabled=false
+  const sched1 = runScheduledBridgeMaintenanceIfDue({ dataRoots: [f.data], policy: loadedPolicy, policyPath: f.policyPath, nowMs: now, apply: true });
+  assert.equal(sched1.skipped, false);
+  assert.equal(sched1.report.project_tmp.deleted_files, 2);
+  assert.equal(fs.existsSync(oldTmp1), false);
+  assert.equal(fs.existsSync(oldTmp2), false);
+  assert.equal(fs.existsSync(projATmp), false, 'Empty nested dir under .tmp must be cleaned');
+  assert.equal(fs.existsSync(path.join(dataStore, 'project-a', '.tmp')), true, '.tmp root itself stays');
+  for (const keep of [freshTmp, bakFile, dbFile, parquetFile, envFile, lockFile, researchFile, secretFile, toolFile]) {
+    assert.equal(fs.existsSync(keep), true, `Protected/non-tmp/fresh file must survive: ${keep}`);
+  }
+
+  const schedThrottled = runScheduledBridgeMaintenanceIfDue({ dataRoots: [f.data], policy: loadedPolicy, policyPath: f.policyPath, nowMs: now + 1 * HOUR_MS, apply: true });
+  assert.equal(schedThrottled.skipped, true);
+  assert.equal(schedThrottled.reason, 'throttled');
+
+  const oldTmp3 = path.join(projBTmp, 'late.txt');
+  writeAged(oldTmp3, 'stale3', 9 * DAY_MS);
+  const schedAgain = runScheduledBridgeMaintenanceIfDue({ dataRoots: [f.data], policy: loadedPolicy, policyPath: f.policyPath, nowMs: now + 25 * HOUR_MS, apply: true });
+  assert.equal(schedAgain.skipped, false);
+  assert.equal(schedAgain.report.project_tmp.deleted_files, 1);
+  assert.equal(fs.existsSync(oldTmp3), false);
+
+  const disabledPolicy = { ...loadedPolicy, maintenance: { ...loadedPolicy.maintenance, auto_prune_enabled: false } };
+  saveRoutingPolicy(f.policyPath, disabledPolicy);
+  const schedDisabled = runScheduledBridgeMaintenanceIfDue({ dataRoots: [f.data], policy: disabledPolicy, policyPath: f.policyPath, nowMs: now + 50 * HOUR_MS, apply: true });
+  assert.equal(schedDisabled.skipped, true);
+  assert.equal(schedDisabled.reason, 'disabled');
+
+  // 4) startQuotaSyncLoop with enableAutoPrune=true triggers scheduled maintenance on tick() without failing quota sync
+  const enabledPolicy = { ...loadedPolicy, maintenance: { ...loadedPolicy.maintenance, auto_prune_enabled: true } };
+  saveRoutingPolicy(f.policyPath, enabledPolicy);
+  const oldTmp4 = path.join(projBTmp, 'loop.txt');
+  writeAged(oldTmp4, 'stale4', 9 * DAY_MS);
+  const fakeBroker = {
+    settings: { project: f.project, data: f.data },
+    jobs: path.join(f.data, 'jobs'),
+    async quota() { return { engine: 'auto', agy_usage_alert: null }; }
+  };
+  const syncLoop = startQuotaSyncLoop(fakeBroker, {
+    initialDelayMs: 60000,
+    intervalMs: 120000,
+    policyPath: f.policyPath,
+    policy: enabledPolicy,
+    dataRoots: [f.data],
+    enableAutoPrune: true,
+    nowMs: now + 52 * HOUR_MS
+  });
+  try {
+    const q = await syncLoop.tick();
+    assert.equal(q.engine, 'auto');
+    assert.equal(fs.existsSync(oldTmp4), false, 'startQuotaSyncLoop tick must run due maintenance when enableAutoPrune=true');
+  } finally {
+    syncLoop.close();
+  }
+});
+
+test('project tmp pruning security boundaries, companion DB files, fresh empty subdirs, clock rollback, and test.cjs fixture pruning', async t => {
+  const os = require('node:os');
+  const {
+    pruneProjectTmpRoots,
+    runScheduledBridgeMaintenanceIfDue,
+    defaultPolicy,
+    resolveProjectPolicy,
+    saveRoutingPolicy,
+    setParamValue
+  } = require('../src/routing-policy.cjs');
+  const { validateSafeTmpRoot } = require('../src/param-catalog.cjs');
+  const { resolveTestFixtureExpireHours, pruneStaleTestRuns } = require('../scripts/test.cjs');
+  const f = fixture(t);
+  const now = Date.now();
+  const DAY_MS = 24 * 3600 * 1000;
+  const HOUR_MS = 3600 * 1000;
+
+  // 1) Root validation rejects relative path, drive root, homedir, and >260 chars
+  assert.equal(validateSafeTmpRoot('relative/path').ok, false);
+  assert.equal(validateSafeTmpRoot(path.parse(f.root).root).ok, false);
+  assert.equal(validateSafeTmpRoot(os.homedir()).ok, false);
+  assert.equal(validateSafeTmpRoot(path.join(f.root, 'a'.repeat(270))).ok, false);
+  assert.throws(() => setParamValue(defaultPolicy(), 'maintenance.project_tmp_roots', 'relative/dir'));
+  assert.throws(() => setParamValue(defaultPolicy(), 'maintenance.project_tmp_roots', path.parse(f.root).root));
+  assert.throws(() => setParamValue(defaultPolicy(), 'maintenance.project_tmp_roots', os.homedir()));
+
+  // 2) resolveProjectPolicy deep-clones maintenance.project_tmp_roots
+  const basePol = defaultPolicy();
+  basePol.maintenance.project_tmp_roots = [path.join(f.root, 'store-x')];
+  const resolvedPol = resolveProjectPolicy(basePol, { project: f.project });
+  resolvedPol.maintenance.project_tmp_roots.push(path.join(f.root, 'mutated'));
+  assert.equal(basePol.maintenance.project_tmp_roots.length, 1);
+
+  // 3) SQLite/DuckDB companion files (-wal/-shm/-journal/.wal) + fresh empty subdir + junction escape protection
+  const dataStore = path.join(f.root, 'sec-store');
+  const tmpRoot = path.join(dataStore, 'proj', '.tmp');
+  const freshEmptySubdir = path.join(tmpRoot, 'active-empty');
+  const oldEmptySubdir = path.join(tmpRoot, 'stale-empty');
+  const outsideTarget = path.join(f.root, 'outside-secret-dir');
+  for (const d of [tmpRoot, freshEmptySubdir, oldEmptySubdir, outsideTarget]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  const writeAged = (fp, text, ageMs) => {
+    fs.writeFileSync(fp, text, 'utf8');
+    const ts = new Date(now - ageMs);
+    fs.utimesSync(fp, ts, ts);
+  };
+  const outsideFile = path.join(outsideTarget, 'must-survive.log');
+  writeAged(outsideFile, 'outside', 30 * DAY_MS);
+
+  const junctionPath = path.join(tmpRoot, 'linked-outside');
+  fs.symlinkSync(outsideTarget, junctionPath, 'junction');
+
+  const companionFiles = [
+    path.join(tmpRoot, 'cache.sqlite-wal'),
+    path.join(tmpRoot, 'cache.sqlite-shm'),
+    path.join(tmpRoot, 'cache.sqlite-journal'),
+    path.join(tmpRoot, 'data.db-wal'),
+    path.join(tmpRoot, 'data.duckdb.wal')
+  ];
+  for (const fp of companionFiles) writeAged(fp, 'db-companion', 30 * DAY_MS);
+
+  const staleTs = new Date(now - 10 * DAY_MS);
+  fs.utimesSync(oldEmptySubdir, staleTs, staleTs);
+  const freshTs = new Date(now - 1000);
+  fs.utimesSync(freshEmptySubdir, freshTs, freshTs);
+
+  const secRes = pruneProjectTmpRoots({ roots: [dataStore], expireDays: 7, nowMs: now, apply: true });
+  assert.equal(secRes.deleted_files, 0);
+  assert.equal(secRes.skipped_protected_files, companionFiles.length);
+  for (const fp of companionFiles) {
+    assert.equal(fs.existsSync(fp), true, `Companion DB file must survive: ${fp}`);
+  }
+  assert.equal(fs.existsSync(outsideFile), true, 'Junction target file must never be deleted');
+  assert.equal(fs.existsSync(freshEmptySubdir), true, 'Fresh empty subdir must not be deleted');
+  assert.equal(fs.existsSync(oldEmptySubdir), false, 'Expired empty subdir should be removed');
+
+  // 4) runScheduledBridgeMaintenanceIfDue handles NaN interval and clock rollback without wedging
+  const stateFile = path.join(path.dirname(f.policyPath), 'auto-prune-state.json');
+  fs.writeFileSync(stateFile, JSON.stringify({ schema: 1, last_run_at: new Date(now + 48 * HOUR_MS).toISOString() }), 'utf8');
+  const badIntervalPolicy = defaultPolicy();
+  badIntervalPolicy.maintenance.auto_prune_interval_hours = Number.NaN;
+  const rollbackRun = runScheduledBridgeMaintenanceIfDue({
+    dataRoots: [f.data],
+    policy: badIntervalPolicy,
+    policyPath: f.policyPath,
+    nowMs: now,
+    apply: true
+  });
+  assert.equal(rollbackRun.skipped, false, 'Future last_run_at (clock rollback) must not permanently throttle');
+  const afterRollbackThrottled = runScheduledBridgeMaintenanceIfDue({
+    dataRoots: [f.data],
+    policy: badIntervalPolicy,
+    policyPath: f.policyPath,
+    nowMs: now + 2 * HOUR_MS,
+    apply: true
+  });
+  assert.equal(afterRollbackThrottled.skipped, true, 'NaN interval must fall back to 24h throttle instead of disabling throttle');
+
+  // 5) scripts/test.cjs resolveTestFixtureExpireHours (env > policy > 24) & pruneStaleTestRuns
+  const polForTest = defaultPolicy();
+  polForTest.maintenance.test_fixture_expire_hours = 48;
+  saveRoutingPolicy(f.policyPath, polForTest);
+  assert.equal(resolveTestFixtureExpireHours({ env: {}, policyPath: f.policyPath }), 48);
+  assert.equal(resolveTestFixtureExpireHours({ env: { CODEX_EXECUTOR_TEST_EXPIRE_HOURS: '12' }, policyPath: f.policyPath }), 12);
+
+  const testRunsRoot = path.join(f.root, 'test-runs-base');
+  const staleRun = path.join(testRunsRoot, 'run-old123');
+  const freshRun = path.join(testRunsRoot, 'run-new123');
+  const otherDir = path.join(testRunsRoot, 'keep-me');
+  const linkTarget = path.join(f.root, 'linked-run-target');
+  for (const d of [staleRun, freshRun, otherDir, linkTarget]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(staleRun, 'a.txt'), 'old', 'utf8');
+  fs.writeFileSync(path.join(linkTarget, 'b.txt'), 'keep', 'utf8');
+  fs.utimesSync(staleRun, new Date(now - 30 * HOUR_MS), new Date(now - 30 * HOUR_MS));
+  fs.utimesSync(otherDir, new Date(now - 30 * HOUR_MS), new Date(now - 30 * HOUR_MS));
+  const linkedRun = path.join(testRunsRoot, 'run-link12');
+  fs.symlinkSync(linkTarget, linkedRun, 'junction');
+
+  const removedRuns = pruneStaleTestRuns(testRunsRoot, 24, now);
+  assert.equal(removedRuns, 1);
+  assert.equal(fs.existsSync(staleRun), false);
+  assert.equal(fs.existsSync(freshRun), true);
+  assert.equal(fs.existsSync(otherDir), true);
+  assert.equal(fs.existsSync(path.join(linkTarget, 'b.txt')), true);
+});

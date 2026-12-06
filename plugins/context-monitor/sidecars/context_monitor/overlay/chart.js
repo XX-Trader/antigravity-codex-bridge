@@ -381,4 +381,3 @@
     cs.locked = cs.endIdx < active.length - 1 || actualSpan !== defaultSpan;
     renderCurrentChart(inst);
   }
-

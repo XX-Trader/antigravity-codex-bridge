@@ -289,4 +289,3 @@
   const thC = $('th-c');
   const chartSvgEl = $('p-svg');
   const chartBoxEl = $('p-chart-box');
-
