@@ -63,6 +63,12 @@
     chartPinned = false;
     cancelThumbDrag();
     endChartDrag();
+    if (activePortalInst) {
+      if (activePortalInst.pendingPatch && Object.keys(activePortalInst.pendingPatch).length > 0) {
+        void flushPendingSettings(activePortalInst, { allowApply: true });
+      }
+      activePortalInst.editScope = 'auto';
+    }
     if (activePortalInst?.chartState) {
       activePortalInst.chartState.hoverIdx = null;
       activePortalInst.chartState.dragging = false;
@@ -151,9 +157,9 @@
     }
   }
 
-  function findSendButton(editorEl) {
+  function findSendButtonDetailed(editorEl) {
     const edRect = editorEl?.getBoundingClientRect?.();
-    if (!edRect || edRect.width <= 0 || edRect.height <= 0) return null;
+    if (!edRect || edRect.width <= 0 || edRect.height <= 0) return { btn: null, matchKind: 'none' };
     const isEnabledBtn = btn => {
       if (!btn || btn.tagName !== 'BUTTON') return false;
       if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || btn.getAttribute('aria-hidden') === 'true') return false;
@@ -163,27 +169,195 @@
       if (r.bottom < edRect.top - 40 || r.top > edRect.bottom + 90) return false;
       return true;
     };
-    const matchSendAttr = btn => {
+    const isExcludedBtn = btn => {
+      const hasPopup = String(btn.getAttribute('aria-haspopup') || '').trim().toLowerCase();
+      if (hasPopup && hasPopup !== 'false') return true;
+      const ariaExpanded = String(btn.getAttribute('aria-expanded') || '').trim().toLowerCase();
+      if (ariaExpanded && ariaExpanded !== 'false') return true;
       const aria = String(btn.getAttribute('aria-label') || '').toLowerCase();
       const title = String(btn.getAttribute('title') || '').toLowerCase();
       const tid = String(btn.getAttribute('data-testid') || '').toLowerCase();
       const txt = String(btn.textContent || '').trim().toLowerCase();
       const combined = `${aria} ${title} ${tid} ${txt}`;
-      if (/(?:voice|record|mic|attach|add context|model|turbo|permission|stop|cancel|abort|delete|remove|close|停止|取消|终止|语音|录音|关闭)/.test(combined)) return false;
+      return /(?:voice|record|mic|attach|add context|model|turbo|permission|stop|cancel|abort|delete|remove|close|pause|interrupt|halt|image|photo|upload|file|expand|menu|more|setting|停止|取消|终止|语音|录音|关闭|暂停|中断|上传|图片|文件|更多|设置)/.test(combined);
+    };
+    const matchExactAntigravitySend = btn => {
+      if (isExcludedBtn(btn)) return false;
+      const tid = String(btn.getAttribute('data-testid') || '').toLowerCase();
+      if (tid === 'send-button') return true;
+      if (btn.classList?.contains('agy-send-button')) return true;
+      return false;
+    };
+    const matchSendAttr = btn => {
+      if (isExcludedBtn(btn)) return false;
+      const aria = String(btn.getAttribute('aria-label') || '').toLowerCase();
+      const title = String(btn.getAttribute('title') || '').toLowerCase();
+      const tid = String(btn.getAttribute('data-testid') || '').toLowerCase();
+      const txt = String(btn.textContent || '').trim().toLowerCase();
+      const combined = `${aria} ${title} ${tid} ${txt}`;
       if (btn.getAttribute('type') === 'submit') return true;
       if (/(?:send|submit|queue|发送|提交)/.test(combined)) return true;
       return false;
     };
     let cur = editorEl?.parentElement || null;
-    for (let depth = 0; depth < 5 && cur; depth += 1) {
+    let fallbackRightmost = null;
+    for (let depth = 0; depth < 6 && cur; depth += 1) {
       const cr = cur.getBoundingClientRect?.();
       if (cr && cr.height > window.innerHeight * 0.55) break;
       const btns = Array.from(cur.querySelectorAll('button')).filter(isEnabledBtn);
+      const agyExact = btns.find(matchExactAntigravitySend);
+      if (agyExact) return { btn: agyExact, matchKind: 'exact' };
       const exact = btns.find(matchSendAttr);
-      if (exact) return exact;
+      if (exact) return { btn: exact, matchKind: 'semantic' };
+      if (!fallbackRightmost && btns.length > 0) {
+        const iconCands = btns.filter(btn => {
+          if (isExcludedBtn(btn)) return false;
+          const r = btn.getBoundingClientRect();
+          return r.right >= edRect.right - 64 && r.width >= 18 && r.width <= 64 && r.height >= 18 && r.height <= 48 && r.top >= edRect.top - 16 && r.bottom <= edRect.bottom + 84;
+        }).sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+        if (iconCands[0]) fallbackRightmost = iconCands[0];
+      }
       cur = cur.parentElement;
     }
-    return null;
+    return fallbackRightmost ? { btn: fallbackRightmost, matchKind: 'fallback' } : { btn: null, matchKind: 'none' };
+  }
+
+  function findSendButton(editorEl) {
+    return findSendButtonDetailed(editorEl).btn;
+  }
+
+  function hasLiveCancelButton(editorEl) {
+    const edRect = editorEl?.getBoundingClientRect?.();
+    if (!edRect || edRect.width <= 0 || edRect.height <= 0) return false;
+    let cur = editorEl?.parentElement || null;
+    for (let depth = 0; depth < 6 && cur; depth += 1) {
+      const cr = cur.getBoundingClientRect?.();
+      if (cr && cr.height > window.innerHeight * 0.55) break;
+      const cancelBtn = cur.querySelector('button[data-testid="input-cancel-button"]');
+      if (cancelBtn) {
+        const r = cancelBtn.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && r.bottom >= edRect.top - 40 && r.top <= edRect.bottom + 90) return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  let pendingSubmitScopeRoot = null;
+  let pendingSubmitScopeExpireAt = 0;
+  let manualActionInFlight = false;
+
+  function isVisibleScopeRoot(el) {
+    if (!el || !el.isConnected) return false;
+    if (el === document.body) return true;
+    if (el.hasAttribute?.('hidden')) return false;
+    const r = el.getBoundingClientRect?.();
+    return Boolean(r && r.width > 0 && r.height > 0);
+  }
+
+  function findScopeRootForConv(convId = '') {
+    const cid = String(convId || '').trim();
+    if (cid) {
+      for (const inst of getAllInstances()) {
+        if (inst.convId === cid && isVisibleScopeRoot(inst.scopeRoot)) return inst.scopeRoot;
+      }
+      const views = Array.from(document.querySelectorAll('[data-testid="conversation-view"][data-cascade-id]'));
+      const matched = views.find(el => String(el.getAttribute('data-cascade-id') || '').trim() === cid && isVisibleScopeRoot(el));
+      if (matched) return matched;
+      if (extractRouteConvId() === cid) return document.body;
+      return null;
+    }
+    if (pendingSubmitScopeRoot && Date.now() < pendingSubmitScopeExpireAt && isVisibleScopeRoot(pendingSubmitScopeRoot)) {
+      return pendingSubmitScopeRoot;
+    }
+    if (isVisibleScopeRoot(activePortalInst?.scopeRoot)) return activePortalInst.scopeRoot;
+    for (const inst of getAllInstances()) {
+      if (isVisibleScopeRoot(inst.scopeRoot)) return inst.scopeRoot;
+    }
+    return getAllInstances()[0]?.scopeRoot || null;
+  }
+
+  function hasConversationView(convId = '') {
+    const cid = String(convId || '').trim();
+    if (!cid) return false;
+    return Boolean(findScopeRootForConv(cid));
+  }
+
+  function getEditorTextLen(editorEl) {
+    if (!editorEl) return 0;
+    const raw = editorEl.tagName === 'TEXTAREA' || editorEl.tagName === 'INPUT'
+      ? String(editorEl.value || '')
+      : String(editorEl.innerText ?? editorEl.textContent ?? '');
+    return raw.replace(/[\u200B\uFEFF]/g, '').trim().length;
+  }
+
+  function inspectChatSubmitState(convId = '', shouldFocus = false) {
+    const cid = String(convId || '').trim();
+    const scopeRoot = findScopeRootForConv(cid);
+    if (cid && !scopeRoot) return { hasEditor: false, focused: false, len: 0, sendBtnRect: null, exactSendBtn: false, semanticSendBtn: false, hasCancelBtn: false };
+    const editorEl = findChatInputElement(scopeRoot);
+    if (!editorEl) return { hasEditor: false, focused: false, len: 0, sendBtnRect: null, exactSendBtn: false, semanticSendBtn: false, hasCancelBtn: false };
+    if (shouldFocus) {
+      try { editorEl.focus(); } catch {}
+    }
+    const focused = Boolean(document.activeElement === editorEl || editorEl.contains(document.activeElement));
+    const len = getEditorTextLen(editorEl);
+    const { btn, matchKind } = len > 0 ? findSendButtonDetailed(editorEl) : { btn: null, matchKind: 'none' };
+    let sendBtnRect = null;
+    let exactSendBtn = false;
+    let semanticSendBtn = false;
+    if (btn) {
+      const r = btn.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        sendBtnRect = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        exactSendBtn = matchKind === 'exact';
+        semanticSendBtn = matchKind === 'exact' || matchKind === 'semantic';
+      }
+    }
+    const hasCancelBtn = hasLiveCancelButton(editorEl);
+    return { hasEditor: true, focused, len, sendBtnRect, exactSendBtn, semanticSendBtn, hasCancelBtn };
+  }
+
+  function focusAndFillChat(convId = '', text = '') {
+    const cid = String(convId || '').trim();
+    const scopeRoot = findScopeRootForConv(cid);
+    if (cid && !scopeRoot) return { hasEditor: false, focused: false, filled: false, len: 0, sendBtnRect: null, exactSendBtn: false, semanticSendBtn: false, hasCancelBtn: false };
+    const editorEl = findChatInputElement(scopeRoot);
+    if (!editorEl) return { hasEditor: false, focused: false, filled: false, len: 0, sendBtnRect: null, exactSendBtn: false, semanticSendBtn: false, hasCancelBtn: false };
+    let focused = false;
+    try {
+      editorEl.focus();
+      focused = document.activeElement === editorEl || editorEl.contains(document.activeElement);
+    } catch {}
+    const filled = text ? fillChatInput(text, scopeRoot) : false;
+    const state = inspectChatSubmitState(cid, false);
+    return {
+      hasEditor: true,
+      focused: state.focused || focused,
+      filled,
+      len: state.len,
+      sendBtnRect: state.sendBtnRect,
+      exactSendBtn: state.exactSendBtn,
+      semanticSendBtn: state.semanticSendBtn,
+      hasCancelBtn: state.hasCancelBtn
+    };
+  }
+
+  async function waitForEditorReady(editorEl, timeoutMs = 420) {
+    const deadline = Date.now() + timeoutMs;
+    let len = getEditorTextLen(editorEl);
+    while (len === 0 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 30));
+      len = getEditorTextLen(editorEl);
+    }
+    if (len > 0) {
+      // Give React/Lexical a brief window to mount the live Send button after text commits.
+      const btnDeadline = Date.now() + 160;
+      while (!findSendButton(editorEl) && Date.now() < btnDeadline) {
+        await new Promise(r => setTimeout(r, 25));
+      }
+    }
+    return len;
   }
 
   function dispatchEnterKey(editorEl) {
@@ -210,14 +384,53 @@
     } catch {}
   }
 
-  async function submitChatInput(editorEl) {
+  async function submitChatInput(editorEl, targetInst = null) {
     if (!editorEl) return { submitted: false, reason: 'no_editor' };
-    const readLen = () => (editorEl.value ?? editorEl.textContent ?? '').trim().length;
-    const beforeLen = readLen();
+    const readLen = () => getEditorTextLen(editorEl);
+    // Lexical commits execCommand('insertText') asynchronously on the next microtask/frame.
+    const beforeLen = await waitForEditorReady(editorEl, 420);
     if (beforeLen === 0) return { submitted: false, reason: 'empty' };
+
+    const ownedScope = (targetInst?.scopeRoot && isVisibleScopeRoot(targetInst.scopeRoot))
+      ? targetInst.scopeRoot
+      : (editorEl.closest?.('[data-testid="conversation-view"]') || document.body);
+    pendingSubmitScopeRoot = ownedScope;
+    pendingSubmitScopeExpireAt = Date.now() + 7000;
+
+    let allowDomFallback = false;
+    try {
+      editorEl.focus();
+      const cdpRes = await apiPost('/api/submit-chat', {
+        targetId: cfg.targetId || '',
+        conversationId: targetInst?.convId || ''
+      });
+      if (cdpRes?.submitted === true) {
+        return { submitted: true, method: cdpRes.method || 'cdp_enter' };
+      }
+      if (readLen() === 0) {
+        return { submitted: true, method: cdpRes?.method || 'cdp_enter' };
+      }
+      // Only fall back to local DOM click/keydown if CDP never attempted input dispatch.
+      const reason = String(cdpRes?.reason || cdpRes?.error || '');
+      if (reason === 'no_cdp_target' || reason === 'cdp_disabled' || reason === 'submit_unavailable' || reason === 'target_not_found') {
+        allowDomFallback = true;
+      } else {
+        return { submitted: false, method: cdpRes?.method || reason || 'pending' };
+      }
+    } catch {
+      allowDomFallback = true;
+    } finally {
+      if (pendingSubmitScopeRoot === ownedScope) {
+        pendingSubmitScopeRoot = null;
+        pendingSubmitScopeExpireAt = 0;
+      }
+    }
+
+    if (!allowDomFallback) return { submitted: false, method: 'pending' };
+
     await new Promise(r => setTimeout(r, 90));
-    const sendBtn = findSendButton(editorEl);
-    if (sendBtn) {
+    const { btn: sendBtn, matchKind } = findSendButtonDetailed(editorEl);
+    if (sendBtn && (matchKind === 'exact' || matchKind === 'semantic')) {
       sendBtn.click();
       await new Promise(r => setTimeout(r, 140));
       if (readLen() === 0) return { submitted: true, method: 'button' };
@@ -229,50 +442,60 @@
   }
 
   async function triggerManualHandoff(inst, { closeAfter = false, autoSubmit = false } = {}) {
-    if (Date.now() < manualActionBusyUntil) return;
+    if (manualActionInFlight || Date.now() < manualActionBusyUntil) return;
+    manualActionInFlight = true;
     manualActionBusyUntil = Date.now() + 900;
-    const targetInst = inst || activePortalInst || getAllInstances()[0] || null;
-    const data = targetInst?.data || null;
-    const scopeRoot = targetInst?.scopeRoot || null;
-    const recallCmd = data?.commands?.recall || 'pwsh -NoProfile -File "scripts/Mode.ps1" recall --query "<关键词>" --deep';
-    const handoffPrompt = data?.commands?.handoff_prompt || '当前会话上下文已偏重，请立即整理结构化交接单并执行 Mode.ps1 handoff 无损换窗并自动归档旧窗。';
-    const copied = await copyText(recallCmd);
-    const editorEl = findChatInputElement(scopeRoot);
-    const filled = fillChatInput(handoffPrompt, scopeRoot);
-    if (closeAfter) closeCardNow();
-    if (filled && autoSubmit) {
-      const sent = await submitChatInput(editorEl || findChatInputElement(scopeRoot));
-      if (sent.submitted) showToast('✓ 已直接发送换窗指令，正在执行…', targetInst?.pillHost);
-      else showToast('✓ 已填入换窗指令（请按回车发送）', targetInst?.pillHost);
-      return;
+    try {
+      const targetInst = inst || activePortalInst || getAllInstances()[0] || null;
+      const data = targetInst?.data || null;
+      const scopeRoot = targetInst?.scopeRoot || null;
+      const recallCmd = data?.commands?.recall || 'pwsh -NoProfile -File "scripts/Mode.ps1" recall --query "<关键词>" --deep';
+      const handoffPrompt = data?.commands?.handoff_prompt || '当前会话上下文已偏重，请立即整理结构化交接单并执行 Mode.ps1 handoff 无损换窗并自动归档旧窗。';
+      const copied = await copyText(recallCmd);
+      const editorEl = findChatInputElement(scopeRoot);
+      const filled = fillChatInput(handoffPrompt, scopeRoot);
+      if (closeAfter) closeCardNow();
+      if (filled && autoSubmit) {
+        const sent = await submitChatInput(editorEl || findChatInputElement(scopeRoot), targetInst);
+        if (sent.submitted) showToast('✓ 已直接发送换窗指令，正在执行…', targetInst?.pillHost);
+        else showToast('✓ 已填入换窗指令（请按回车发送）', targetInst?.pillHost);
+        return;
+      }
+      if (copied && filled) showToast('✓ 已复制回忆 · 已填入换窗指令，回车发送', targetInst?.pillHost);
+      else if (filled) showToast('✓ 已填入换窗指令，回车发送', targetInst?.pillHost);
+      else if (!editorEl) showToast(copied ? '✓ 已复制回忆命令（未找到当前会话输入框）' : '未找到当前会话输入框，请点击输入框后重试', targetInst?.pillHost);
+      else if (copied) showToast('✓ 已复制回忆命令', targetInst?.pillHost);
+      else showToast('操作未完成，请重试', targetInst?.pillHost);
+    } finally {
+      manualActionInFlight = false;
     }
-    if (copied && filled) showToast('✓ 已复制回忆 · 已填入换窗指令，回车发送', targetInst?.pillHost);
-    else if (filled) showToast('✓ 已填入换窗指令，回车发送', targetInst?.pillHost);
-    else if (!editorEl) showToast(copied ? '✓ 已复制回忆命令（未找到当前会话输入框）' : '未找到当前会话输入框，请点击输入框后重试', targetInst?.pillHost);
-    else if (copied) showToast('✓ 已复制回忆命令', targetInst?.pillHost);
-    else showToast('操作未完成，请重试', targetInst?.pillHost);
   }
 
   async function triggerManualReview(inst, { closeAfter = true, autoSubmit = true } = {}) {
-    if (Date.now() < manualActionBusyUntil) return;
+    if (manualActionInFlight || Date.now() < manualActionBusyUntil) return;
+    manualActionInFlight = true;
     manualActionBusyUntil = Date.now() + 900;
-    const targetInst = inst || activePortalInst || getAllInstances()[0] || null;
-    const data = targetInst?.data || null;
-    const scopeRoot = targetInst?.scopeRoot || null;
-    const reviewCmd = data?.commands?.review || 'pwsh -NoProfile -File "scripts/Mode.ps1" review-diff';
-    const reviewPrompt = data?.commands?.review_prompt || '请立即对当前工作区未提交的源码改动执行零历史独立强模型审查（普通及量化非策略代码优先在 Gemini 强模型与 Codex review_only 之间择优，严禁动用 Claude 池；仅量化策略编写核心代码可动用 Claude 池），禁止当前窗口自审。';
-    const copied = await copyText(reviewCmd);
-    const editorEl = findChatInputElement(scopeRoot);
-    const filled = fillChatInput(reviewPrompt, scopeRoot);
-    if (closeAfter) closeCardNow();
-    if (filled && autoSubmit) {
-      const sent = await submitChatInput(editorEl || findChatInputElement(scopeRoot));
-      if (sent.submitted) showToast('✓ 已直接发送独立强模型审核指令，正在执行…', targetInst?.pillHost);
-      else showToast('✓ 已填入审核指令（请按回车发送）', targetInst?.pillHost);
-      return;
+    try {
+      const targetInst = inst || activePortalInst || getAllInstances()[0] || null;
+      const data = targetInst?.data || null;
+      const scopeRoot = targetInst?.scopeRoot || null;
+      const reviewCmd = data?.commands?.review || 'pwsh -NoProfile -File "scripts/Mode.ps1" review-diff';
+      const reviewPrompt = data?.commands?.review_prompt || '请立即对当前工作区未提交的源码改动执行零历史独立强模型审查（普通及量化非策略代码优先在 Gemini 强模型与 Codex review_only 之间择优，严禁动用 Claude 池；仅量化策略编写核心代码可动用 Claude 池），禁止当前窗口自审。';
+      const copied = await copyText(reviewCmd);
+      const editorEl = findChatInputElement(scopeRoot);
+      const filled = fillChatInput(reviewPrompt, scopeRoot);
+      if (closeAfter) closeCardNow();
+      if (filled && autoSubmit) {
+        const sent = await submitChatInput(editorEl || findChatInputElement(scopeRoot), targetInst);
+        if (sent.submitted) showToast('✓ 已直接发送独立强模型审核指令，正在执行…', targetInst?.pillHost);
+        else showToast('✓ 已填入审核指令（请按回车发送）', targetInst?.pillHost);
+        return;
+      }
+      if (filled) showToast('✓ 已填入独立强模型审核指令，回车执行', targetInst?.pillHost);
+      else if (!editorEl) showToast(copied ? '✓ 已复制 review-diff 命令（未找到当前会话输入框）' : '未找到当前会话输入框，请点击输入框后重试', targetInst?.pillHost);
+      else if (copied) showToast('✓ 已复制 review-diff 命令', targetInst?.pillHost);
+      else showToast('操作未完成，请重试', targetInst?.pillHost);
+    } finally {
+      manualActionInFlight = false;
     }
-    if (filled) showToast('✓ 已填入独立强模型审核指令，回车执行', targetInst?.pillHost);
-    else if (!editorEl) showToast(copied ? '✓ 已复制 review-diff 命令（未找到当前会话输入框）' : '未找到当前会话输入框，请点击输入框后重试', targetInst?.pillHost);
-    else if (copied) showToast('✓ 已复制 review-diff 命令', targetInst?.pillHost);
-    else showToast('操作未完成，请重试', targetInst?.pillHost);
   }

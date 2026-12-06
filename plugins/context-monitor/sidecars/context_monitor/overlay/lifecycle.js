@@ -82,7 +82,9 @@
       flushTimer: null,
       pendingPatch: {},
       settingsSeq: 0,
+      saveQueue: Promise.resolve(),
       optimisticUntilMs: 0,
+      editScope: 'auto',
       chartState: createChartState(convId),
       disposed: false
     };
@@ -112,6 +114,7 @@
     clearTimeout(inst.pollTimer);
     inst.pollTimer = null;
     inst.optimisticUntilMs = 0;
+    inst.editScope = 'auto';
     inst.lastBreakdownByConv = { id: nextCid || null, breakdown: null };
     inst.data = null;
     inst.chartState = createChartState(nextCid);
@@ -339,7 +342,14 @@
   window.__agContextMonitorOverlay = {
     version: cfg.version || '5',
     isAlive: () => !disposed && (portalHost.isConnected || getAllInstances().some(i => i.pillHost.isConnected)),
-    updateBridge: (port, token) => { cfg.port = port; cfg.token = token; },
+    updateBridge: (port, token, targetId) => {
+      cfg.port = port;
+      cfg.token = token;
+      if (targetId !== undefined) cfg.targetId = targetId;
+    },
+    hasConversationView,
+    focusAndFillChat,
+    inspectChatSubmitState,
     dispose: () => {
       disposed = true;
       clearInterval(anchorTimer);

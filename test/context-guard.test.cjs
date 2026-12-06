@@ -254,6 +254,7 @@ test('per-conversation handoff/archive prefs default off, enforce archive depend
   // Defaults are OFF for any untouched conversation
   assert.deepEqual(getConversationHandoffPrefs(stateFile, CONV_A), {
     has_override: false,
+    auto_handoff_override: false,
     auto_handoff: false,
     archive_old: false,
     auto_diff_review: null,
@@ -291,6 +292,7 @@ test('per-conversation handoff/archive prefs default off, enforce archive depend
   assert.equal(inherited.critical_tokens, 240000);
   assert.deepEqual(getConversationHandoffPrefs(stateFile, CONV_NEW), {
     has_override: true,
+    auto_handoff_override: true,
     auto_handoff: true,
     archive_old: true,
     auto_diff_review: false,
@@ -328,4 +330,32 @@ test('per-conversation handoff/archive prefs default off, enforce archive depend
   const turnedOff = setConversationHandoffPrefs(stateFile, CONV_A, { auto_handoff: false }, BASE_NOW + 4000);
   assert.equal(turnedOff.auto_handoff, false);
   assert.equal(turnedOff.archive_old, false);
+
+  // Setting only warn_tokens on a conversation must NOT override global stop_auto_handoff=true
+  const CONV_GLOBAL_INHERIT = 'dddd4444-4444-4444-4444-444444444444';
+  const CONV_GLOBAL_INHERIT_NEXT = 'eeee5555-5555-5555-5555-555555555555';
+  setConversationHandoffPrefs(stateFile, CONV_GLOBAL_INHERIT, { warn_tokens: 160000, critical_tokens: 260000 }, BASE_NOW + 5000);
+  writeTranscript([
+    { type: 'USER_INPUT', step_index: 1, content: 'continue' },
+    { type: 'PLANNER_RESPONSE', step_index: 2, input_tokens: 50000, cache_read_tokens: 240000, content: '本阶段修改已完成并通过验证。' }
+  ]);
+  const pullGlobalStillOn = evaluateContextStopAutoHandoff(
+    { conversationId: CONV_GLOBAL_INHERIT, transcriptPath, terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    [{ project, data }],
+    { context_guard: { enabled: true, mode: 'advisory', warn_tokens: 180000, critical_tokens: 300000, stop_auto_handoff: true } },
+    { policyPath, nowMs: BASE_NOW + 5500 }
+  );
+  assert.equal(pullGlobalStillOn.decision, 'continue');
+  assert.match(pullGlobalStillOn.reason, /BRIDGE_AUTO_HANDOFF/);
+
+  // Inheriting threshold-only overrides into next relay window also keeps auto_handoff unset so global default still applies
+  inheritConversationHandoffPrefs(stateFile, CONV_GLOBAL_INHERIT, CONV_GLOBAL_INHERIT_NEXT, BASE_NOW + 6000);
+  const pullInheritedGlobal = evaluateContextStopAutoHandoff(
+    { conversationId: CONV_GLOBAL_INHERIT_NEXT, transcriptPath, terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    [{ project, data }],
+    { context_guard: { enabled: true, mode: 'advisory', warn_tokens: 180000, critical_tokens: 300000, stop_auto_handoff: true } },
+    { policyPath, nowMs: BASE_NOW + 6500 }
+  );
+  assert.equal(pullInheritedGlobal.decision, 'continue');
+  assert.match(pullInheritedGlobal.reason, /BRIDGE_AUTO_HANDOFF/);
 });

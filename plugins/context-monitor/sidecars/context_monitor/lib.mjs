@@ -153,19 +153,21 @@ export function readConversationSnoozeState(statePath, convId) {
 
 export function readConversationHandoffPrefs(statePath, convId) {
   if (!statePath || !convId) {
-    return { has_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+    return { has_override: false, auto_handoff_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
   }
   const doc = readGuardStateCached(statePath);
   const pref = doc?.conversation_prefs?.[convId];
   if (!pref || typeof pref !== 'object') {
-    return { has_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+    return { has_override: false, auto_handoff_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
   }
-  const autoHandoff = Boolean(pref.auto_handoff);
+  const hasAutoOverride = typeof pref.auto_handoff === 'boolean';
+  const autoHandoff = hasAutoOverride ? pref.auto_handoff : false;
   const autoDiffReview = typeof pref.auto_diff_review === 'boolean' ? pref.auto_diff_review : null;
   const warnTokens = Number.isSafeInteger(pref.warn_tokens) && pref.warn_tokens >= 20000 ? pref.warn_tokens : null;
   const critTokens = Number.isSafeInteger(pref.critical_tokens) && pref.critical_tokens >= 40000 ? pref.critical_tokens : null;
   return {
     has_override: true,
+    auto_handoff_override: hasAutoOverride,
     auto_handoff: autoHandoff,
     archive_old: autoHandoff,
     auto_diff_review: autoDiffReview,
@@ -174,17 +176,25 @@ export function readConversationHandoffPrefs(statePath, convId) {
   };
 }
 
+function buildGlobalDefaults(cg, diffReview) {
+  return {
+    auto_handoff: Boolean(cg?.stop_auto_handoff === true),
+    auto_diff_review: (diffReview?.mode || 'auto') === 'auto',
+    warn_tokens: cg?.warn_tokens ?? DEFAULT_CONTEXT_GUARD.warn_tokens,
+    critical_tokens: cg?.critical_tokens ?? DEFAULT_CONTEXT_GUARD.critical_tokens
+  };
+}
+
 function mergeConversationThresholds(baseCfg, convPrefs) {
   const eff = { ...baseCfg };
   if (convPrefs?.warn_tokens !== null && convPrefs?.warn_tokens !== undefined) {
-    eff.warn_tokens = convPrefs.warn_tokens;
+    eff.warn_tokens = Math.min(1980000, Math.max(40000, convPrefs.warn_tokens));
   }
   if (convPrefs?.critical_tokens !== null && convPrefs?.critical_tokens !== undefined) {
-    eff.critical_tokens = convPrefs.critical_tokens;
+    eff.critical_tokens = Math.min(2000000, Math.max(60000, convPrefs.critical_tokens));
   }
-  if (eff.critical_tokens < eff.warn_tokens + 20000) {
-    eff.critical_tokens = eff.warn_tokens + 20000;
-  }
+  eff.warn_tokens = Math.min(1980000, Math.max(40000, eff.warn_tokens || DEFAULT_CONTEXT_GUARD.warn_tokens));
+  eff.critical_tokens = Math.min(2000000, Math.max(eff.critical_tokens || DEFAULT_CONTEXT_GUARD.critical_tokens, eff.warn_tokens + 20000));
   return eff;
 }
 
@@ -222,21 +232,24 @@ function applyConvPrefMutation(doc, targetConvId, patch, baseCg, nowMs) {
     patch.warn_tokens !== undefined ||
     patch.critical_tokens !== undefined;
   if (hasPrefFields) {
-    const prev = doc.conversation_prefs[targetConvId] || { auto_handoff: false, archive_old: false, auto_diff_review: null };
-    const nextAuto = patch.auto_handoff !== undefined ? Boolean(patch.auto_handoff) : Boolean(prev.auto_handoff);
-    const nextArchive = nextAuto;
+    const prev = doc.conversation_prefs[targetConvId] || {};
+    let nextAuto = typeof prev.auto_handoff === 'boolean' ? prev.auto_handoff : null;
+    if (patch.auto_handoff !== undefined) {
+      nextAuto = patch.auto_handoff === null ? null : Boolean(patch.auto_handoff);
+    }
+    const nextArchive = nextAuto === null ? null : nextAuto;
     let nextAutoDiffReview = typeof prev.auto_diff_review === 'boolean' ? prev.auto_diff_review : null;
     if (patch.auto_diff_review !== undefined) {
       nextAutoDiffReview = patch.auto_diff_review === null ? null : Boolean(patch.auto_diff_review);
     }
-    let nextWarn = Number.isSafeInteger(prev.warn_tokens) ? prev.warn_tokens : null;
-    let nextCrit = Number.isSafeInteger(prev.critical_tokens) ? prev.critical_tokens : null;
+    let nextWarn = Number.isSafeInteger(prev.warn_tokens) && prev.warn_tokens >= 20000 ? prev.warn_tokens : null;
+    let nextCrit = Number.isSafeInteger(prev.critical_tokens) && prev.critical_tokens >= 40000 ? prev.critical_tokens : null;
     const baseWarn = baseCg?.warn_tokens || DEFAULT_CONTEXT_GUARD.warn_tokens;
     const baseCrit = baseCg?.critical_tokens || DEFAULT_CONTEXT_GUARD.critical_tokens;
 
     if (patch.warn_tokens !== undefined) {
       const w = Math.round(Number(patch.warn_tokens) / 1000) * 1000;
-      if (Number.isFinite(w) && w >= 40000 && w <= 1500000) {
+      if (Number.isFinite(w) && w >= 40000 && w <= 1980000) {
         nextWarn = w;
         const effC = nextCrit ?? baseCrit;
         if (effC < nextWarn + 20000) nextCrit = Math.min(2000000, nextWarn + 20000);
@@ -246,19 +259,18 @@ function applyConvPrefMutation(doc, targetConvId, patch, baseCg, nowMs) {
       const c = Math.round(Number(patch.critical_tokens) / 1000) * 1000;
       if (Number.isFinite(c) && c >= 60000 && c <= 2000000) {
         const effW = nextWarn ?? baseWarn;
-        nextCrit = Math.max(c, effW + 20000);
+        nextCrit = Math.min(2000000, Math.max(c, effW + 20000));
       }
     }
 
     doc.conversation_prefs[targetConvId] = {
-      auto_handoff: nextAuto,
-      archive_old: nextArchive,
+      ...(nextAuto !== null ? { auto_handoff: nextAuto, archive_old: nextArchive } : {}),
       ...(nextAutoDiffReview !== null ? { auto_diff_review: nextAutoDiffReview } : {}),
       ...(nextWarn !== null ? { warn_tokens: nextWarn } : {}),
       ...(nextCrit !== null ? { critical_tokens: nextCrit } : {}),
       updated_at: new Date(nowMs).toISOString()
     };
-    if (nextAuto) {
+    if (nextAuto === true) {
       delete doc.snoozed_conversations[targetConvId];
       if (doc.conversations[targetConvId]) {
         doc.conversations[targetConvId].stop_auto_handoff_count = 0;
@@ -288,14 +300,25 @@ export function updateContextSettings(patch = {}, { homeDir = homedir(), env = p
   }
 
   const targetConvId = String(patch.conversation_id || patch.snooze_conversation_id || '').trim();
+  if (targetConvId && !isValidConversationId(targetConvId)) {
+    return { ok: false, error: 'invalid_conversation_id' };
+  }
   const isPerConvScoped = Boolean(targetConvId && isValidConversationId(targetConvId));
   if (patch.scope === 'conversation' && !isPerConvScoped) {
     return { ok: false, error: '当前尚未创建会话，请先发送第一条消息后再调整本窗参数。' };
   }
-  const writeGlobalThresholds = !isPerConvScoped || patch.scope === 'global';
-  const mightMutatePolicy = Boolean(
-    (writeGlobalThresholds && (patch.warn_tokens !== undefined || patch.critical_tokens !== undefined)) ||
+  const isStrictConvScope = patch.scope === 'conversation';
+  const writeGlobalThresholds = !isStrictConvScope && (!isPerConvScoped || patch.scope === 'global');
+  const applyPerConvState = isPerConvScoped && patch.scope !== 'global';
+  const mightMutatePolicy = !isStrictConvScope && Boolean(
+    (writeGlobalThresholds && (
+      patch.warn_tokens !== undefined ||
+      patch.critical_tokens !== undefined ||
+      patch.auto_handoff !== undefined ||
+      patch.auto_diff_review !== undefined
+    )) ||
     patch.stop_auto_handoff !== undefined ||
+    patch.diff_review_mode !== undefined ||
     (patch.mode !== undefined && typeof patch.mode === 'string' && VALID_MODES.has(patch.mode.trim().toLowerCase())) ||
     patch.archive_old_conversation !== undefined
   );
@@ -303,6 +326,7 @@ export function updateContextSettings(patch = {}, { homeDir = homedir(), env = p
   let policyDoc = {};
   let curCg = { ...DEFAULT_CONTEXT_GUARD };
   let curHandoff = { ...DEFAULT_HANDOFF };
+  let curDiffReview = { ...DEFAULT_DIFF_REVIEW, strong_review_model: null };
 
   const applyPolicyReadWrite = () => {
     if (existsSync(policyPath)) {
@@ -314,11 +338,13 @@ export function updateContextSettings(patch = {}, { homeDir = homedir(), env = p
     }
     curCg = normalizeContextGuard(policyDoc.context_guard);
     curHandoff = normalizeHandoffConfig(policyDoc.handoff);
+    curDiffReview = normalizeDiffReviewConfig(policyDoc.diff_review, policyDoc.agy_model_pools);
     let policyChanged = false;
+    let diffReviewChanged = false;
 
     if (writeGlobalThresholds && patch.warn_tokens !== undefined) {
       const n = Math.round(Number(patch.warn_tokens) / 1000) * 1000;
-      if (Number.isFinite(n) && n >= 40000 && n <= 1500000) {
+      if (Number.isFinite(n) && n >= 40000 && n <= 1980000) {
         curCg.warn_tokens = n;
         if (curCg.critical_tokens < curCg.warn_tokens + 20000) {
           curCg.critical_tokens = Math.min(2000000, curCg.warn_tokens + 20000);
@@ -329,19 +355,35 @@ export function updateContextSettings(patch = {}, { homeDir = homedir(), env = p
     if (writeGlobalThresholds && patch.critical_tokens !== undefined) {
       const n = Math.round(Number(patch.critical_tokens) / 1000) * 1000;
       if (Number.isFinite(n) && n >= 60000 && n <= 2000000) {
-        curCg.critical_tokens = Math.max(n, curCg.warn_tokens + 20000);
+        curCg.critical_tokens = Math.min(2000000, Math.max(n, curCg.warn_tokens + 20000));
         policyChanged = true;
       }
     }
-    if (patch.stop_auto_handoff !== undefined) {
-      curCg.stop_auto_handoff = Boolean(patch.stop_auto_handoff);
+    if (!isStrictConvScope && (patch.stop_auto_handoff !== undefined || (writeGlobalThresholds && patch.auto_handoff !== undefined))) {
+      const val = patch.stop_auto_handoff !== undefined ? patch.stop_auto_handoff : patch.auto_handoff;
+      curCg.stop_auto_handoff = Boolean(val);
       policyChanged = true;
     }
-    if (patch.mode !== undefined && typeof patch.mode === 'string' && VALID_MODES.has(patch.mode.trim().toLowerCase())) {
+    if (!isStrictConvScope && (patch.diff_review_mode !== undefined || (writeGlobalThresholds && patch.auto_diff_review !== undefined))) {
+      let nextDrMode = null;
+      if (typeof patch.diff_review_mode === 'string') {
+        const m = patch.diff_review_mode.trim().toLowerCase();
+        if (['off', 'advisory', 'auto'].includes(m)) nextDrMode = m;
+      } else if (patch.auto_diff_review !== undefined) {
+        nextDrMode = Boolean(patch.auto_diff_review) ? 'auto' : 'off';
+      }
+      if (nextDrMode) {
+        curDiffReview.mode = nextDrMode;
+        policyDoc.diff_review = { ...(policyDoc.diff_review && typeof policyDoc.diff_review === 'object' ? policyDoc.diff_review : {}), mode: nextDrMode };
+        diffReviewChanged = true;
+        policyChanged = true;
+      }
+    }
+    if (!isStrictConvScope && patch.mode !== undefined && typeof patch.mode === 'string' && VALID_MODES.has(patch.mode.trim().toLowerCase())) {
       curCg.mode = patch.mode.trim().toLowerCase();
       policyChanged = true;
     }
-    if (patch.archive_old_conversation !== undefined) {
+    if (!isStrictConvScope && patch.archive_old_conversation !== undefined) {
       curHandoff.archive_old_conversation = Boolean(patch.archive_old_conversation);
       policyChanged = true;
     }
@@ -349,6 +391,9 @@ export function updateContextSettings(patch = {}, { homeDir = homedir(), env = p
     if (policyChanged) {
       policyDoc.context_guard = { ...(policyDoc.context_guard || {}), ...curCg };
       policyDoc.handoff = { ...(policyDoc.handoff || {}), ...curHandoff };
+      if (diffReviewChanged) {
+        curDiffReview = normalizeDiffReviewConfig(policyDoc.diff_review, policyDoc.agy_model_pools);
+      }
       writeJsonAtomic(policyPath, policyDoc);
       invalidateJsonFileCache(policyPath);
     }
@@ -360,7 +405,7 @@ export function updateContextSettings(patch = {}, { homeDir = homedir(), env = p
   const hasStatePatch = Boolean(
     loaded.state_path &&
     (
-      (isPerConvScoped && (
+      (applyPerConvState && (
         patch.auto_handoff !== undefined ||
         patch.archive_old !== undefined ||
         patch.auto_diff_review !== undefined ||
@@ -368,7 +413,7 @@ export function updateContextSettings(patch = {}, { homeDir = homedir(), env = p
         patch.critical_tokens !== undefined ||
         patch.snooze_auto_handoff !== undefined
       )) ||
-      patch.stop_auto_handoff === true
+      (applyPerConvState && patch.stop_auto_handoff === true)
     )
   );
   if (hasStatePatch) {
@@ -379,14 +424,24 @@ export function updateContextSettings(patch = {}, { homeDir = homedir(), env = p
 
   const savedPrefs = isPerConvScoped
     ? readConversationHandoffPrefs(loaded.state_path, targetConvId)
-    : { has_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+    : { has_override: false, auto_handoff_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+  const effectiveAutoHandoff = savedPrefs.auto_handoff_override
+    ? Boolean(savedPrefs.auto_handoff)
+    : Boolean(curCg.stop_auto_handoff === true);
+  const effectiveAutoDiffReview = typeof savedPrefs.auto_diff_review === 'boolean'
+    ? savedPrefs.auto_diff_review
+    : ((curDiffReview.mode || 'auto') === 'auto');
 
   return {
     ok: true,
+    scope: writeGlobalThresholds ? 'global' : 'conversation',
     policy_path: policyPath,
     config: mergeConversationThresholds(curCg, savedPrefs),
+    global_defaults: buildGlobalDefaults(curCg, curDiffReview),
     handoff: curHandoff,
-    diff_review: normalizeDiffReviewConfig(policyDoc.diff_review, policyDoc.agy_model_pools),
+    diff_review: curDiffReview,
+    effective_auto_handoff: effectiveAutoHandoff,
+    effective_auto_diff_review: effectiveAutoDiffReview,
     conversation_prefs: savedPrefs,
     snoozed: isPerConvScoped ? readConversationSnoozeState(loaded.state_path, targetConvId) : false
   };
@@ -400,14 +455,25 @@ export async function updateContextSettingsAsync(patch = {}, { homeDir = homedir
   }
 
   const targetConvId = String(patch.conversation_id || patch.snooze_conversation_id || '').trim();
+  if (targetConvId && !isValidConversationId(targetConvId)) {
+    return { ok: false, error: 'invalid_conversation_id' };
+  }
   const isPerConvScoped = Boolean(targetConvId && isValidConversationId(targetConvId));
   if (patch.scope === 'conversation' && !isPerConvScoped) {
     return { ok: false, error: '当前尚未创建会话，请先发送第一条消息后再调整本窗参数。' };
   }
-  const writeGlobalThresholds = !isPerConvScoped || patch.scope === 'global';
-  const mightMutatePolicy = Boolean(
-    (writeGlobalThresholds && (patch.warn_tokens !== undefined || patch.critical_tokens !== undefined)) ||
+  const isStrictConvScope = patch.scope === 'conversation';
+  const writeGlobalThresholds = !isStrictConvScope && (!isPerConvScoped || patch.scope === 'global');
+  const applyPerConvState = isPerConvScoped && patch.scope !== 'global';
+  const mightMutatePolicy = !isStrictConvScope && Boolean(
+    (writeGlobalThresholds && (
+      patch.warn_tokens !== undefined ||
+      patch.critical_tokens !== undefined ||
+      patch.auto_handoff !== undefined ||
+      patch.auto_diff_review !== undefined
+    )) ||
     patch.stop_auto_handoff !== undefined ||
+    patch.diff_review_mode !== undefined ||
     (patch.mode !== undefined && typeof patch.mode === 'string' && VALID_MODES.has(patch.mode.trim().toLowerCase())) ||
     patch.archive_old_conversation !== undefined
   );
@@ -415,6 +481,7 @@ export async function updateContextSettingsAsync(patch = {}, { homeDir = homedir
   let policyDoc = {};
   let curCg = { ...DEFAULT_CONTEXT_GUARD };
   let curHandoff = { ...DEFAULT_HANDOFF };
+  let curDiffReview = { ...DEFAULT_DIFF_REVIEW, strong_review_model: null };
 
   const applyPolicyReadWriteAsync = async () => {
     if (existsSync(policyPath)) {
@@ -426,11 +493,13 @@ export async function updateContextSettingsAsync(patch = {}, { homeDir = homedir
     }
     curCg = normalizeContextGuard(policyDoc.context_guard);
     curHandoff = normalizeHandoffConfig(policyDoc.handoff);
+    curDiffReview = normalizeDiffReviewConfig(policyDoc.diff_review, policyDoc.agy_model_pools);
     let policyChanged = false;
+    let diffReviewChanged = false;
 
     if (writeGlobalThresholds && patch.warn_tokens !== undefined) {
       const n = Math.round(Number(patch.warn_tokens) / 1000) * 1000;
-      if (Number.isFinite(n) && n >= 40000 && n <= 1500000) {
+      if (Number.isFinite(n) && n >= 40000 && n <= 1980000) {
         curCg.warn_tokens = n;
         if (curCg.critical_tokens < curCg.warn_tokens + 20000) {
           curCg.critical_tokens = Math.min(2000000, curCg.warn_tokens + 20000);
@@ -441,19 +510,35 @@ export async function updateContextSettingsAsync(patch = {}, { homeDir = homedir
     if (writeGlobalThresholds && patch.critical_tokens !== undefined) {
       const n = Math.round(Number(patch.critical_tokens) / 1000) * 1000;
       if (Number.isFinite(n) && n >= 60000 && n <= 2000000) {
-        curCg.critical_tokens = Math.max(n, curCg.warn_tokens + 20000);
+        curCg.critical_tokens = Math.min(2000000, Math.max(n, curCg.warn_tokens + 20000));
         policyChanged = true;
       }
     }
-    if (patch.stop_auto_handoff !== undefined) {
-      curCg.stop_auto_handoff = Boolean(patch.stop_auto_handoff);
+    if (!isStrictConvScope && (patch.stop_auto_handoff !== undefined || (writeGlobalThresholds && patch.auto_handoff !== undefined))) {
+      const val = patch.stop_auto_handoff !== undefined ? patch.stop_auto_handoff : patch.auto_handoff;
+      curCg.stop_auto_handoff = Boolean(val);
       policyChanged = true;
     }
-    if (patch.mode !== undefined && typeof patch.mode === 'string' && VALID_MODES.has(patch.mode.trim().toLowerCase())) {
+    if (!isStrictConvScope && (patch.diff_review_mode !== undefined || (writeGlobalThresholds && patch.auto_diff_review !== undefined))) {
+      let nextDrMode = null;
+      if (typeof patch.diff_review_mode === 'string') {
+        const m = patch.diff_review_mode.trim().toLowerCase();
+        if (['off', 'advisory', 'auto'].includes(m)) nextDrMode = m;
+      } else if (patch.auto_diff_review !== undefined) {
+        nextDrMode = Boolean(patch.auto_diff_review) ? 'auto' : 'off';
+      }
+      if (nextDrMode) {
+        curDiffReview.mode = nextDrMode;
+        policyDoc.diff_review = { ...(policyDoc.diff_review && typeof policyDoc.diff_review === 'object' ? policyDoc.diff_review : {}), mode: nextDrMode };
+        diffReviewChanged = true;
+        policyChanged = true;
+      }
+    }
+    if (!isStrictConvScope && patch.mode !== undefined && typeof patch.mode === 'string' && VALID_MODES.has(patch.mode.trim().toLowerCase())) {
       curCg.mode = patch.mode.trim().toLowerCase();
       policyChanged = true;
     }
-    if (patch.archive_old_conversation !== undefined) {
+    if (!isStrictConvScope && patch.archive_old_conversation !== undefined) {
       curHandoff.archive_old_conversation = Boolean(patch.archive_old_conversation);
       policyChanged = true;
     }
@@ -461,6 +546,9 @@ export async function updateContextSettingsAsync(patch = {}, { homeDir = homedir
     if (policyChanged) {
       policyDoc.context_guard = { ...(policyDoc.context_guard || {}), ...curCg };
       policyDoc.handoff = { ...(policyDoc.handoff || {}), ...curHandoff };
+      if (diffReviewChanged) {
+        curDiffReview = normalizeDiffReviewConfig(policyDoc.diff_review, policyDoc.agy_model_pools);
+      }
       await writeJsonAtomicAsync(policyPath, policyDoc);
       invalidateJsonFileCache(policyPath);
     }
@@ -473,11 +561,11 @@ export async function updateContextSettingsAsync(patch = {}, { homeDir = homedir
   }
 
   let nextSnoozed = false;
-  let nextPrefs = { has_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+  let nextPrefs = { has_override: false, auto_handoff_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
   const hasStatePatch = Boolean(
     loaded.state_path &&
     (
-      (isPerConvScoped && (
+      (applyPerConvState && (
         patch.auto_handoff !== undefined ||
         patch.archive_old !== undefined ||
         patch.auto_diff_review !== undefined ||
@@ -485,7 +573,7 @@ export async function updateContextSettingsAsync(patch = {}, { homeDir = homedir
         patch.critical_tokens !== undefined ||
         patch.snooze_auto_handoff !== undefined
       )) ||
-      patch.stop_auto_handoff === true
+      (applyPerConvState && patch.stop_auto_handoff === true)
     )
   );
   if (hasStatePatch) {
@@ -510,14 +598,16 @@ export async function updateContextSettingsAsync(patch = {}, { homeDir = homedir
       nextSnoozed = Boolean(isPerConvScoped && doc.snoozed_conversations[targetConvId]?.snoozed);
       const savedPref = isPerConvScoped ? doc.conversation_prefs[targetConvId] : null;
       if (savedPref) {
-        const autoHandoff = Boolean(savedPref.auto_handoff);
+        const hasAutoOverride = typeof savedPref.auto_handoff === 'boolean';
+        const autoHandoff = hasAutoOverride ? savedPref.auto_handoff : false;
         nextPrefs = {
           has_override: true,
+          auto_handoff_override: hasAutoOverride,
           auto_handoff: autoHandoff,
           archive_old: autoHandoff,
           auto_diff_review: typeof savedPref.auto_diff_review === 'boolean' ? savedPref.auto_diff_review : null,
-          warn_tokens: Number.isSafeInteger(savedPref.warn_tokens) ? savedPref.warn_tokens : null,
-          critical_tokens: Number.isSafeInteger(savedPref.critical_tokens) ? savedPref.critical_tokens : null
+          warn_tokens: Number.isSafeInteger(savedPref.warn_tokens) && savedPref.warn_tokens >= 20000 ? savedPref.warn_tokens : null,
+          critical_tokens: Number.isSafeInteger(savedPref.critical_tokens) && savedPref.critical_tokens >= 40000 ? savedPref.critical_tokens : null
         };
       }
       await writeJsonAtomicAsync(loaded.state_path, doc);
@@ -528,12 +618,23 @@ export async function updateContextSettingsAsync(patch = {}, { homeDir = homedir
     nextPrefs = readConversationHandoffPrefs(loaded.state_path, targetConvId);
   }
 
+  const effectiveAutoHandoff = nextPrefs.auto_handoff_override
+    ? Boolean(nextPrefs.auto_handoff)
+    : Boolean(curCg.stop_auto_handoff === true);
+  const effectiveAutoDiffReview = typeof nextPrefs.auto_diff_review === 'boolean'
+    ? nextPrefs.auto_diff_review
+    : ((curDiffReview.mode || 'auto') === 'auto');
+
   return {
     ok: true,
+    scope: writeGlobalThresholds ? 'global' : 'conversation',
     policy_path: policyPath,
     config: mergeConversationThresholds(curCg, nextPrefs),
+    global_defaults: buildGlobalDefaults(curCg, curDiffReview),
     handoff: curHandoff,
-    diff_review: normalizeDiffReviewConfig(policyDoc.diff_review, policyDoc.agy_model_pools),
+    diff_review: curDiffReview,
+    effective_auto_handoff: effectiveAutoHandoff,
+    effective_auto_diff_review: effectiveAutoDiffReview,
     conversation_prefs: nextPrefs,
     snoozed: nextSnoozed
   };
@@ -595,11 +696,15 @@ export function buildContextSnapshot({
   const snoozed = effectiveId ? readConversationSnoozeState(statePath, effectiveId) : false;
   const convPrefs = effectiveId
     ? readConversationHandoffPrefs(statePath, effectiveId)
-    : { has_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+    : { has_override: false, auto_handoff_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+  const effectiveAutoHandoff = convPrefs.auto_handoff_override
+    ? Boolean(convPrefs.auto_handoff)
+    : Boolean(config?.stop_auto_handoff === true);
   const effectiveDiffReviewEnabled = typeof convPrefs.auto_diff_review === 'boolean'
     ? convPrefs.auto_diff_review
     : (diffReview?.mode === 'auto');
   const effectiveConfig = mergeConversationThresholds(config, convPrefs);
+  const globalDefaults = buildGlobalDefaults(config, diffReview);
 
   const classified = isNewConversation
     ? { level: 'green', reasons: ['新会话尚未开始，上下文 0 tokens'] }
@@ -625,8 +730,10 @@ export function buildContextSnapshot({
     level: classified.level,
     reasons: classified.reasons,
     config: effectiveConfig,
+    global_defaults: globalDefaults,
     handoff,
     diff_review: diffReview,
+    effective_auto_handoff: effectiveAutoHandoff,
     effective_auto_diff_review: effectiveDiffReviewEnabled,
     conversation_prefs: convPrefs,
     snoozed_auto_handoff: snoozed,

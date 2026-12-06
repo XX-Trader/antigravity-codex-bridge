@@ -319,7 +319,11 @@ test('context-monitor decodes real annotation titles, updates settings atomicall
   assert.match(overlaySrc, /chartPinned\s*=\s*true/);
   assert.match(overlaySrc, /onDocPointerDown/);
   assert.match(overlaySrc, /onChartWindowMove/);
-  assert.match(overlaySrc, /scope:\s*'conversation'/);
+  assert.match(overlaySrc, /getEffectiveEditScope/);
+  assert.match(overlaySrc, /id="scope-btn"/);
+  assert.match(overlaySrc, /\/api\/submit-chat/);
+  assert.match(overlaySrc, /focusAndFillChat/);
+  assert.match(overlaySrc, /inspectChatSubmitState/);
   assert.match(overlaySrc, /lite=1/);
   assert.match(overlaySrc, /AbortController/);
   assert.match(overlaySrc, /createViewInstance/);
@@ -654,4 +658,194 @@ test('context-monitor incremental transcript parser, non-blocking breakdown, lit
     body: JSON.stringify({ conversation_id: '', scope: 'conversation', warn_tokens: 180000 })
   });
   assert.equal(badSettingsRes.status, 400);
+
+  // 6. Global defaults update works from 0-token new conversation (empty conversation_id) AND from active conversation via scope='global'
+  const globalFromBlank = await lib.updateContextSettingsAsync({
+    scope: 'global',
+    auto_handoff: true,
+    auto_diff_review: false,
+    warn_tokens: 240000,
+    critical_tokens: 360000
+  }, { homeDir, env: {}, nowMs: BASE_NOW + 300 });
+  assert.equal(globalFromBlank.ok, true);
+  assert.equal(globalFromBlank.scope, 'global');
+  assert.equal(globalFromBlank.global_defaults.auto_handoff, true);
+  assert.equal(globalFromBlank.global_defaults.auto_diff_review, false);
+  assert.equal(globalFromBlank.global_defaults.warn_tokens, 240000);
+  assert.equal(globalFromBlank.global_defaults.critical_tokens, 360000);
+  assert.equal(globalFromBlank.effective_auto_handoff, true);
+  assert.equal(globalFromBlank.effective_auto_diff_review, false);
+
+  const policyAfterGlobal = JSON.parse(fs.readFileSync(policyPath, 'utf8'));
+  assert.equal(policyAfterGlobal.context_guard.stop_auto_handoff, true);
+  assert.equal(policyAfterGlobal.context_guard.warn_tokens, 240000);
+  assert.equal(policyAfterGlobal.context_guard.critical_tokens, 360000);
+  assert.equal(policyAfterGlobal.diff_review.mode, 'off');
+
+  // Updating only warn_tokens on a fresh conversation must NOT clobber inherited global auto_handoff=true
+  const freshConvId = '66778899-aabb-ccdd-eeff-001122334455';
+  const freshThreshOnly = await lib.updateContextSettingsAsync({
+    conversation_id: freshConvId,
+    scope: 'conversation',
+    warn_tokens: 260000
+  }, { homeDir, env: {}, nowMs: BASE_NOW + 400 });
+  assert.equal(freshThreshOnly.ok, true);
+  assert.equal(freshThreshOnly.conversation_prefs.auto_handoff_override, false);
+  assert.equal(freshThreshOnly.effective_auto_handoff, true);
+  assert.equal(freshThreshOnly.config.warn_tokens, 260000);
+
+  // Updating scope='global' from an active conversation must NOT mutate that conversation's per-conv override
+  const globalFromActive = await lib.updateContextSettingsAsync({
+    conversation_id: freshConvId,
+    scope: 'global',
+    auto_diff_review: true,
+    warn_tokens: 280000,
+    critical_tokens: 400000
+  }, { homeDir, env: {}, nowMs: BASE_NOW + 500 });
+  assert.equal(globalFromActive.ok, true);
+  assert.equal(globalFromActive.global_defaults.auto_diff_review, true);
+  assert.equal(globalFromActive.global_defaults.warn_tokens, 280000);
+  assert.equal(globalFromActive.config.warn_tokens, 260000);
+
+  // New blank snapshot inherits updated global defaults immediately
+  const reloadedCfg = lib.loadContextGuardConfig({ homeDir, env: {} });
+  const freshBlankSnap = lib.buildContextSnapshot({
+    conversationId: '',
+    strict: true,
+    appDataDir: appData,
+    config: reloadedCfg.config,
+    handoff: reloadedCfg.handoff,
+    diffReview: reloadedCfg.diff_review,
+    statePath: reloadedCfg.state_path,
+    nowMs: BASE_NOW + 600
+  });
+  assert.equal(freshBlankSnap.effective_auto_handoff, true);
+  assert.equal(freshBlankSnap.effective_auto_diff_review, true);
+  assert.equal(freshBlankSnap.global_defaults.warn_tokens, 280000);
+  assert.equal(freshBlankSnap.global_defaults.critical_tokens, 400000);
+
+  // 7. /api/submit-chat contract: 501 when unconfigured, 403 on bad token, 200 with payload when wired
+  const submitUnwiredRes = await fetch(`http://127.0.0.1:${testPort}/api/submit-chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Context-Monitor-Token': testToken },
+    body: JSON.stringify({ conversationId: incConvId })
+  });
+  assert.equal(submitUnwiredRes.status, 501);
+
+  let submitPort = 0;
+  let capturedSubmitPayload = null;
+  const submitSrv = http.createServer(cdp.createBridgeHttpHandler({
+    getContext: async () => ({ ok: true }),
+    getHistory: async () => ({ ok: true, points: [] }),
+    updateSettings: async () => ({ ok: true }),
+    submitChat: async (body) => {
+      capturedSubmitPayload = body;
+      return { ok: true, submitted: true, method: 'cdp_enter' };
+    },
+    getBridgePort: () => submitPort,
+    bridgeToken: testToken
+  }));
+  await new Promise(res => submitSrv.listen(0, '127.0.0.1', () => { submitPort = submitSrv.address().port; res(); }));
+  t.after(() => new Promise(res => submitSrv.close(() => res())));
+
+  const submitBadTok = await fetch(`http://127.0.0.1:${submitPort}/api/submit-chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Context-Monitor-Token': 'wrong' },
+    body: JSON.stringify({ conversationId: incConvId })
+  });
+  assert.equal(submitBadTok.status, 403);
+
+  const submitOk = await fetch(`http://127.0.0.1:${submitPort}/api/submit-chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Context-Monitor-Token': testToken },
+    body: JSON.stringify({ targetId: 'page-1', conversationId: incConvId })
+  });
+  assert.equal(submitOk.status, 200);
+  const submitJson = await submitOk.json();
+  assert.equal(submitJson.submitted, true);
+  assert.equal(submitJson.method, 'cdp_enter');
+  assert.deepEqual(capturedSubmitPayload, { targetId: 'page-1', conversationId: incConvId });
+
+  // Malformed JSON, null JSON body, and invalid conversationId must return 400 (never 500 or global mutation)
+  const submitBadJson = await fetch(`http://127.0.0.1:${submitPort}/api/submit-chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Context-Monitor-Token': testToken },
+    body: '{broken'
+  });
+  assert.equal(submitBadJson.status, 400);
+
+  const submitNullBody = await fetch(`http://127.0.0.1:${submitPort}/api/submit-chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Context-Monitor-Token': testToken },
+    body: 'null'
+  });
+  assert.equal(submitNullBody.status, 400);
+
+  const submitBadCid = await fetch(`http://127.0.0.1:${submitPort}/api/submit-chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Context-Monitor-Token': testToken },
+    body: JSON.stringify({ conversationId: '../bad"cid' })
+  });
+  assert.equal(submitBadCid.status, 400);
+
+  // Invalid non-empty conversation_id & scope='conversation' must never penetrate into global routing-policy.json
+  const badConvIdUpd = await lib.updateContextSettingsAsync({
+    conversation_id: '../invalid',
+    warn_tokens: 120000
+  }, { homeDir, env: {}, nowMs: BASE_NOW + 700 });
+  assert.equal(badConvIdUpd.ok, false);
+
+  const convScopeNoLeak = await lib.updateContextSettingsAsync({
+    conversation_id: freshConvId,
+    scope: 'conversation',
+    stop_auto_handoff: false,
+    diff_review_mode: 'off'
+  }, { homeDir, env: {}, nowMs: BASE_NOW + 800 });
+  assert.equal(convScopeNoLeak.ok, true);
+  const policyStillIntact = JSON.parse(fs.readFileSync(policyPath, 'utf8'));
+  assert.equal(policyStillIntact.context_guard.stop_auto_handoff, true);
+  assert.equal(policyStillIntact.diff_review.mode, 'auto');
+
+  // 8. High threshold range (warn up to 1980k, critical capped at 2000k) works in both global and conversation scopes
+  const highGlobal = await lib.updateContextSettingsAsync({
+    scope: 'global',
+    warn_tokens: 1980000,
+    critical_tokens: 2000000
+  }, { homeDir, env: {}, nowMs: BASE_NOW + 900 });
+  assert.equal(highGlobal.ok, true);
+  assert.equal(highGlobal.global_defaults.warn_tokens, 1980000);
+  assert.equal(highGlobal.global_defaults.critical_tokens, 2000000);
+
+  const highConv = await lib.updateContextSettingsAsync({
+    conversation_id: freshConvId,
+    scope: 'conversation',
+    warn_tokens: 1960000,
+    critical_tokens: 2000000
+  }, { homeDir, env: {}, nowMs: BASE_NOW + 950 });
+  assert.equal(highConv.ok, true);
+  assert.equal(highConv.config.warn_tokens, 1960000);
+  assert.equal(highConv.config.critical_tokens, 2000000);
+
+  // 9. Direct submitChat validation (text size/type guard + overlay safety hooks)
+  const directBridge = cdp.createCdpOverlayBridge({
+    getContext: async () => ({ ok: true }),
+    getHistory: async () => ({ ok: true, points: [] }),
+    updateSettings: async () => ({ ok: true })
+  });
+  const badTextType = await directBridge.submitChat({ text: 12345 });
+  assert.equal(badTextType.ok, false);
+  assert.equal(badTextType.reason, 'invalid_text');
+  const hugeText = await directBridge.submitChat({ text: 'x'.repeat(25 * 1024) });
+  assert.equal(hugeText.ok, false);
+  assert.equal(hugeText.reason, 'invalid_text');
+
+  const assembleUrl2 = pathToFileURL(path.resolve(__dirname, '..', 'plugins', 'context-monitor', 'sidecars', 'context_monitor', 'overlay', 'assemble.mjs')).href;
+  const { loadOverlayBundleSource: loadOverlay2 } = await import(assembleUrl2);
+  const overlaySrc2 = loadOverlay2();
+  assert.doesNotThrow(() => new vm.Script(overlaySrc2, { filename: 'overlay-bundle-p1.js' }));
+  assert.match(overlaySrc2, /pendingSubmitScopeRoot/);
+  assert.match(overlaySrc2, /semanticSendBtn/);
+  assert.match(overlaySrc2, /hasCancelBtn/);
+  assert.match(overlaySrc2, /manualActionInFlight/);
+  assert.match(overlaySrc2, /isVisibleScopeRoot/);
 });

@@ -67,8 +67,28 @@
       }
       .card.open { display: block; opacity: 1; transform: translateY(0); }
 
-      .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+      .head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }
       .conv-title { font-weight: 700; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+      .scope-btn {
+        display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0;
+        height: 19px; padding: 0 7px; border-radius: 999px;
+        font-size: 10px; font-weight: 700; cursor: pointer; white-space: nowrap;
+        border: 1px solid rgba(255,255,255,0.16);
+        background: rgba(255,255,255,0.06); color: rgba(226,232,240,0.88);
+        transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
+      }
+      :host([data-theme="light"]) .scope-btn {
+        background: rgba(15,23,42,0.05); border-color: rgba(15,23,42,0.14); color: rgba(23,26,31,0.82);
+      }
+      .scope-btn:hover { background: rgba(255,255,255,0.12); border-color: rgba(148,163,184,0.45); }
+      :host([data-theme="light"]) .scope-btn:hover { background: rgba(15,23,42,0.09); border-color: rgba(15,23,42,0.28); }
+      .scope-btn:active { transform: scale(0.95); }
+      .scope-btn.global {
+        border-color: rgba(250,204,21,0.62); background: rgba(234,179,8,0.18); color: #fde047;
+      }
+      :host([data-theme="light"]) .scope-btn.global {
+        border-color: rgba(202,138,4,0.55); background: rgba(234,179,8,0.16); color: #a16207;
+      }
       .live-dot { width: 6px; height: 6px; border-radius: 50%; background: #22c55e; flex-shrink: 0; }
 
       .mid { display: flex; align-items: stretch; gap: 6px; }
@@ -208,6 +228,7 @@
     <div id="card" class="card">
       <div class="head">
         <div id="p-title" class="conv-title">当前会话</div>
+        <button id="scope-btn" class="scope-btn" type="button" title="点击切换调节范围：本窗独立配置 / 全局默认配置">本窗</button>
         <span class="live-dot" title="实时监控中"></span>
       </div>
       <div class="mid">

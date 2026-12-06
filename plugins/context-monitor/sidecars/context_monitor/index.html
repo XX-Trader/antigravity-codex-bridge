@@ -147,7 +147,15 @@
     .bd-sw { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
 
     /* 现代化单手快捷控制区 */
-    .ctrl-title { font-size: 11.5px; font-weight: 700; color: var(--fg-muted); margin-bottom: 9px; display: flex; justify-content: space-between; align-items: center; }
+    .ctrl-title { font-size: 11.5px; font-weight: 700; color: var(--fg-muted); margin-bottom: 9px; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .ctrl-title-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+    .scope-toggle {
+      font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+      background: var(--muted); border: 1px solid var(--border); color: var(--fg);
+    }
+    .scope-toggle.global {
+      background: rgba(234, 179, 8, 0.18); border-color: rgba(234, 179, 8, 0.58); color: var(--yellow);
+    }
     .ctrl-status { font-size: 10.5px; font-weight: 600; color: var(--primary); }
     .switch-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 8px; }
     .sw-chip {
@@ -273,22 +281,25 @@
 
     <div class="card">
       <div class="ctrl-title">
-        <span>单手快捷控制（异步保存即时生效）</span>
+        <span class="ctrl-title-left">
+          <span>单手快捷控制</span>
+          <button id="scope-toggle" class="scope-toggle" type="button" title="点击切换调节范围：本窗独立配置 / 全局默认配置">本窗</button>
+        </span>
         <span id="save-hint" class="ctrl-status"></span>
       </div>
       <div class="switch-grid">
-        <button id="tg-auto" class="sw-chip" type="button" role="switch" aria-checked="false" title="换窗：当本窗上下文超过红灯或压缩时，自动整理交接开新窗口并自动归档旧窗（默认关，各窗独立，换窗自动继承）">
+        <button id="tg-auto" class="sw-chip" type="button" role="switch" aria-checked="false" title="换窗：当本窗上下文超过红灯或压缩时，自动整理交接开新窗口并自动归档旧窗">
           <span class="sw-lbl">自动换窗</span>
           <span class="sw-track"><span class="sw-knob"></span></span>
         </button>
-        <button id="tg-review" class="sw-chip" type="button" role="switch" aria-checked="true" title="审核：复杂/高风险源码修改完成后，按额度优先自动交由 Gemini 强模型或 Codex 独立审查（Claude 池仅限量化项目审核；各窗独立，换窗自动继承）">
+        <button id="tg-review" class="sw-chip" type="button" role="switch" aria-checked="true" title="审核：复杂/高风险源码修改完成后，按额度优先自动交由 Gemini 强模型或 Codex 独立审查（Claude 池仅限量化项目审核）">
           <span class="sw-lbl">自动审核</span>
           <span class="sw-track"><span class="sw-knob"></span></span>
         </button>
       </div>
       <div class="manual-grid">
-        <button id="btn-manual-handoff" class="manual-btn" type="button" title="复制防失忆手动换窗指令，粘贴至聊天框发送即可立即换窗并归档旧窗">↻ 手动换窗</button>
-        <button id="btn-manual-review" class="manual-btn review" type="button" title="复制独立强模型 Diff 审查指令，粘贴至聊天框发送即可立即审核">✦ 手动审核</button>
+        <button id="btn-manual-handoff" class="manual-btn" type="button" title="直接自动发送防失忆手动换窗指令并归档旧窗（未开 CDP 时自动复制指令）">↻ 手动换窗</button>
+        <button id="btn-manual-review" class="manual-btn review" type="button" title="直接自动发送独立强模型 Diff 审查指令（未开 CDP 时自动复制指令）">✦ 手动审核</button>
       </div>
       <div class="slider-row">
         <span class="sl-label warn">黄灯</span>
@@ -300,7 +311,7 @@
       <div class="slider-row">
         <span class="sl-label crit">红灯</span>
         <button id="c-minus" class="step-btn" type="button">−</button>
-        <input id="c-range" class="crit-sl" type="range" min="80" max="1000" step="20" value="420">
+        <input id="c-range" class="crit-sl" type="range" min="60" max="1000" step="20" value="420">
         <button id="c-plus" class="step-btn" type="button">+</button>
         <span id="c-val" class="sl-val">420k</span>
       </div>
@@ -367,7 +378,10 @@
       let flushTimer = null;
       let pendingPatch = {};
       let settingsSeq = 0;
+      let saveQueue = Promise.resolve();
+      let panelSubmitting = false;
       let optimisticUntilMs = 0;
+      let editScope = 'auto';
 
       function syncTheme() {
         const probe = document.createElement('span');
@@ -430,37 +444,130 @@
         data.reasons = ['上下文保持轻量，处于高准确率区间'];
       }
 
+      function getEffectiveScope(data = lastData) {
+        const hasConv = Boolean(data?.conversation_id);
+        if (!hasConv) return 'global';
+        return editScope === 'global' ? 'global' : 'conversation';
+      }
+
+      function readGlobalDefaultsView(data = lastData) {
+        const g = data?.global_defaults || {};
+        const c = data?.config || {};
+        return {
+          autoOn: typeof g.auto_handoff === 'boolean' ? g.auto_handoff : Boolean(c.stop_auto_handoff === true),
+          reviewOn: typeof g.auto_diff_review === 'boolean' ? g.auto_diff_review : ((data?.diff_review?.mode || 'auto') === 'auto'),
+          warnTokens: Number.isFinite(g.warn_tokens) ? g.warn_tokens : (c.warn_tokens || 300000),
+          critTokens: Number.isFinite(g.critical_tokens) ? g.critical_tokens : (c.critical_tokens || 420000)
+        };
+      }
+
+      function readControlsView(data = lastData) {
+        const scope = getEffectiveScope(data);
+        if (scope === 'global') return { scope, ...readGlobalDefaultsView(data) };
+        const p = data?.conversation_prefs || {};
+        const c = data?.config || {};
+        const autoOn = p.auto_handoff_override
+          ? Boolean(p.auto_handoff)
+          : (data?.effective_auto_handoff !== undefined ? Boolean(data.effective_auto_handoff) : Boolean(c.stop_auto_handoff === true));
+        const reviewOn = typeof p.auto_diff_review === 'boolean'
+          ? p.auto_diff_review
+          : (data?.effective_auto_diff_review !== undefined ? Boolean(data.effective_auto_diff_review) : ((data?.diff_review?.mode || 'auto') === 'auto'));
+        return {
+          scope,
+          autoOn,
+          reviewOn,
+          warnTokens: c.warn_tokens || 300000,
+          critTokens: c.critical_tokens || 420000
+        };
+      }
+
       function queueSettingsPatch(patch, debounceMs = 0) {
-        const targetCid = String(lastData?.conversation_id || '').trim();
-        if (!lastData || !targetCid) {
-          flashHint('请先发送第一条消息创建会话');
+        if (!lastData) {
+          flashHint('正在加载配置…');
           return;
+        }
+        const targetScope = getEffectiveScope(lastData);
+        const targetCid = String(lastData?.conversation_id || '').trim();
+        if (pendingPatch?.scope && pendingPatch.scope !== targetScope) {
+          void flushPendingSettings(true);
         }
         optimisticUntilMs = Date.now() + 1800;
 
+        const curGlobal = readGlobalDefaultsView(lastData);
+        const curPrefs = lastData.conversation_prefs || { has_override: false, auto_handoff_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
         const next = {
           ...lastData,
           config: { ...(lastData.config || {}) },
-          conversation_prefs: { ...(lastData.conversation_prefs || { has_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null }) }
+          global_defaults: {
+            auto_handoff: curGlobal.autoOn,
+            auto_diff_review: curGlobal.reviewOn,
+            warn_tokens: curGlobal.warnTokens,
+            critical_tokens: curGlobal.critTokens
+          },
+          diff_review: { ...(lastData.diff_review || {}) },
+          conversation_prefs: { ...curPrefs }
         };
-        if (patch.auto_handoff !== undefined) {
-          next.conversation_prefs.has_override = true;
-          next.conversation_prefs.auto_handoff = Boolean(patch.auto_handoff);
-          next.conversation_prefs.archive_old = Boolean(patch.auto_handoff);
-        }
-        if (patch.auto_diff_review !== undefined) {
-          next.conversation_prefs.has_override = true;
-          next.conversation_prefs.auto_diff_review = Boolean(patch.auto_diff_review);
-          next.effective_auto_diff_review = Boolean(patch.auto_diff_review);
-        }
-        if (patch.warn_tokens !== undefined) {
-          next.config.warn_tokens = patch.warn_tokens;
-          if ((next.config.critical_tokens || 420000) < next.config.warn_tokens + 20000) {
-            next.config.critical_tokens = Math.min(2000000, next.config.warn_tokens + 20000);
+
+        if (targetScope === 'global') {
+          if (patch.auto_handoff !== undefined) {
+            const val = Boolean(patch.auto_handoff);
+            next.global_defaults.auto_handoff = val;
+            next.config.stop_auto_handoff = val;
+            if (!next.conversation_prefs.auto_handoff_override) next.effective_auto_handoff = val;
           }
-        }
-        if (patch.critical_tokens !== undefined) {
-          next.config.critical_tokens = Math.max(patch.critical_tokens, (next.config.warn_tokens || 300000) + 20000);
+          if (patch.auto_diff_review !== undefined) {
+            const val = Boolean(patch.auto_diff_review);
+            next.global_defaults.auto_diff_review = val;
+            next.diff_review.mode = val ? 'auto' : 'off';
+            if (typeof next.conversation_prefs.auto_diff_review !== 'boolean') next.effective_auto_diff_review = val;
+          }
+          if (patch.warn_tokens !== undefined) {
+            next.global_defaults.warn_tokens = patch.warn_tokens;
+            if (next.global_defaults.critical_tokens < next.global_defaults.warn_tokens + 20000) {
+              next.global_defaults.critical_tokens = Math.min(2000000, next.global_defaults.warn_tokens + 20000);
+            }
+            if (next.conversation_prefs.warn_tokens === null || next.conversation_prefs.warn_tokens === undefined) {
+              next.config.warn_tokens = next.global_defaults.warn_tokens;
+            }
+            if (next.conversation_prefs.critical_tokens === null || next.conversation_prefs.critical_tokens === undefined) {
+              next.config.critical_tokens = next.global_defaults.critical_tokens;
+            }
+            next.config.critical_tokens = Math.min(2000000, Math.max(next.config.critical_tokens || 420000, (next.config.warn_tokens || 300000) + 20000));
+          }
+          if (patch.critical_tokens !== undefined) {
+            next.global_defaults.critical_tokens = Math.min(2000000, Math.max(patch.critical_tokens, next.global_defaults.warn_tokens + 20000));
+            if (next.conversation_prefs.critical_tokens === null || next.conversation_prefs.critical_tokens === undefined) {
+              next.config.critical_tokens = next.global_defaults.critical_tokens;
+            }
+            next.config.critical_tokens = Math.min(2000000, Math.max(next.config.critical_tokens || 420000, (next.config.warn_tokens || 300000) + 20000));
+          }
+        } else {
+          if (patch.auto_handoff !== undefined) {
+            next.conversation_prefs.has_override = true;
+            next.conversation_prefs.auto_handoff_override = true;
+            next.conversation_prefs.auto_handoff = Boolean(patch.auto_handoff);
+            next.conversation_prefs.archive_old = Boolean(patch.auto_handoff);
+            next.effective_auto_handoff = Boolean(patch.auto_handoff);
+          }
+          if (patch.auto_diff_review !== undefined) {
+            next.conversation_prefs.has_override = true;
+            next.conversation_prefs.auto_diff_review = Boolean(patch.auto_diff_review);
+            next.effective_auto_diff_review = Boolean(patch.auto_diff_review);
+          }
+          if (patch.warn_tokens !== undefined) {
+            next.conversation_prefs.has_override = true;
+            next.conversation_prefs.warn_tokens = patch.warn_tokens;
+            next.config.warn_tokens = patch.warn_tokens;
+            if ((next.config.critical_tokens || 420000) < next.config.warn_tokens + 20000) {
+              next.config.critical_tokens = Math.min(2000000, next.config.warn_tokens + 20000);
+              next.conversation_prefs.critical_tokens = next.config.critical_tokens;
+            }
+          }
+          if (patch.critical_tokens !== undefined) {
+            next.conversation_prefs.has_override = true;
+            next.config.critical_tokens = Math.min(2000000, Math.max(patch.critical_tokens, (next.config.warn_tokens || 300000) + 20000));
+            next.conversation_prefs.critical_tokens = next.config.critical_tokens;
+          }
         }
         recomputeLocalLevel(next);
         render(next);
@@ -468,8 +575,8 @@
         pendingPatch = {
           ...pendingPatch,
           ...patch,
-          conversation_id: targetCid,
-          scope: 'conversation'
+          scope: targetScope,
+          ...(targetCid ? { conversation_id: targetCid } : {})
         };
 
         clearTimeout(flushTimer);
@@ -477,33 +584,86 @@
         else flushTimer = setTimeout(() => { void flushPendingSettings(true); }, debounceMs);
       }
 
-      async function flushPendingSettings(allowApply = true) {
+      function mergeGlobalOutIntoLastData(out) {
+        if (!lastData || !out) return;
+        if (out.global_defaults) {
+          lastData.global_defaults = out.global_defaults;
+          lastData.config = { ...(lastData.config || {}), stop_auto_handoff: Boolean(out.global_defaults.auto_handoff) };
+        }
+        if (out.diff_review) lastData.diff_review = out.diff_review;
+        const p = lastData.conversation_prefs || {};
+        if (out.global_defaults) {
+          if (!p.auto_handoff_override) lastData.effective_auto_handoff = Boolean(out.global_defaults.auto_handoff);
+          if (typeof p.auto_diff_review !== 'boolean') lastData.effective_auto_diff_review = Boolean(out.global_defaults.auto_diff_review);
+          if (p.warn_tokens === null || p.warn_tokens === undefined) lastData.config.warn_tokens = out.global_defaults.warn_tokens;
+          if (p.critical_tokens === null || p.critical_tokens === undefined) lastData.config.critical_tokens = out.global_defaults.critical_tokens;
+          lastData.config.critical_tokens = Math.min(2000000, Math.max(lastData.config.critical_tokens || 420000, (lastData.config.warn_tokens || 300000) + 20000));
+        }
+      }
+
+      function flushPendingSettings(allowApply = true) {
         clearTimeout(flushTimer);
         flushTimer = null;
         const payload = pendingPatch;
         pendingPatch = {};
-        if (!payload || !Object.keys(payload).length) return;
+        if (!payload || !Object.keys(payload).length) return saveQueue;
+        const flushScope = payload.scope || 'conversation';
+        const flushCid = String(payload.conversation_id || '');
         const reqSeq = ++settingsSeq;
-        try {
-          const out = await fetchJson('/api/settings', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-          });
-          if (!allowApply || reqSeq !== settingsSeq) return;
-          if (out?.ok === false) flashHint(out.error || '保存失败');
-          else {
-            flashHint('已保存');
-            if (lastData && payload.conversation_id === lastData.conversation_id) {
+        const run = saveQueue.catch(() => {}).then(async () => {
+          try {
+            const out = await fetchJson('/api/settings', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            if (!allowApply) return;
+            const isLatest = reqSeq === settingsSeq && Object.keys(pendingPatch || {}).length === 0;
+            if (out?.ok === false) {
+              if (isLatest) {
+                optimisticUntilMs = 0;
+                void tick(true);
+              }
+              flashHint(out.error || '保存失败');
+              return;
+            }
+            if (flushScope === 'global') {
+              flashHint('已保存为全局默认');
+              if (isLatest && lastData) {
+                if (String(lastData.conversation_id || '') === flushCid) {
+                  lastData.config = { ...(lastData.config || {}), ...(out.config || {}) };
+                  if (out.global_defaults) lastData.global_defaults = out.global_defaults;
+                  if (out.diff_review) lastData.diff_review = out.diff_review;
+                  if (out.effective_auto_handoff !== undefined) lastData.effective_auto_handoff = out.effective_auto_handoff;
+                  if (out.effective_auto_diff_review !== undefined) lastData.effective_auto_diff_review = out.effective_auto_diff_review;
+                } else {
+                  mergeGlobalOutIntoLastData(out);
+                }
+                recomputeLocalLevel(lastData);
+                render(lastData);
+              }
+            } else if (isLatest && lastData && String(lastData.conversation_id || '') === flushCid) {
+              flashHint('已保存');
               lastData.config = { ...(lastData.config || {}), ...(out.config || {}) };
+              if (out.global_defaults) lastData.global_defaults = out.global_defaults;
+              if (out.diff_review) lastData.diff_review = out.diff_review;
+              if (out.effective_auto_handoff !== undefined) lastData.effective_auto_handoff = out.effective_auto_handoff;
+              if (out.effective_auto_diff_review !== undefined) lastData.effective_auto_diff_review = out.effective_auto_diff_review;
               if (out.conversation_prefs) lastData.conversation_prefs = out.conversation_prefs;
               recomputeLocalLevel(lastData);
               render(lastData);
             }
+          } catch {
+            const isLatest = reqSeq === settingsSeq && Object.keys(pendingPatch || {}).length === 0;
+            if (isLatest) {
+              optimisticUntilMs = 0;
+              void tick(true);
+            }
+            if (allowApply) flashHint('保存失败');
           }
-        } catch {
-          if (allowApply && reqSeq === settingsSeq) flashHint('保存失败');
-        }
+        });
+        saveQueue = run;
+        return run;
       }
 
       function renderChart(series, warnTokens, critTokens) {
@@ -538,6 +698,10 @@
           data = {
             ...data,
             config: { ...(data.config || {}), ...(lastData.config || {}) },
+            global_defaults: { ...(data.global_defaults || {}), ...(lastData.global_defaults || {}) },
+            diff_review: { ...(data.diff_review || {}), ...(lastData.diff_review || {}) },
+            effective_auto_handoff: lastData.effective_auto_handoff !== undefined ? lastData.effective_auto_handoff : data.effective_auto_handoff,
+            effective_auto_diff_review: lastData.effective_auto_diff_review !== undefined ? lastData.effective_auto_diff_review : data.effective_auto_diff_review,
             conversation_prefs: { ...(data.conversation_prefs || {}), ...(lastData.conversation_prefs || {}) }
           };
           recomputeLocalLevel(data);
@@ -598,39 +762,41 @@
           bdCard.hidden = true;
         }
 
-        const p = data.conversation_prefs || {};
-        const autoOn = Boolean(p.auto_handoff);
-        const reviewOn = typeof p.auto_diff_review === 'boolean'
-          ? p.auto_diff_review
-          : (data.effective_auto_diff_review !== undefined
-            ? Boolean(data.effective_auto_diff_review)
-            : ((data.diff_review?.mode || 'auto') === 'auto'));
+        const ctrl = readControlsView(data);
+        const isGlobalScope = ctrl.scope === 'global';
         const hasConv = Boolean(data.conversation_id);
-        $('tg-auto').disabled = !hasConv;
-        $('tg-auto').classList.toggle('on', autoOn);
-        $('tg-auto').setAttribute('aria-checked', String(autoOn));
+        const scopeToggle = $('scope-toggle');
+        scopeToggle.textContent = isGlobalScope ? '全局默认' : '本窗';
+        scopeToggle.classList.toggle('global', isGlobalScope);
+        scopeToggle.title = !hasConv
+          ? '新对话（0 token）：所有调节直接保存为全局默认，后续新窗口自动生效'
+          : (isGlobalScope ? '当前正在修改全局默认，点击切回仅修改本窗' : '当前仅修改本窗，点击切换为修改全局默认');
 
-        $('tg-review').disabled = !hasConv;
-        $('tg-review').classList.toggle('on', reviewOn);
-        $('tg-review').setAttribute('aria-checked', String(reviewOn));
+        $('tg-auto').disabled = false;
+        $('tg-auto').classList.toggle('on', ctrl.autoOn);
+        $('tg-auto').setAttribute('aria-checked', String(ctrl.autoOn));
+
+        $('tg-review').disabled = false;
+        $('tg-review').classList.toggle('on', ctrl.reviewOn);
+        $('tg-review').setAttribute('aria-checked', String(ctrl.reviewOn));
 
         const sliderMaxK = () => {
-          const ck = Math.round(critT / 1000);
+          const ck = Math.round(ctrl.critTokens / 1000);
           return Math.min(2000, Math.max(1000, Math.ceil(ck / 100) * 100));
         };
         const maxK = sliderMaxK();
         $('w-range').max = String(maxK - 20);
         $('c-range').max = String(maxK);
-        $('w-range').disabled = !hasConv;
-        $('w-range').value = String(Math.round(warnT / 1000));
-        $('w-val').textContent = `${Math.round(warnT / 1000)}k`;
-        $('c-range').disabled = !hasConv;
-        $('c-range').value = String(Math.round(critT / 1000));
-        $('c-val').textContent = `${Math.round(critT / 1000)}k`;
-        $('w-minus').disabled = !hasConv;
-        $('w-plus').disabled = !hasConv;
-        $('c-minus').disabled = !hasConv;
-        $('c-plus').disabled = !hasConv;
+        $('w-range').disabled = false;
+        $('w-range').value = String(Math.round(ctrl.warnTokens / 1000));
+        $('w-val').textContent = `${Math.round(ctrl.warnTokens / 1000)}k`;
+        $('c-range').disabled = false;
+        $('c-range').value = String(Math.round(ctrl.critTokens / 1000));
+        $('c-val').textContent = `${Math.round(ctrl.critTokens / 1000)}k`;
+        $('w-minus').disabled = false;
+        $('w-plus').disabled = false;
+        $('c-minus').disabled = false;
+        $('c-plus').disabled = false;
 
         $('st-peak').textContent = m.available ? fmtK(m.max_context_tokens || 0) : '-';
         $('st-turns').textContent = `用户输入 ${m.user_turns ?? 0} 轮 · 响应 ${m.planner_responses ?? 0} 次`;
@@ -707,57 +873,137 @@
         }
       }
 
-      $('conv-select').addEventListener('change', e => {
-        void flushPendingSettings(false);
-        pinnedConv = e.target.value || '';
+      $('conv-select').addEventListener('change', async e => {
+        const nextPinned = e.target.value || '';
+        await flushPendingSettings(false);
+        pinnedConv = nextPinned;
+        editScope = 'auto';
         optimisticUntilMs = 0;
         void tick(true);
       });
       $('refresh-btn').addEventListener('click', () => { optimisticUntilMs = 0; void tick(true); });
       document.addEventListener('visibilitychange', () => { if (!document.hidden) void tick(true); else scheduleNext(); });
 
+      $('scope-toggle').addEventListener('click', () => {
+        if (!lastData) return;
+        if (!lastData.conversation_id) {
+          flashHint('新对话直接修改全局默认');
+          return;
+        }
+        void flushPendingSettings(true);
+        editScope = getEffectiveScope(lastData) === 'global' ? 'conversation' : 'global';
+        render(lastData);
+        flashHint(editScope === 'global' ? '已切至全局默认' : '已切回本窗配置');
+      });
+
       $('tg-auto').addEventListener('click', () => {
-        if (!lastData?.conversation_id) return;
-        const curOn = Boolean(lastData?.conversation_prefs?.auto_handoff);
-        const nextOn = !curOn;
+        if (!lastData) return;
+        const { autoOn } = readControlsView(lastData);
+        const nextOn = !autoOn;
         queueSettingsPatch({ auto_handoff: nextOn, archive_old: nextOn }, 0);
       });
       $('tg-review').addEventListener('click', () => {
-        if (!lastData?.conversation_id) return;
-        const p = lastData?.conversation_prefs || {};
-        const curRev = typeof p.auto_diff_review === 'boolean'
-          ? p.auto_diff_review
-          : (lastData?.effective_auto_diff_review !== undefined
-            ? Boolean(lastData.effective_auto_diff_review)
-            : ((lastData?.diff_review?.mode || 'auto') === 'auto'));
-        queueSettingsPatch({ auto_diff_review: !curRev }, 0);
+        if (!lastData) return;
+        const { reviewOn } = readControlsView(lastData);
+        queueSettingsPatch({ auto_diff_review: !reviewOn }, 0);
       });
-      $('btn-manual-handoff').addEventListener('click', async () => {
-        const txt = lastData?.commands?.handoff_prompt || '';
-        if (!txt) return;
-        try { await navigator.clipboard.writeText(txt); $('save-hint').textContent = '已复制换窗指令'; } catch {}
+
+      async function triggerPanelSubmit(txt, label) {
+        if (!txt || panelSubmitting) return;
+        panelSubmitting = true;
+        $('btn-manual-handoff').disabled = true;
+        $('btn-manual-review').disabled = true;
+        try {
+          let fallbackCopy = false;
+          try {
+            const out = await fetchJson('/api/submit-chat', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ conversationId: lastData?.conversation_id || '', text: txt })
+            });
+            if (out?.submitted === true) {
+              flashHint(`已自动发送${label}`);
+              return;
+            }
+            if (out?.reason === 'busy') {
+              flashHint('正在发送中，请稍候…');
+              return;
+            }
+            if (out?.filled === true) {
+              flashHint(`已填入${label}，请按回车发送`);
+              return;
+            }
+            fallbackCopy = true;
+          } catch {
+            fallbackCopy = true;
+          }
+          if (fallbackCopy) {
+            try {
+              await navigator.clipboard.writeText(txt);
+              flashHint(`已复制${label}，请粘贴发送`);
+            } catch {
+              flashHint(`${label}触发失败`);
+            }
+          }
+        } finally {
+          panelSubmitting = false;
+          $('btn-manual-handoff').disabled = false;
+          $('btn-manual-review').disabled = false;
+        }
+      }
+
+      $('btn-manual-handoff').addEventListener('click', () => {
+        void triggerPanelSubmit(lastData?.commands?.handoff_prompt || '', '换窗指令');
       });
-      $('btn-manual-review').addEventListener('click', async () => {
-        const txt = lastData?.commands?.review_prompt || '';
-        if (!txt) return;
-        try { await navigator.clipboard.writeText(txt); $('save-hint').textContent = '已复制审核指令'; } catch {}
+      $('btn-manual-review').addEventListener('click', () => {
+        void triggerPanelSubmit(lastData?.commands?.review_prompt || '', '审核指令');
       });
 
       const panelMaxK = () => Math.min(2000, Math.max(1000, Number($('c-range').max || 1000)));
-      const adjustWarn = deltaK => {
-        const nextK = Math.max(40, Math.min(panelMaxK() - 20, Number($('w-range').value || 300) + deltaK));
+      const applyPanelWarnK = rawK => {
+        if (!lastData) return;
+        const ctrl = readControlsView(lastData);
+        const curWarnK = Math.round(ctrl.warnTokens / 1000);
+        const curCritK = Math.round(ctrl.critTokens / 1000);
+        const maxW = Math.min(1980, Math.max(40, curCritK - 20));
+        const nextK = Math.max(40, Math.min(maxW, Math.round(Number(rawK) / 20) * 20));
+        if (nextK === curWarnK) {
+          $('w-range').value = String(curWarnK);
+          $('w-val').textContent = `${curWarnK}k`;
+          return;
+        }
         queueSettingsPatch({ warn_tokens: nextK * 1000 }, 200);
       };
-      const adjustCrit = deltaK => {
-        const nextK = Math.max(80, Math.min(panelMaxK(), Number($('c-range').value || 420) + deltaK));
+      const applyPanelCritK = (rawK, maxLimit = panelMaxK()) => {
+        if (!lastData) return;
+        const ctrl = readControlsView(lastData);
+        const curWarnK = Math.round(ctrl.warnTokens / 1000);
+        const curCritK = Math.round(ctrl.critTokens / 1000);
+        const minC = Math.max(60, curWarnK + 20);
+        const nextK = Math.max(minC, Math.min(maxLimit, Math.round(Number(rawK) / 20) * 20));
+        if (nextK === curCritK) {
+          $('c-range').value = String(curCritK);
+          $('c-val').textContent = `${curCritK}k`;
+          return;
+        }
         queueSettingsPatch({ critical_tokens: nextK * 1000 }, 200);
+      };
+      const adjustWarn = deltaK => {
+        if (!lastData) return;
+        const curWarnK = Math.round(readControlsView(lastData).warnTokens / 1000);
+        applyPanelWarnK(curWarnK + deltaK);
+      };
+      const adjustCrit = deltaK => {
+        if (!lastData) return;
+        const curCritK = Math.round(readControlsView(lastData).critTokens / 1000);
+        applyPanelCritK(curCritK + deltaK, 2000);
       };
       $('w-minus').addEventListener('click', () => adjustWarn(-20));
       $('w-plus').addEventListener('click', () => adjustWarn(20));
       $('c-minus').addEventListener('click', () => adjustCrit(-20));
       $('c-plus').addEventListener('click', () => adjustCrit(20));
-      $('w-range').addEventListener('input', e => { queueSettingsPatch({ warn_tokens: Number(e.target.value) * 1000 }, 200); });
-      $('c-range').addEventListener('input', e => { queueSettingsPatch({ critical_tokens: Number(e.target.value) * 1000 }, 200); });
+      $('w-range').addEventListener('input', e => applyPanelWarnK(Number(e.target.value)));
+      $('c-range').addEventListener('input', e => applyPanelCritK(Number(e.target.value)));
 
       const bindCopy = (btnId, textId) => {
         $(btnId).addEventListener('click', async () => {

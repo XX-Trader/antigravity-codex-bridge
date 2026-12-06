@@ -57,20 +57,22 @@ function persistContextGuardState(file, state, nowMs = Date.now()) {
 
 function getConversationHandoffPrefs(stateFile, convId) {
   if (!stateFile || !convId) {
-    return { has_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+    return { has_override: false, auto_handoff_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
   }
   const state = loadContextGuardState(stateFile);
   const pref = state.conversation_prefs?.[convId];
   if (!pref || typeof pref !== 'object') {
-    return { has_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+    return { has_override: false, auto_handoff_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
   }
-  const autoHandoff = Boolean(pref.auto_handoff);
+  const hasAutoOverride = typeof pref.auto_handoff === 'boolean';
+  const autoHandoff = hasAutoOverride ? pref.auto_handoff : false;
   const archiveOld = autoHandoff;
   const autoDiffReview = typeof pref.auto_diff_review === 'boolean' ? pref.auto_diff_review : null;
   const warnTokens = Number.isSafeInteger(pref.warn_tokens) && pref.warn_tokens >= 20000 ? pref.warn_tokens : null;
   const critTokens = Number.isSafeInteger(pref.critical_tokens) && pref.critical_tokens >= 40000 ? pref.critical_tokens : null;
   return {
     has_override: true,
+    auto_handoff_override: hasAutoOverride,
     auto_handoff: autoHandoff,
     archive_old: archiveOld,
     auto_diff_review: autoDiffReview,
@@ -94,14 +96,17 @@ function resolveEffectiveContextConfig(baseCfg, stateFile, convId) {
 
 function setConversationHandoffPrefs(stateFile, convId, prefs = {}, nowMs = Date.now()) {
   if (!stateFile || !convId) {
-    return { has_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+    return { has_override: false, auto_handoff_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
   }
-  let out = { has_override: true, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+  let out = { has_override: true, auto_handoff_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
   withGuardLock(stateFile, () => {
     const state = loadContextGuardState(stateFile);
-    const prev = state.conversation_prefs?.[convId] || { auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
-    const nextAuto = prefs.auto_handoff !== undefined ? Boolean(prefs.auto_handoff) : Boolean(prev.auto_handoff);
-    const nextArchive = nextAuto;
+    const prev = state.conversation_prefs?.[convId] || {};
+    let nextAuto = typeof prev.auto_handoff === 'boolean' ? prev.auto_handoff : null;
+    if (prefs.auto_handoff !== undefined) {
+      nextAuto = prefs.auto_handoff === null ? null : Boolean(prefs.auto_handoff);
+    }
+    const nextArchive = nextAuto === null ? null : nextAuto;
     let nextAutoDiffReview = typeof prev.auto_diff_review === 'boolean' ? prev.auto_diff_review : null;
     if (prefs.auto_diff_review !== undefined) {
       nextAutoDiffReview = prefs.auto_diff_review === null ? null : Boolean(prefs.auto_diff_review);
@@ -126,14 +131,13 @@ function setConversationHandoffPrefs(stateFile, convId, prefs = {}, nowMs = Date
       nextCrit = Math.min(2000000, nextWarn + 20000);
     }
     state.conversation_prefs[convId] = {
-      auto_handoff: nextAuto,
-      archive_old: nextArchive,
+      ...(nextAuto !== null ? { auto_handoff: nextAuto, archive_old: nextArchive } : {}),
       ...(nextAutoDiffReview !== null ? { auto_diff_review: nextAutoDiffReview } : {}),
       ...(nextWarn !== null ? { warn_tokens: nextWarn } : {}),
       ...(nextCrit !== null ? { critical_tokens: nextCrit } : {}),
       updated_at: new Date(nowMs).toISOString()
     };
-    if (nextAuto) {
+    if (nextAuto === true) {
       delete state.snoozed_conversations[convId];
       if (state.conversations[convId]) {
         state.conversations[convId].stop_auto_handoff_count = 0;
@@ -142,8 +146,9 @@ function setConversationHandoffPrefs(stateFile, convId, prefs = {}, nowMs = Date
     persistContextGuardState(stateFile, state, nowMs);
     out = {
       has_override: true,
-      auto_handoff: nextAuto,
-      archive_old: nextArchive,
+      auto_handoff_override: nextAuto !== null,
+      auto_handoff: Boolean(nextAuto),
+      archive_old: Boolean(nextArchive),
       auto_diff_review: nextAutoDiffReview,
       warn_tokens: nextWarn,
       critical_tokens: nextCrit
@@ -156,11 +161,11 @@ function inheritConversationHandoffPrefs(stateFile, fromConvId, toConvId, nowMs 
   if (!stateFile || !fromConvId || !toConvId || fromConvId === toConvId) return null;
   const src = getConversationHandoffPrefs(stateFile, fromConvId);
   if (!src.has_override) return null;
-  const hasNonDefault = Boolean(src.auto_handoff || src.auto_diff_review !== null || src.warn_tokens !== null || src.critical_tokens !== null);
+  const hasExplicitAuto = Boolean(src.auto_handoff_override);
+  const hasNonDefault = Boolean(hasExplicitAuto || src.auto_diff_review !== null || src.warn_tokens !== null || src.critical_tokens !== null);
   if (!hasNonDefault) return null;
   return setConversationHandoffPrefs(stateFile, toConvId, {
-    auto_handoff: src.auto_handoff,
-    archive_old: src.auto_handoff,
+    ...(hasExplicitAuto ? { auto_handoff: src.auto_handoff, archive_old: src.auto_handoff } : {}),
     ...(src.auto_diff_review !== null ? { auto_diff_review: src.auto_diff_review } : {}),
     ...(src.warn_tokens !== null ? { warn_tokens: src.warn_tokens } : {}),
     ...(src.critical_tokens !== null ? { critical_tokens: src.critical_tokens } : {})
@@ -408,9 +413,12 @@ function evaluateContextStopAutoHandoff(payload, scopes, projectPolicy, options 
     return {};
   }
 
-  // Per-conversation setting takes precedence; defaults to OFF unless enabled per-conversation or globally.
-  const convPref = stateFile && convId ? getConversationHandoffPrefs(stateFile, convId) : { has_override: false, auto_handoff: false, archive_old: false };
-  const autoEnabled = convPref.has_override ? convPref.auto_handoff : (cfg.stop_auto_handoff === true);
+  // Per-conversation setting takes precedence; falls back to global stop_auto_handoff unless explicitly overridden.
+  const convPref = stateFile && convId
+    ? getConversationHandoffPrefs(stateFile, convId)
+    : { has_override: false, auto_handoff_override: false, auto_handoff: false, archive_old: false };
+  const hasExplicitAutoOverride = Boolean(convPref.auto_handoff_override);
+  const autoEnabled = hasExplicitAutoOverride ? convPref.auto_handoff : (cfg.stop_auto_handoff === true);
   if (!autoEnabled) {
     return {};
   }
@@ -433,8 +441,8 @@ function evaluateContextStopAutoHandoff(payload, scopes, projectPolicy, options 
     return {};
   }
 
-  // Respect legacy per-conversation snooze when using global stop_auto_handoff=true without per-conv pref.
-  if (!convPref.has_override && stateFile && convId && isConversationAutoHandoffSnoozed(stateFile, convId)) {
+  // Respect legacy per-conversation snooze when using global stop_auto_handoff=true without explicit per-conv auto_handoff pref.
+  if (!hasExplicitAutoOverride && stateFile && convId && isConversationAutoHandoffSnoozed(stateFile, convId)) {
     return {};
   }
 
@@ -446,7 +454,7 @@ function evaluateContextStopAutoHandoff(payload, scopes, projectPolicy, options 
   if (level !== 'red') return {};
 
   // When only globally enabled (not explicitly opted-in for this conversation), avoid interrupting direct user questions.
-  if (!convPref.has_override) {
+  if (!hasExplicitAutoOverride) {
     const turn = readLastTurnFromTranscript(transcriptPath, options.maxTailBytes);
     if (turn?.content && isWaitingForUserOrQuestion(turn.content)) {
       return {};

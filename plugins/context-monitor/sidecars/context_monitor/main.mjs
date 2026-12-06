@@ -68,16 +68,26 @@ async function handleUpdateSettings(data = {}) {
   return updateContextSettingsAsync(data || {}, { env: process.env });
 }
 
+let cdpBridge = null;
+
+async function handleSubmitChat(data = {}) {
+  if (!cdpBridge || typeof cdpBridge.submitChat !== 'function') {
+    return { ok: false, submitted: false, reason: 'cdp_disabled' };
+  }
+  return cdpBridge.submitChat(data || {});
+}
+
 app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
 app.api('/api/context', (data = {}) => handleGetContext(data), 'GET');
 app.api('/api/history', (data = {}) => handleGetHistory(data), 'GET');
 app.api('/api/settings', (data = {}) => handleUpdateSettings(data), 'POST');
+app.api('/api/submit-chat', (data = {}) => handleSubmitChat(data), 'POST');
 
 app.run();
 
 const isTestEnv = String(process.env?.ANTIGRAVITY_LS_ADDRESS || '').trim() === 'test.invalid';
 if (!isTestEnv) {
-  const cdpBridge = createCdpOverlayBridge({
+  cdpBridge = createCdpOverlayBridge({
     getContext: handleGetContext,
     getHistory: handleGetHistory,
     updateSettings: handleUpdateSettings

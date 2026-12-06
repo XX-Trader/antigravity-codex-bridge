@@ -15,7 +15,11 @@
 
   function readWindowPrefs(data) {
     const p = data?.conversation_prefs || {};
-    const autoOn = Boolean(p.auto_handoff);
+    const autoOn = p.auto_handoff_override
+      ? Boolean(p.auto_handoff)
+      : (data?.effective_auto_handoff !== undefined
+        ? Boolean(data.effective_auto_handoff)
+        : Boolean(data?.config?.stop_auto_handoff === true));
     const reviewOn = typeof p.auto_diff_review === 'boolean'
       ? p.auto_diff_review
       : (data?.effective_auto_diff_review !== undefined
@@ -24,9 +28,24 @@
     return { autoOn, reviewOn };
   }
 
-  function sliderMaxK(inst = activePortalInst) {
-    const critK = Math.round((inst?.data?.config?.critical_tokens || 420000) / 1000);
-    return Math.max(1000, Math.ceil(critK / 100) * 100);
+  function readGlobalDefaults(data) {
+    const g = data?.global_defaults || {};
+    const c = data?.config || {};
+    const autoOn = typeof g.auto_handoff === 'boolean'
+      ? g.auto_handoff
+      : Boolean(c.stop_auto_handoff === true);
+    const reviewOn = typeof g.auto_diff_review === 'boolean'
+      ? g.auto_diff_review
+      : ((data?.diff_review?.mode || 'auto') === 'auto');
+    const warnTokens = Number.isFinite(g.warn_tokens) ? g.warn_tokens : (c.warn_tokens || 300000);
+    const critTokens = Number.isFinite(g.critical_tokens) ? g.critical_tokens : (c.critical_tokens || 420000);
+    return { autoOn, reviewOn, warnTokens, critTokens };
+  }
+
+  function sliderMaxK(inst = activePortalInst, critOverride = null) {
+    const critVal = Number.isFinite(critOverride) ? critOverride : (inst?.data?.config?.critical_tokens || 420000);
+    const critK = Math.round(critVal / 1000);
+    return Math.min(2000, Math.max(1000, Math.ceil(critK / 100) * 100));
   }
 
   function fmtTimeShort(iso) {
