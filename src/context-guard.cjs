@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { DEFAULT_CONTEXT_GUARD } = require('./param-catalog.cjs');
 const { saveAtomic } = require('./routing-policy.cjs');
-const { withGuardLock } = require('./agy-guard.cjs');
+const { defaultGuardStatePath, loadGuardState, withGuardLock } = require('./agy-guard.cjs');
+const { hasActiveCodexTaskForConversation, readLastTurnFromTranscript, isWaitingForUserOrQuestion } = require('./stop-guard.cjs');
 
 const WRITE_TOOL_RE = /(?:^|[_/.:-])(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|apply_patch)$/i;
 const DOC_EXT_RE = /\.(?:md|markdown|txt|rst)$/i;
@@ -18,7 +19,7 @@ function defaultContextGuardStatePath(policyPath, scope) {
 }
 
 function loadContextGuardState(file) {
-  if (!file || !fs.existsSync(file)) return { schema: 1, conversations: {}, updated_at: null };
+  if (!file || !fs.existsSync(file)) return { schema: 1, conversations: {}, snoozed_conversations: {}, conversation_prefs: {}, updated_at: null };
   try {
     const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!doc || typeof doc !== 'object') throw new Error('invalid');
@@ -27,21 +28,166 @@ function loadContextGuardState(file) {
       conversations: doc.conversations && typeof doc.conversations === 'object' && !Array.isArray(doc.conversations)
         ? doc.conversations
         : {},
+      snoozed_conversations: doc.snoozed_conversations && typeof doc.snoozed_conversations === 'object' && !Array.isArray(doc.snoozed_conversations)
+        ? doc.snoozed_conversations
+        : {},
+      conversation_prefs: doc.conversation_prefs && typeof doc.conversation_prefs === 'object' && !Array.isArray(doc.conversation_prefs)
+        ? doc.conversation_prefs
+        : {},
       updated_at: typeof doc.updated_at === 'string' ? doc.updated_at : null
     };
   } catch {
-    return { schema: 1, conversations: {}, updated_at: null };
+    return { schema: 1, conversations: {}, snoozed_conversations: {}, conversation_prefs: {}, updated_at: null };
   }
 }
 
 function persistContextGuardState(file, state, nowMs = Date.now()) {
   if (!file) return;
   const entries = Object.entries(state.conversations || {}).slice(-MAX_CONVERSATION_STATES);
+  const snoozedEntries = Object.entries(state.snoozed_conversations || {}).slice(-MAX_CONVERSATION_STATES);
+  const prefEntries = Object.entries(state.conversation_prefs || {}).slice(-MAX_CONVERSATION_STATES);
   saveAtomic(file, {
     schema: 1,
     conversations: Object.fromEntries(entries),
+    snoozed_conversations: Object.fromEntries(snoozedEntries),
+    conversation_prefs: Object.fromEntries(prefEntries),
     updated_at: new Date(nowMs).toISOString()
   });
+}
+
+function getConversationHandoffPrefs(stateFile, convId) {
+  if (!stateFile || !convId) {
+    return { has_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+  }
+  const state = loadContextGuardState(stateFile);
+  const pref = state.conversation_prefs?.[convId];
+  if (!pref || typeof pref !== 'object') {
+    return { has_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+  }
+  const autoHandoff = Boolean(pref.auto_handoff);
+  const archiveOld = autoHandoff;
+  const autoDiffReview = typeof pref.auto_diff_review === 'boolean' ? pref.auto_diff_review : null;
+  const warnTokens = Number.isSafeInteger(pref.warn_tokens) && pref.warn_tokens >= 20000 ? pref.warn_tokens : null;
+  const critTokens = Number.isSafeInteger(pref.critical_tokens) && pref.critical_tokens >= 40000 ? pref.critical_tokens : null;
+  return {
+    has_override: true,
+    auto_handoff: autoHandoff,
+    archive_old: archiveOld,
+    auto_diff_review: autoDiffReview,
+    warn_tokens: warnTokens,
+    critical_tokens: critTokens
+  };
+}
+
+function resolveEffectiveContextConfig(baseCfg, stateFile, convId) {
+  const cfg = { ...DEFAULT_CONTEXT_GUARD, ...(baseCfg || {}) };
+  if (!stateFile || !convId) return cfg;
+  const pref = getConversationHandoffPrefs(stateFile, convId);
+  if (!pref.has_override) return cfg;
+  if (pref.warn_tokens !== null) cfg.warn_tokens = pref.warn_tokens;
+  if (pref.critical_tokens !== null) cfg.critical_tokens = pref.critical_tokens;
+  if (cfg.critical_tokens < cfg.warn_tokens + 20000) {
+    cfg.critical_tokens = cfg.warn_tokens + 20000;
+  }
+  return cfg;
+}
+
+function setConversationHandoffPrefs(stateFile, convId, prefs = {}, nowMs = Date.now()) {
+  if (!stateFile || !convId) {
+    return { has_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+  }
+  let out = { has_override: true, auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+  withGuardLock(stateFile, () => {
+    const state = loadContextGuardState(stateFile);
+    const prev = state.conversation_prefs?.[convId] || { auto_handoff: false, archive_old: false, auto_diff_review: null, warn_tokens: null, critical_tokens: null };
+    const nextAuto = prefs.auto_handoff !== undefined ? Boolean(prefs.auto_handoff) : Boolean(prev.auto_handoff);
+    const nextArchive = nextAuto;
+    let nextAutoDiffReview = typeof prev.auto_diff_review === 'boolean' ? prev.auto_diff_review : null;
+    if (prefs.auto_diff_review !== undefined) {
+      nextAutoDiffReview = prefs.auto_diff_review === null ? null : Boolean(prefs.auto_diff_review);
+    }
+    let nextWarn = Number.isSafeInteger(prev.warn_tokens) ? prev.warn_tokens : null;
+    let nextCrit = Number.isSafeInteger(prev.critical_tokens) ? prev.critical_tokens : null;
+    if (prefs.warn_tokens !== undefined) {
+      if (prefs.warn_tokens === null) nextWarn = null;
+      else {
+        const w = Math.round(Number(prefs.warn_tokens) / 1000) * 1000;
+        if (Number.isFinite(w) && w >= 40000 && w <= 1500000) nextWarn = w;
+      }
+    }
+    if (prefs.critical_tokens !== undefined) {
+      if (prefs.critical_tokens === null) nextCrit = null;
+      else {
+        const c = Math.round(Number(prefs.critical_tokens) / 1000) * 1000;
+        if (Number.isFinite(c) && c >= 60000 && c <= 2000000) nextCrit = c;
+      }
+    }
+    if (nextWarn !== null && nextCrit !== null && nextCrit < nextWarn + 20000) {
+      nextCrit = Math.min(2000000, nextWarn + 20000);
+    }
+    state.conversation_prefs[convId] = {
+      auto_handoff: nextAuto,
+      archive_old: nextArchive,
+      ...(nextAutoDiffReview !== null ? { auto_diff_review: nextAutoDiffReview } : {}),
+      ...(nextWarn !== null ? { warn_tokens: nextWarn } : {}),
+      ...(nextCrit !== null ? { critical_tokens: nextCrit } : {}),
+      updated_at: new Date(nowMs).toISOString()
+    };
+    if (nextAuto) {
+      delete state.snoozed_conversations[convId];
+      if (state.conversations[convId]) {
+        state.conversations[convId].stop_auto_handoff_count = 0;
+      }
+    }
+    persistContextGuardState(stateFile, state, nowMs);
+    out = {
+      has_override: true,
+      auto_handoff: nextAuto,
+      archive_old: nextArchive,
+      auto_diff_review: nextAutoDiffReview,
+      warn_tokens: nextWarn,
+      critical_tokens: nextCrit
+    };
+  });
+  return out;
+}
+
+function inheritConversationHandoffPrefs(stateFile, fromConvId, toConvId, nowMs = Date.now()) {
+  if (!stateFile || !fromConvId || !toConvId || fromConvId === toConvId) return null;
+  const src = getConversationHandoffPrefs(stateFile, fromConvId);
+  if (!src.has_override) return null;
+  const hasNonDefault = Boolean(src.auto_handoff || src.auto_diff_review !== null || src.warn_tokens !== null || src.critical_tokens !== null);
+  if (!hasNonDefault) return null;
+  return setConversationHandoffPrefs(stateFile, toConvId, {
+    auto_handoff: src.auto_handoff,
+    archive_old: src.auto_handoff,
+    ...(src.auto_diff_review !== null ? { auto_diff_review: src.auto_diff_review } : {}),
+    ...(src.warn_tokens !== null ? { warn_tokens: src.warn_tokens } : {}),
+    ...(src.critical_tokens !== null ? { critical_tokens: src.critical_tokens } : {})
+  }, nowMs);
+}
+
+function setConversationAutoHandoffSnooze(stateFile, convId, snoozed, nowMs = Date.now()) {
+  if (!stateFile || !convId) return false;
+  withGuardLock(stateFile, () => {
+    const state = loadContextGuardState(stateFile);
+    if (snoozed) {
+      state.snoozed_conversations[convId] = {
+        snoozed: true,
+        updated_at: new Date(nowMs).toISOString()
+      };
+    } else {
+      delete state.snoozed_conversations[convId];
+    }
+    persistContextGuardState(stateFile, state, nowMs);
+  });
+  return Boolean(snoozed);
+}
+
+function isConversationAutoHandoffSnoozed(stateFile, convId) {
+  if (!stateFile || !convId) return false;
+  const state = loadContextGuardState(stateFile);
+  return Boolean(state.snoozed_conversations?.[convId]?.snoozed);
 }
 
 function inspectConversationContext(transcriptPath, options = {}) {
@@ -159,7 +305,9 @@ function formatContextNotice(level, metrics, reasons) {
 }
 
 function evaluateContextGuard(payload, scope, projectPolicy, options = {}) {
-  const cfg = { ...DEFAULT_CONTEXT_GUARD, ...(projectPolicy?.context_guard || {}) };
+  const convId = payload?.conversationId || options.conversationId || '';
+  const stateFile = options.contextGuardStateFile || defaultContextGuardStatePath(options.policyPath, scope);
+  const cfg = resolveEffectiveContextConfig(projectPolicy?.context_guard, stateFile, convId);
   if (cfg.enabled === false || cfg.mode === 'off') {
     return { level: 'green', should_notify: false, notice: null, metrics: { available: false, reason: 'disabled' } };
   }
@@ -170,8 +318,6 @@ function evaluateContextGuard(payload, scope, projectPolicy, options = {}) {
   }
 
   const { level, reasons } = classifyContextLevel(metrics, cfg);
-  const convId = payload?.conversationId || options.conversationId || '';
-  const stateFile = options.contextGuardStateFile || defaultContextGuardStatePath(options.policyPath, scope);
   const nowMs = options.nowMs ?? Date.now();
 
   let shouldNotify = false;
@@ -183,6 +329,7 @@ function evaluateContextGuard(payload, scope, projectPolicy, options = {}) {
       const curRank = LEVEL_RANK[level] ?? 0;
       shouldNotify = curRank > prevNotifiedRank && curRank > 0;
       state.conversations[convId] = {
+        ...(prev || {}),
         level,
         last_notified_level: shouldNotify ? level : (prev?.last_notified_level || 'green'),
         latest_context_tokens: metrics.latest_context_tokens,
@@ -207,7 +354,9 @@ function extractWriteTargetPath(args = {}) {
 }
 
 function checkContextStrictWriteBlock(payload, scope, projectPolicy, options = {}) {
-  const cfg = { ...DEFAULT_CONTEXT_GUARD, ...(projectPolicy?.context_guard || {}) };
+  const convId = payload?.conversationId || options.conversationId || '';
+  const stateFile = options.contextGuardStateFile || defaultContextGuardStatePath(options.policyPath, scope);
+  const cfg = resolveEffectiveContextConfig(projectPolicy?.context_guard, stateFile, convId);
   if (cfg.enabled === false || cfg.mode !== 'strict') return { blocked: false };
 
   const name = payload?.toolCall?.name || '';
@@ -216,8 +365,6 @@ function checkContextStrictWriteBlock(payload, scope, projectPolicy, options = {
   const targetPath = extractWriteTargetPath(payload?.toolCall?.args || {});
   if (targetPath && DOC_EXT_RE.test(targetPath)) return { blocked: false };
 
-  const convId = payload?.conversationId || options.conversationId || '';
-  const stateFile = options.contextGuardStateFile || defaultContextGuardStatePath(options.policyPath, scope);
   let level = 'green';
   let detail = '';
 
@@ -242,18 +389,115 @@ function checkContextStrictWriteBlock(payload, scope, projectPolicy, options = {
 
   if (level !== 'red') return { blocked: false };
 
+  const modeScript = path.resolve(__dirname, '..', 'scripts', 'Mode.ps1').replace(/\\/g, '/');
   return {
     blocked: true,
     kind: 'context_red',
-    reason: `[AGY_CONTEXT_RED] 当前主窗口上下文已达红灯阈值（${detail || '高退化区'}），strict 模式已暂停直接修改源码。请先运行 pwsh -NoProfile -File scripts/Mode.ps1 handoff 换入干净新窗（自动继承模型并归档旧窗），或将编码实施交由 codex_run 执行。`
+    reason: `[AGY_CONTEXT_RED] 当前主窗口上下文已达红灯阈值（${detail || '高退化区'}），strict 模式已暂停直接修改源码。请先运行 pwsh -NoProfile -File "${modeScript}" handoff 换入干净新窗（自动继承模型并归档旧窗），或将编码实施交由 codex_run 执行。`
+  };
+}
+
+function evaluateContextStopAutoHandoff(payload, scopes, projectPolicy, options = {}) {
+  const convId = payload?.conversationId || options.conversationId || '';
+  const nowMs = options.nowMs ?? Date.now();
+  const scopeList = Array.isArray(scopes) ? scopes : (scopes ? [scopes] : []);
+  const primaryScope = scopeList[0] || null;
+  const stateFile = options.contextGuardStateFile || defaultContextGuardStatePath(options.policyPath, primaryScope);
+  const cfg = resolveEffectiveContextConfig(projectPolicy?.context_guard, stateFile, convId);
+  if (cfg.enabled === false || cfg.mode === 'off') {
+    return {};
+  }
+
+  // Per-conversation setting takes precedence; defaults to OFF unless enabled per-conversation or globally.
+  const convPref = stateFile && convId ? getConversationHandoffPrefs(stateFile, convId) : { has_override: false, auto_handoff: false, archive_old: false };
+  const autoEnabled = convPref.has_override ? convPref.auto_handoff : (cfg.stop_auto_handoff === true);
+  if (!autoEnabled) {
+    return {};
+  }
+
+  const terminationReason = String(payload?.terminationReason || '');
+  if (terminationReason && terminationReason !== 'NO_TOOL_CALL') return {};
+  if (typeof payload?.error === 'string' && payload.error.trim()) return {};
+  if (payload?.continuationActive === true) return {};
+  if (payload?.fullyIdle === false) return {};
+
+  // Never override an active AGY loop guard halt.
+  const agyGuardFile = options.guardStateFile || defaultGuardStatePath(options.policyPath, primaryScope);
+  if (agyGuardFile && convId) {
+    const agyState = loadGuardState(agyGuardFile);
+    if (agyState.conversations?.[convId]?.tripped) return {};
+  }
+
+  // Never trigger auto-handoff while this conversation has active Codex background work.
+  if (convId && hasActiveCodexTaskForConversation(scopeList, convId, nowMs)) {
+    return {};
+  }
+
+  // Respect legacy per-conversation snooze when using global stop_auto_handoff=true without per-conv pref.
+  if (!convPref.has_override && stateFile && convId && isConversationAutoHandoffSnoozed(stateFile, convId)) {
+    return {};
+  }
+
+  const transcriptPath = payload?.transcriptPath || options.transcriptPath;
+  const metrics = inspectConversationContext(transcriptPath, options);
+  if (!metrics.available) return {};
+
+  const { level, reasons } = classifyContextLevel(metrics, cfg);
+  if (level !== 'red') return {};
+
+  // When only globally enabled (not explicitly opted-in for this conversation), avoid interrupting direct user questions.
+  if (!convPref.has_override) {
+    const turn = readLastTurnFromTranscript(transcriptPath, options.maxTailBytes);
+    if (turn?.content && isWaitingForUserOrQuestion(turn.content)) {
+      return {};
+    }
+  }
+
+  // Pull back at most once per conversation in a red-light cycle to avoid loops.
+  if (stateFile && convId) {
+    let allowed = true;
+    withGuardLock(stateFile, () => {
+      const state = loadContextGuardState(stateFile);
+      const prev = state.conversations[convId] || {};
+      if ((prev.stop_auto_handoff_count || 0) >= 1) {
+        allowed = false;
+        return;
+      }
+      state.conversations[convId] = {
+        ...prev,
+        level,
+        latest_context_tokens: metrics.latest_context_tokens,
+        max_context_tokens: metrics.max_context_tokens,
+        stop_auto_handoff_count: (prev.stop_auto_handoff_count || 0) + 1,
+        stop_auto_handoff_at: new Date(nowMs).toISOString(),
+        updated_at: new Date(nowMs).toISOString()
+      };
+      persistContextGuardState(stateFile, state, nowMs);
+    });
+    if (!allowed) return {};
+  }
+
+  const reasonText = reasons.join('，') || `${Math.round((metrics.latest_context_tokens || 0) / 1000)}k tokens`;
+  const archiveNote = '（换窗后将自动归档隐藏旧窗）';
+  const modeScript = path.resolve(__dirname, '..', 'scripts', 'Mode.ps1').replace(/\\/g, '/');
+  return {
+    decision: 'continue',
+    reason: `[BRIDGE_AUTO_HANDOFF] 本窗口已开启红灯自动换窗，且当前上下文已达红灯（${reasonText}）${archiveNote}。请立即将当前进展整理为包含 6 个必需章节的结构化交接单（原样保留上一棒仍有效的用户硬约束与踩坑记录，并用文字还原关键截图要点），然后运行 pwsh -NoProfile -File "${modeScript}" handoff --content-file "<交接单路径>" 自动开启清爽新窗。`
   };
 }
 
 module.exports = {
   defaultContextGuardStatePath,
   loadContextGuardState,
+  getConversationHandoffPrefs,
+  resolveEffectiveContextConfig,
+  setConversationHandoffPrefs,
+  inheritConversationHandoffPrefs,
+  setConversationAutoHandoffSnooze,
+  isConversationAutoHandoffSnoozed,
   inspectConversationContext,
   classifyContextLevel,
   evaluateContextGuard,
-  checkContextStrictWriteBlock
+  checkContextStrictWriteBlock,
+  evaluateContextStopAutoHandoff
 };

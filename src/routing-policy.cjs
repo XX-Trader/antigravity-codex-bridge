@@ -43,6 +43,7 @@ const TERMINAL_STATUSES = new Set([
 const REVIEW_GATES = new Set(['off', 'advisory', 'strict']);
 const CONTEXT_GUARD_MODES = new Set(['off', 'advisory', 'strict']);
 const HANDOFF_TITLE_STYLES = new Set(['hash', 'parens']);
+const HANDOFF_DATE_FOLDERS = new Set(['day', 'month']);
 const DIFF_REVIEW_MODES = new Set(['off', 'advisory', 'auto']);
 const DIFF_REVIEWER_PREFS = new Set(['auto', 'codex', 'subagent', 'pool']);
 
@@ -296,6 +297,7 @@ function parsePolicy(raw) {
         bucket_7d: typeof cfg.bucket_7d === 'string' && cfg.bucket_7d.trim() ? cfg.bucket_7d.trim().slice(0, 80) : null,
         default_model: typeof cfg.default_model === 'string' && cfg.default_model.trim() ? cfg.default_model.trim().slice(0, 120) : null,
         review_model: typeof cfg.review_model === 'string' && cfg.review_model.trim() ? cfg.review_model.trim().slice(0, 120) : null,
+        quant_only: cfg.quant_only === true,
         manual_snapshot: parseManualAgySnapshot(cfg.manual_snapshot),
         cooldown: parseCooldown(cfg.cooldown)
       };
@@ -391,6 +393,9 @@ function parsePolicy(raw) {
     if (raw.context_guard.checkpoint_triggers_critical !== undefined) {
       cg.checkpoint_triggers_critical = Boolean(raw.context_guard.checkpoint_triggers_critical);
     }
+    if (raw.context_guard.stop_auto_handoff !== undefined) {
+      cg.stop_auto_handoff = Boolean(raw.context_guard.stop_auto_handoff);
+    }
     policy.context_guard = cg;
   }
   if (raw.handoff && typeof raw.handoff === 'object' && !Array.isArray(raw.handoff)) {
@@ -405,6 +410,23 @@ function parsePolicy(raw) {
       hf.title_suffix_style = raw.handoff.title_suffix_style.trim().toLowerCase();
     }
     if (raw.handoff.inherit_model !== undefined) hf.inherit_model = Boolean(raw.handoff.inherit_model);
+    if (typeof raw.handoff.date_folder === 'string' && HANDOFF_DATE_FOLDERS.has(raw.handoff.date_folder.trim().toLowerCase())) {
+      hf.date_folder = raw.handoff.date_folder.trim().toLowerCase();
+    }
+    for (const [k, min, max] of [
+      ['active_retention_days', 1, 365],
+      ['active_keep_min', 1, 200],
+      ['archive_expire_days', 0, 3650],
+      ['review_retention_days', 0, 365],
+      ['review_keep_max', 0, 200]
+    ]) {
+      if (typeof raw.handoff[k] === 'number' && Number.isFinite(raw.handoff[k]) && raw.handoff[k] >= min && raw.handoff[k] <= max) {
+        hf[k] = Math.floor(raw.handoff[k]);
+      }
+    }
+    if (typeof raw.handoff.auto_maintain_interval_hours === 'number' && Number.isFinite(raw.handoff.auto_maintain_interval_hours) && raw.handoff.auto_maintain_interval_hours >= 0 && raw.handoff.auto_maintain_interval_hours <= 720) {
+      hf.auto_maintain_interval_hours = round2(raw.handoff.auto_maintain_interval_hours);
+    }
     policy.handoff = hf;
   }
   if (raw.diff_review && typeof raw.diff_review === 'object' && !Array.isArray(raw.diff_review)) {
@@ -417,6 +439,12 @@ function parsePolicy(raw) {
     }
     if (typeof raw.diff_review.min_changed_files === 'number' && Number.isFinite(raw.diff_review.min_changed_files) && raw.diff_review.min_changed_files >= 1 && raw.diff_review.min_changed_files <= 50) {
       dr.min_changed_files = Math.floor(raw.diff_review.min_changed_files);
+    }
+    if (typeof raw.diff_review.complex_min_changed_lines === 'number' && Number.isFinite(raw.diff_review.complex_min_changed_lines) && raw.diff_review.complex_min_changed_lines >= 20 && raw.diff_review.complex_min_changed_lines <= 5000) {
+      dr.complex_min_changed_lines = Math.floor(raw.diff_review.complex_min_changed_lines);
+    }
+    if (typeof raw.diff_review.complex_min_changed_files === 'number' && Number.isFinite(raw.diff_review.complex_min_changed_files) && raw.diff_review.complex_min_changed_files >= 2 && raw.diff_review.complex_min_changed_files <= 100) {
+      dr.complex_min_changed_files = Math.floor(raw.diff_review.complex_min_changed_files);
     }
     if (typeof raw.diff_review.max_pullbacks_per_diff === 'number' && Number.isFinite(raw.diff_review.max_pullbacks_per_diff) && raw.diff_review.max_pullbacks_per_diff >= 1 && raw.diff_review.max_pullbacks_per_diff <= 5) {
       dr.max_pullbacks_per_diff = Math.floor(raw.diff_review.max_pullbacks_per_diff);
@@ -1139,14 +1167,14 @@ function evaluateAgyModelPools({ agyUsage, agyExternal, projectPolicy, codexPaci
 
     const windowActive = Number.isFinite(weeklyResetsAtMs);
     const unlockHours = cfg.buffer_unlock_window_hours ?? projectPolicy?.agy_pacing?.buffer_unlock_window_hours ?? DEFAULT_AGY_PACING.buffer_unlock_window_hours;
-    const hoursUntilReset = windowActive ? round2(Math.max(0, (weeklyResetsAtMs - nowMs) / 3600000)) : null;
-    const bufferUnlocked = hoursUntilReset !== null && unlockHours > 0 && hoursUntilReset > 0 && hoursUntilReset <= unlockHours && cfg.weekly_protect_used_percent < 100;
+    const rawRemainingMs = windowActive ? Math.max(0, weeklyResetsAtMs - nowMs) : null;
+    const hoursUntilReset = windowActive ? round2(rawRemainingMs / 3600000) : null;
+    const bufferUnlocked = windowActive && unlockHours > 0 && rawRemainingMs > 0 && rawRemainingMs <= unlockHours * 3600000 && cfg.weekly_protect_used_percent < 100;
     const effectiveProtect = bufferUnlocked ? 100 : cfg.weekly_protect_used_percent;
 
     let elapsedPercent = null, targetUsedPercent = null, pacingDelta = null, band = 'uncalibrated';
     if (used7d !== null && windowActive) {
-      const remainingMs = Math.max(0, weeklyResetsAtMs - nowMs);
-      const elapsedRatio = clamp(1 - remainingMs / window7dMs, 0, 1);
+      const elapsedRatio = clamp(1 - rawRemainingMs / window7dMs, 0, 1);
       elapsedPercent = round2(elapsedRatio * 100);
       targetUsedPercent = round2(elapsedRatio * effectiveProtect);
       pacingDelta = round2(used7d - targetUsedPercent);
@@ -1178,6 +1206,51 @@ function evaluateAgyModelPools({ agyUsage, agyExternal, projectPolicy, codexPaci
         : fiveHourLimited ? 'pool_5h_protected'
           : fiveHourCaution ? 'pool_5h_caution'
             : null;
+    const usableRemaining = used7d !== null ? round2(Math.max(0, effectiveProtect - used7d)) : null;
+    const totalWindowDays = window7dMs / (24 * 3600 * 1000);
+    const dailyLinearCap = totalWindowDays > 0 ? effectiveProtect / totalWindowDays : effectiveProtect;
+    const remainingDays = windowActive
+      ? (rawRemainingMs > 0 ? Math.max(0.01, round2(rawRemainingMs / (24 * 3600 * 1000))) : 0)
+      : (used7d === 0 ? round2(totalWindowDays) : null);
+    let linearRemainingPercent = null;
+    let linearQuotaAvailable = false;
+    let linearQuotaReason = null;
+    if (stopped) {
+      linearRemainingPercent = 0;
+      linearQuotaAvailable = false;
+      linearQuotaReason = reason || 'pool_stopped';
+    } else if (used7d === null) {
+      linearRemainingPercent = null;
+      linearQuotaAvailable = false;
+      linearQuotaReason = 'pool_quota_uncalibrated';
+    } else if (usableRemaining <= 0) {
+      linearRemainingPercent = 0;
+      linearQuotaAvailable = false;
+      linearQuotaReason = 'pool_usable_quota_exhausted';
+    } else if (windowActive) {
+      if (rawRemainingMs <= 0) {
+        linearRemainingPercent = 0;
+        linearQuotaAvailable = false;
+        linearQuotaReason = 'pool_no_remaining_days';
+      } else if (used7d === 0 && targetUsedPercent === 0) {
+        // Freshly activated 0% window (elapsed === 0): consistent with untouched 0% bucket, grant 1-day linear quota.
+        linearRemainingPercent = round2(Math.min(usableRemaining, dailyLinearCap));
+        linearQuotaAvailable = linearRemainingPercent > 0;
+        linearQuotaReason = linearQuotaAvailable ? null : 'pool_usable_quota_exhausted';
+      } else {
+        linearRemainingPercent = round2(Math.max(0, Math.min(usableRemaining, targetUsedPercent - used7d)));
+        linearQuotaAvailable = linearRemainingPercent > 0;
+        linearQuotaReason = linearQuotaAvailable ? null : 'pool_linear_quota_exhausted';
+      }
+    } else if (used7d === 0) {
+      linearRemainingPercent = round2(Math.min(usableRemaining, dailyLinearCap));
+      linearQuotaAvailable = linearRemainingPercent > 0;
+      linearQuotaReason = linearQuotaAvailable ? null : 'pool_usable_quota_exhausted';
+    } else {
+      linearRemainingPercent = null;
+      linearQuotaAvailable = false;
+      linearQuotaReason = 'pool_remaining_days_unknown';
+    }
     result[name] = {
       match: token,
       source,
@@ -1189,13 +1262,17 @@ function evaluateAgyModelPools({ agyUsage, agyExternal, projectPolicy, codexPaci
       buffer_unlock_window_hours: unlockHours,
       buffer_unlocked: bufferUnlocked,
       hours_until_reset: hoursUntilReset,
+      remaining_days: remainingDays,
       buffer_percent: round2(Math.max(0, 100 - effectiveProtect)),
       weekly_used_percent: used7d,
       weekly_remaining_percent: used7d !== null ? round2(Math.max(0, 100 - used7d)) : null,
-      usable_remaining_percent: used7d !== null ? round2(Math.max(0, effectiveProtect - used7d)) : null,
+      usable_remaining_percent: usableRemaining,
       elapsed_percent: elapsedPercent,
       target_used_percent: targetUsedPercent,
       pacing_delta: pacingDelta,
+      linear_remaining_percent: linearRemainingPercent,
+      linear_quota_available: linearQuotaAvailable,
+      linear_quota_reason: linearQuotaReason,
       band,
       five_hour_used_percent: used5h,
       five_hour_caution_percent: cfg.window_5h_caution_percent,
@@ -1797,11 +1874,11 @@ function detectAgyKeyringLastWrittenMsAsync(options = {}) {
     return Promise.resolve(null);
   }
   return new Promise(resolve => {
-    let stdout = '', settled = false;
+    let stdout = '', settled = false, timer = null;
     const finish = val => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       resolve(val);
     };
     let child;
@@ -1814,7 +1891,7 @@ function detectAgyKeyringLastWrittenMsAsync(options = {}) {
       finish(null);
       return;
     }
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       try { killChildTree(child); } catch {}
       finish(null);
     }, 5000);
@@ -1865,7 +1942,7 @@ function runExternalAgyProbeAsync(command, options = {}) {
   if (logFilePath) { try { fs.unlinkSync(logFilePath); } catch {} }
 
   return new Promise(resolve => {
-    let stdout = '', stderr = '', settled = false, interceptAbortTimer = null;
+    let stdout = '', stderr = '', settled = false, timer = null, interceptPoll = null, interceptAbortTimer = null;
     const spawnedAtMs = Date.now();
     const cleanupFiles = () => {
       if (markerPath) { try { fs.unlinkSync(markerPath); } catch {} }
@@ -1874,8 +1951,8 @@ function runExternalAgyProbeAsync(command, options = {}) {
     const finish = result => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      clearInterval(interceptPoll);
+      if (timer) clearTimeout(timer);
+      if (interceptPoll) clearInterval(interceptPoll);
       if (interceptAbortTimer) clearTimeout(interceptAbortTimer);
       const logDiag = logFilePath ? inspectAgyCliLog(logFilePath) : null;
       cleanupFiles();
@@ -1910,7 +1987,7 @@ function runExternalAgyProbeAsync(command, options = {}) {
       finish({ available: false, failure_kind: 'probe_error', error: error.message });
       return;
     }
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       killChildTree(child);
       finish({ available: false, error: `AGY quota probe timed out after ${timeout}ms` });
     }, timeout);
@@ -1919,7 +1996,7 @@ function runExternalAgyProbeAsync(command, options = {}) {
     // Our `no-browser-bin/rundll32.cmd` blocks the browser popup and writes `markerPath`;
     // wait `graceMs` (25s if slow >10s refresh is in flight so `keyringAuth` finishes writing back the new token,
     // 600ms if keyring failed immediately due to missing/revoked credentials).
-    const interceptPoll = (!options.allowBrowser && markerPath) ? setInterval(() => {
+    interceptPoll = (!options.allowBrowser && markerPath) ? setInterval(() => {
       if (interceptAbortTimer || !fs.existsSync(markerPath)) return;
       const elapsedMs = Date.now() - spawnedAtMs;
       const graceMs = resolveInterceptGraceMs(elapsedMs, explicitGraceMs, options.probeCfg);
@@ -2287,6 +2364,21 @@ async function runAgyPoolTaskAsync(options = {}) {
       error: `[POOL_QUOTA_PROTECTED] 本地 ${poolKey} 模型池已触及保护线（原因：${poolState.reason || 'stopped'}，7天已用 ${poolState.weekly_used_percent ?? '?'}% / 上限 ${poolState.weekly_protect_used_percent}%，5h已用 ${poolState.five_hour_used_percent ?? '?'}%），已停止调用以保留应急缓冲${safeBackups.length ? `；请改用备用模型：${safeBackups.join(' → ')}` : ''}。`
     };
   }
+  if (execMode === 'plan' && options.force !== true && poolState && !poolState.linear_quota_available) {
+    const backups = Array.isArray(projectPolicy.thinking_backups) ? projectPolicy.thinking_backups : [];
+    const safeBackups = backups.filter(m => !String(m).toLowerCase().includes(poolState.match));
+    const detail = poolState.window_active
+      ? `7天线性目标 ${poolState.target_used_percent ?? '?'}% / 已用 ${poolState.weekly_used_percent ?? '?'}%，剩余 ${poolState.remaining_days ?? '?'} 天，可用余量 ${poolState.usable_remaining_percent ?? '?'}%，线性余量 ${poolState.linear_remaining_percent ?? 0}%`
+      : `原因=${poolState.linear_quota_reason || 'unknown'}，7天已用 ${poolState.weekly_used_percent ?? '未标定'}%`;
+    return {
+      ok: false,
+      blocked: true,
+      kind: 'pool_linear_quota_exhausted',
+      pool: poolKey,
+      pool_state: poolState,
+      error: `[POOL_LINEAR_QUOTA_EXHAUSTED] 本地 ${poolKey} 模型池当前无可用线性审核额度（${detail}），禁止使用该池执行审核，请改用 Gemini 强模型或 Codex 独立审查${safeBackups.length ? `（备用参考：${safeBackups.join(' → ')}）` : ''}。`
+    };
+  }
 
   const explicitModel = typeof options.model === 'string' && options.model.trim() ? options.model.trim() : null;
   const targetModel = explicitModel || (execMode === 'plan'
@@ -2319,14 +2411,44 @@ async function runAgyPoolTaskAsync(options = {}) {
 
   const probeHome = options.probeHomeDir || defaultAgyProbeHome({ projectPolicy });
   const { noBrowserBinDir } = prepareSilentAgyProbeHome(probeHome, nowMs);
+  const MAX_INLINE_CLI_PROMPT_CHARS = 12000;
+  let effectivePrintPrompt = promptText;
+  let tempPromptFile = null;
+  const extraAddDirs = [];
+  const cwdResolved = options.cwd ? path.resolve(options.cwd) : null;
+  const isSubPath = (childPath, parentPath) => {
+    if (!childPath || !parentPath) return false;
+    const rel = path.relative(parentPath, childPath);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  };
+  if (promptText.length > MAX_INLINE_CLI_PROMPT_CHARS) {
+    let promptFilePath = options.promptFile ? path.resolve(options.promptFile) : null;
+    if (!promptFilePath || !fs.existsSync(promptFilePath)) {
+      const isolatedPromptDir = path.join(probeHome, 'pool-prompts');
+      fs.mkdirSync(isolatedPromptDir, { recursive: true });
+      const nonce = crypto.randomBytes(6).toString('hex');
+      tempPromptFile = path.join(isolatedPromptDir, `pool-prompt-${process.pid}-${Date.now()}-${nonce}.md`);
+      fs.writeFileSync(tempPromptFile, promptText, 'utf8');
+      promptFilePath = tempPromptFile;
+    }
+    const promptDir = path.dirname(promptFilePath);
+    if (!cwdResolved || !isSubPath(promptDir, cwdResolved)) {
+      extraAddDirs.push(promptDir);
+    }
+    effectivePrintPrompt = `请先完整读取 UTF-8 文件 "${promptFilePath.replace(/\\/g, '/')}"（如内容较长请分段读完），严格遵守其中的全部要求与边界完成本次任务并输出完整结论。`;
+  }
+  const addDirArgs = [];
+  if (cwdResolved) addDirArgs.push('--add-dir', cwdResolved);
+  for (const d of extraAddDirs) addDirArgs.push('--add-dir', d);
+
   const cliArgs = [
     `--gemini_dir=${probeHome}`,
     '--model', targetModel,
     '--mode', execMode,
     '--dangerously-skip-permissions',
-    ...(options.cwd ? ['--add-dir', path.resolve(options.cwd)] : []),
+    ...addDirArgs,
     ...(options.conversationId ? ['--conversation', String(options.conversationId).trim()] : []),
-    '--print', promptText,
+    '--print', effectivePrintPrompt,
     '--output-format', 'json'
   ];
   const timeout = options.timeoutMs ?? 600000;
@@ -2336,13 +2458,13 @@ async function runAgyPoolTaskAsync(options = {}) {
   const runPoolOnce = attempt => new Promise(resolve => {
     const markerPath = path.join(probeHome, `pool-oauth-intercept-${process.pid}-${Date.now()}-${attempt}.flag`);
     try { fs.unlinkSync(markerPath); } catch {}
-    let stdout = '', stderr = '', settled = false, interceptAbortTimer = null;
+    let stdout = '', stderr = '', settled = false, timer = null, interceptPoll = null, interceptAbortTimer = null;
     const spawnedAtMs = Date.now();
     const finish = payload => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      clearInterval(interceptPoll);
+      if (timer) clearTimeout(timer);
+      if (interceptPoll) clearInterval(interceptPoll);
       if (interceptAbortTimer) clearTimeout(interceptAbortTimer);
       try { fs.unlinkSync(markerPath); } catch {}
       resolve({ ...payload, attempts: attempt });
@@ -2361,11 +2483,11 @@ async function runAgyPoolTaskAsync(options = {}) {
       finish({ ok: false, blocked: false, kind: 'spawn_error', pool: poolKey, model: targetModel, error: error.message });
       return;
     }
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       killChildTree(child);
       finish({ ok: false, blocked: false, kind: 'timeout', pool: poolKey, model: targetModel, error: `本地 ${poolKey} 模型池调用超时（>${timeout}ms）` });
     }, timeout);
-    const interceptPoll = setInterval(() => {
+    interceptPoll = setInterval(() => {
       if (interceptAbortTimer || !fs.existsSync(markerPath)) return;
       const elapsedMs = Date.now() - spawnedAtMs;
       const graceMs = resolveInterceptGraceMs(elapsedMs, explicitGraceMs, options.probeCfg);
@@ -2430,12 +2552,18 @@ async function runAgyPoolTaskAsync(options = {}) {
   // `oauth_browser_suppressed` occurs in `printmode.go:410->433` BEFORE any prompt/model turn starts,
   // so multi-attempt stepped-backoff retries are 100% side-effect-free!
   let last = null;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    if (attempt > 1) await sleepMs(delaysMs[Math.min(attempt - 2, delaysMs.length - 1)] ?? 0);
-    last = await runPoolOnce(attempt);
-    if (last.ok || last.kind !== 'oauth_browser_suppressed') return last;
+  try {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (attempt > 1) await sleepMs(delaysMs[Math.min(attempt - 2, delaysMs.length - 1)] ?? 0);
+      last = await runPoolOnce(attempt);
+      if (last.ok || last.kind !== 'oauth_browser_suppressed') return last;
+    }
+    return last;
+  } finally {
+    if (tempPromptFile) {
+      try { fs.unlinkSync(tempPromptFile); } catch {}
+    }
   }
-  return last;
 }
 
 function activeCodexTasks(projectScope) {
@@ -3409,6 +3537,8 @@ const DELIVERED_NOTICE_STATES = new Set(['accepted', 'sent', 'superseded', 'supp
 function pruneBridgeRuntimeCache(options = {}) {
   const nowMs = options.nowMs ?? Date.now();
   const apply = options.apply === true;
+  const handoffsOnly = options.handoffsOnly === true;
+  const includeHandoffs = options.includeHandoffs !== false;
   const olderThanDays = typeof options.olderThanDays === 'number' && Number.isFinite(options.olderThanDays) && options.olderThanDays >= 0
     ? options.olderThanDays
     : 7;
@@ -3426,7 +3556,10 @@ function pruneBridgeRuntimeCache(options = {}) {
     attempt_results: { files: 0, bytes: 0 },
     delivered_notifications: { files: 0, bytes: 0 },
     finished_background_logs: { files: 0, bytes: 0 },
-    probe_logs: { files: 0, bytes: 0 }
+    probe_logs: { files: 0, bytes: 0 },
+    expired_handoffs: { files: 0, bytes: 0 },
+    expired_review_packets: { files: 0, bytes: 0 },
+    stale_handoff_tmp: { files: 0, bytes: 0 }
   };
 
   const recordCandidate = (category, filePath, size) => {
@@ -3439,7 +3572,8 @@ function pruneBridgeRuntimeCache(options = {}) {
     }
   };
 
-  for (const dataRoot of dataRoots) {
+  if (!handoffsOnly) {
+    for (const dataRoot of dataRoots) {
     const jobsDir = path.join(dataRoot, 'jobs');
     const activeDir = path.join(dataRoot, 'active-tasks');
     if (!fs.existsSync(jobsDir)) continue;
@@ -3535,20 +3669,115 @@ function pruneBridgeRuntimeCache(options = {}) {
         } catch {}
       }
     }
+    }
   }
 
   // 5. Probe-home CLI logs rotation
   const probeHome = options.probeHomeDir || defaultAgyProbeHome({ projectPolicy: options.projectPolicy, policy: options.policy });
-  const rot = rotateAgyProbeLogs(probeHome, { maxLogs: keepProbeLogs, nowMs, dryRun: !apply });
-  if (rot.pruned > 0) {
-    candidateFiles += rot.pruned;
-    freedBytes += rot.freed_bytes;
-    byCategory.probe_logs.files += rot.pruned;
-    byCategory.probe_logs.bytes += rot.freed_bytes;
+  if (!handoffsOnly) {
+    const rot = rotateAgyProbeLogs(probeHome, { maxLogs: keepProbeLogs, nowMs, dryRun: !apply });
+    if (rot.pruned > 0) {
+      candidateFiles += rot.pruned;
+      freedBytes += rot.freed_bytes;
+      byCategory.probe_logs.files += rot.pruned;
+      byCategory.probe_logs.bytes += rot.freed_bytes;
+    }
+  }
+
+  // 6. Handoffs & diff-review packets lifecycle maintenance
+  let handoffsSummary = {
+    roots: [],
+    scanned_projects: 0,
+    migrated_files: 0,
+    archived_files: 0,
+    deleted_archived_handoffs: 0,
+    deleted_review_packets: 0,
+    deleted_tmp_files: 0,
+    pruned_index_entries: 0,
+    removed_empty_dirs: 0,
+    freed_bytes: 0,
+    freed_mb: 0
+  };
+  if (includeHandoffs || handoffsOnly) {
+    const { maintainHandoffStorage } = require('./handoff.cjs');
+    const explicitStorageDir = typeof options.handoffStorageDir === 'string' && options.handoffStorageDir.trim()
+      ? options.handoffStorageDir.trim()
+      : null;
+    const rawRoots = explicitStorageDir
+      ? [explicitStorageDir]
+      : [
+          options.policy?.handoff?.storage_dir,
+          ...dataRoots.map(d => path.join(d, 'handoffs')),
+          options.policyPath ? path.join(path.dirname(path.resolve(options.policyPath)), 'handoffs') : null
+        ];
+    const handoffRoots = [];
+    const seenRoots = new Set();
+    for (const r of rawRoots) {
+      if (!r || typeof r !== 'string' || !r.trim()) continue;
+      const abs = path.resolve(r.trim());
+      const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+      if (seenRoots.has(key) || !fs.existsSync(abs)) continue;
+      seenRoots.add(key);
+      handoffRoots.push(abs);
+    }
+    const res = maintainHandoffStorage({
+      rootDirs: handoffRoots,
+      projectDirs: options.handoffProjectDirs || [],
+      policy: options.policy || {},
+      nowMs,
+      apply
+    });
+    const fbc = res.freed_by_category || {};
+    for (const cat of ['expired_handoffs', 'expired_review_packets', 'stale_handoff_tmp']) {
+      const fCount = fbc[cat]?.files || 0;
+      const fBytes = fbc[cat]?.bytes || 0;
+      candidateFiles += fCount;
+      freedBytes += fBytes;
+      byCategory[cat].files += fCount;
+      byCategory[cat].bytes += fBytes;
+    }
+    handoffsSummary = {
+      roots: res.roots,
+      scanned_projects: res.scanned_projects,
+      migrated_files: res.migrated_files,
+      archived_files: res.archived_files,
+      deleted_archived_handoffs: res.deleted_archived_handoffs,
+      deleted_review_packets: res.deleted_review_packets,
+      deleted_tmp_files: res.deleted_tmp_files,
+      pruned_index_entries: res.pruned_index_entries,
+      removed_empty_dirs: res.removed_empty_dirs,
+      freed_bytes: res.freed_bytes,
+      freed_mb: res.freed_mb
+    };
+  }
+
+  let worktreeAudit = [];
+  const projectRoots = Array.isArray(options.projectRoots) ? options.projectRoots.filter(Boolean) : [];
+  if (projectRoots.length) {
+    const { cleanMergedWorktrees } = require('./handoff.cjs');
+    const mergedActiveScopes = [...(options.activeScopes || []), ...dataRoots];
+    const seenProj = new Set();
+    for (const rawProj of projectRoots) {
+      const absProj = path.resolve(String(rawProj));
+      const key = process.platform === 'win32' ? absProj.toLowerCase() : absProj;
+      if (seenProj.has(key) || !fs.existsSync(absProj)) continue;
+      seenProj.add(key);
+      try {
+        const wtRes = cleanMergedWorktrees(absProj, {
+          apply: apply && options.cleanMergedWorktrees === true,
+          activeScopes: mergedActiveScopes,
+          nowMs
+        });
+        if (wtRes.total_linked > 0 || options.cleanMergedWorktrees === true) {
+          worktreeAudit.push(wtRes);
+        }
+      } catch {}
+    }
   }
 
   return {
     dry_run: !apply,
+    handoffs_only: handoffsOnly,
     older_than_days: olderThanDays,
     keep_probe_logs: keepProbeLogs,
     probe_home: probeHome || null,
@@ -3559,7 +3788,9 @@ function pruneBridgeRuntimeCache(options = {}) {
     candidate_files: candidateFiles,
     freed_bytes: freedBytes,
     freed_mb: round2(freedBytes / 1048576),
-    by_category: Object.fromEntries(Object.entries(byCategory).map(([k, v]) => [k, { files: v.files, mb: round2(v.bytes / 1048576) }]))
+    by_category: Object.fromEntries(Object.entries(byCategory).map(([k, v]) => [k, { files: v.files, mb: round2(v.bytes / 1048576) }])),
+    handoffs: handoffsSummary,
+    worktree_audit: worktreeAudit
   };
 }
 

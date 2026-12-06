@@ -78,22 +78,32 @@
   "context_guard": {
     "enabled": true,
     "mode": "advisory",
-    "warn_tokens": 180000,
-    "critical_tokens": 280000,
+    "warn_tokens": 300000,
+    "critical_tokens": 420000,
     "warn_tool_rounds": 45,
-    "checkpoint_triggers_critical": true
+    "checkpoint_triggers_critical": true,
+    "stop_auto_handoff": false
   },
   "handoff": {
     "archive_old_conversation": true,
     "block_on_active_tasks": true,
     "storage_dir": null,
     "title_suffix_style": "hash",
-    "inherit_model": true
+    "inherit_model": true,
+    "date_folder": "day",
+    "active_retention_days": 14,
+    "active_keep_min": 20,
+    "archive_expire_days": 60,
+    "review_retention_days": 0,
+    "review_keep_max": 1,
+    "auto_maintain_interval_hours": 24
   },
   "diff_review": {
     "mode": "auto",
     "min_changed_lines": 40,
     "min_changed_files": 3,
+    "complex_min_changed_lines": 150,
+    "complex_min_changed_files": 5,
     "max_pullbacks_per_diff": 1,
     "prefer_reviewer": "auto"
   },

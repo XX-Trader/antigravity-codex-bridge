@@ -14,6 +14,9 @@ const {
   saveRoutingPolicy,
   resolveProjectPolicy,
   resolveSharedQuotaSnapshot,
+  evaluateAgyPacing,
+  evaluateAgyModelPools,
+  codexIsExhausted,
   detectCcSwitchAccountsMtimeMs,
   detectAgyKeyringLastWrittenMs,
   defaultAgyProbeHome,
@@ -32,9 +35,8 @@ const {
   buildDefaultTemplate
 } = require('../src/routing-policy.cjs');
 const { defaultGuardStatePath, resetAgyGuard, readGuardQuotaCooldown } = require('../src/agy-guard.cjs');
-const { executeHandoff, recallHistory } = require('../src/handoff.cjs');
+const { executeHandoff, recallHistory, cleanupConsumedEphemeralPromptFile } = require('../src/handoff.cjs');
 const { buildReviewDiffPacket } = require('../src/diff-review-guard.cjs');
-const { codexIsExhausted } = require('../src/routing-policy.cjs');
 
 function usage() {
   return [
@@ -44,7 +46,7 @@ function usage() {
     '  status [--refresh] [--project ABS_PATH] [--config MCP_JSON]',
     '  agy-login [--timeout-ms N] [--config MCP_JSON] [--policy POLICY_JSON]',
     '  probe-home [--path ABS_ASCII_DIR | --clear] [--policy POLICY_JSON]',
-    '  prune-cache [--older-than-days N] [--keep-probe-logs N] [--apply] [--config MCP_JSON] [--policy POLICY_JSON]',
+    '  prune-cache [--older-than-days N] [--keep-probe-logs N] [--handoffs-only] [--storage-dir DIR] [--project ABS_PATH] [--clean-merged-worktrees] [--apply] [--config MCP_JSON] [--policy POLICY_JSON]',
     '  set --mode auto|agy|codex [--project ABS_PATH] [--config MCP_JSON] [--policy POLICY_JSON]',
     '      (aliases: agy/AGY/Agy/antigravity -> agy; auto/hybrid/balanced -> auto)',
     '  reset-project --project ABS_PATH [--config MCP_JSON] [--policy POLICY_JSON]',
@@ -73,7 +75,7 @@ function parseArgs(argv) {
   const command = argv[0] && !argv[0].startsWith('--') ? argv[0] : 'status';
   const rest = argv[0] && !argv[0].startsWith('--') ? argv.slice(1) : argv;
   const opts = { command };
-  const flags = new Set(['--refresh', '--clear', '--clear-snapshot', '--remove', '--force', '--apply', '--all', '--deep', '--dry-run', '--mark-reviewed', '--help', '-h']);
+  const flags = new Set(['--refresh', '--clear', '--clear-snapshot', '--remove', '--force', '--apply', '--handoffs-only', '--clean-merged-worktrees', '--all', '--deep', '--dry-run', '--mark-reviewed', '--help', '-h']);
   let startIdx = 0;
   if (command === 'params' && rest[0] && !rest[0].startsWith('--')) {
     opts.action = rest[0];
@@ -97,12 +99,26 @@ function loadSettings(opts) {
   return { settings: config({ ...process.env, ...entry.env }), mcpPath };
 }
 
+function pathWithinScope(targetCwd, projectRoot) {
+  if (!targetCwd || !projectRoot) return false;
+  const normTarget = path.resolve(String(targetCwd));
+  const normRoot = path.resolve(String(projectRoot));
+  const a = process.platform === 'win32' ? normTarget.toLowerCase() : normTarget;
+  const b = process.platform === 'win32' ? normRoot.toLowerCase() : normRoot;
+  if (a === b) return true;
+  const sep = b.endsWith(path.sep) ? '' : path.sep;
+  return a.startsWith(b + sep);
+}
+
 function resolveScopeForPath(settings, targetPath) {
   const cwd = path.resolve(targetPath || settings?.project || process.cwd());
   const candidates = settings?.projects || (settings ? [settings] : []);
-  const matched = candidates.find(p => p?.project && cwd.toLowerCase().startsWith(String(p.project).toLowerCase()));
+  const matches = candidates.filter(p => p?.project && pathWithinScope(cwd, p.project));
+  matches.sort((x, y) => String(y.project).length - String(x.project).length);
+  const matched = matches[0] || null;
   return {
     cwd,
+    matched: Boolean(matched),
     scope: matched || settings?.projects?.[0] || settings || { project: cwd },
     scopes: matched ? [matched] : candidates
   };
@@ -227,9 +243,23 @@ async function run(argv) {
     if (!Number.isFinite(keepProbeLogs) || keepProbeLogs < 1 || keepProbeLogs > 500) {
       throw new Error('--keep-probe-logs must be an integer in 1..500');
     }
+    const projectRoots = [];
+    if (opts.project) {
+      projectRoots.push(path.resolve(opts.project));
+    } else if (settings) {
+      for (const p of (settings.projects || [settings])) {
+        if (p?.project) projectRoots.push(p.project);
+      }
+    }
     const report = pruneBridgeRuntimeCache({
       dataRoots,
+      projectRoots,
+      activeScopes: settings?.projects || (settings ? [settings] : []),
+      cleanMergedWorktrees: opts['clean-merged-worktrees'] === true,
       policy: current,
+      policyPath: policyFile,
+      handoffStorageDir: opts['storage-dir'] ? path.resolve(opts['storage-dir']) : null,
+      handoffsOnly: opts['handoffs-only'] === true,
       probeHomeDir: opts['probe-home'] ? path.resolve(opts['probe-home']) : undefined,
       olderThanDays,
       keepProbeLogs,
@@ -508,10 +538,10 @@ async function run(argv) {
     const promptText = opts['prompt-file']
       ? fs.readFileSync(path.resolve(opts['prompt-file']), 'utf8')
       : (opts.prompt || '');
-    const scope = (settings?.projects || (settings ? [settings] : [])).find(p => p?.project && cwd.toLowerCase().startsWith(String(p.project).toLowerCase()))
-      || settings?.projects?.[0]
-      || settings
-      || { project: cwd };
+    const resolvedPoolScope = resolveScopeForPath(settings, cwd);
+    const scope = resolvedPoolScope.matched
+      ? resolvedPoolScope.scope
+      : { project: cwd, data: resolvedPoolScope.scope?.data || null, review_category: 'general', unregistered: true };
     const guardCooldown = readGuardQuotaCooldown(defaultGuardStatePath(policyFile, scope));
     const projectPolicy = { ...resolveProjectPolicy(current, scope), ...(guardCooldown ? { guard_quota_cooldown: guardCooldown } : {}) };
     const snap = resolveSharedQuotaSnapshot(scope, projectPolicy, { policyPath: policyFile });
@@ -521,6 +551,7 @@ async function run(argv) {
       execMode: opts['exec-mode'] || 'plan',
       cwd,
       prompt: promptText,
+      promptFile: opts['prompt-file'] ? path.resolve(opts['prompt-file']) : null,
       conversationId: opts.conversation,
       force: opts.force === true,
       timeoutMs: opts['timeout-ms'] ? Number(opts['timeout-ms']) : 600000,
@@ -532,6 +563,14 @@ async function run(argv) {
     });
     if (!res.ok) {
       process.exitCode = res.blocked ? 2 : 1;
+    } else if (opts['prompt-file']) {
+      const handoffRoots = [
+        current.handoff?.storage_dir,
+        scope?.data ? path.join(scope.data, 'handoffs') : null,
+        policyFile ? path.join(path.dirname(policyFile), 'handoffs') : null
+      ].filter(Boolean);
+      const cleaned = cleanupConsumedEphemeralPromptFile(path.resolve(opts['prompt-file']), handoffRoots);
+      if (cleaned.cleaned) res.cleaned_prompt_file = true;
     }
     return JSON.stringify(res, null, 2);
   }
@@ -704,24 +743,49 @@ async function run(argv) {
   }
 
   if (opts.command === 'review-diff') {
-    const { cwd, scope } = resolveScopeForPath(settings, opts.project || opts.cwd);
-    const projectPolicy = resolveProjectPolicy(current, scope);
-    let codexExhausted = false;
+    const { cwd, matched, scope } = resolveScopeForPath(settings, opts.project || opts.cwd);
+    const effectiveScope = matched
+      ? scope
+      : { project: cwd, data: scope?.data || null, review_category: 'general', unregistered: true };
+    const guardCooldown = readGuardQuotaCooldown(defaultGuardStatePath(policyFile, effectiveScope));
+    const projectPolicy = { ...resolveProjectPolicy(current, effectiveScope), ...(guardCooldown ? { guard_quota_cooldown: guardCooldown } : {}) };
+    let codexExhausted = !matched;
+    let codexPacing = null;
+    let agyPacing = null;
+    let agyModelPools = null;
     try {
-      const snap = resolveSharedQuotaSnapshot(scope, projectPolicy, { policyPath: policyFile });
-      codexExhausted = codexIsExhausted(snap.codexPacing);
+      const snap = resolveSharedQuotaSnapshot(effectiveScope, projectPolicy, { policyPath: policyFile });
+      codexPacing = snap.codexPacing;
+      agyPacing = evaluateAgyPacing({
+        agyUsage: snap.agyUsage,
+        agyExternal: snap.agyExternal,
+        agyHealth: snap.agyHealth,
+        projectPolicy,
+        codexPacing: snap.codexPacing
+      });
+      agyModelPools = evaluateAgyModelPools({
+        agyUsage: snap.agyUsage,
+        agyExternal: snap.agyExternal,
+        projectPolicy,
+        codexPacing: snap.codexPacing
+      });
+      if (matched) codexExhausted = codexIsExhausted(snap.codexPacing);
     } catch {}
     const res = buildReviewDiffPacket({
       projectRoot: cwd,
-      scope,
+      scope: effectiveScope,
       projectPolicy,
       policyPath: policyFile,
       storageDir: opts['storage-dir'],
       goal: opts.goal,
       testSummary: opts['test-summary'],
+      modelName: opts.model || '',
       conversationId: opts.conversation || process.env.ANTIGRAVITY_CONVERSATION_ID || '',
       markReviewed: opts['mark-reviewed'] === true,
-      codexExhausted
+      codexExhausted,
+      codexPacing,
+      agyPacing,
+      agyModelPools
     });
     if (!res.ok) process.exitCode = 1;
     return JSON.stringify(res, null, 2);

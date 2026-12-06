@@ -149,9 +149,9 @@ default_subagent_reasoning_effort = "medium"
 2. **关键方案的异构对抗复核（第二意见）**：重大架构改动、复杂 Bug 根因有分歧、量化策略防过拟合/防未来函数复核，或长规范审阅时，用 Claude `review_model`（如 `claude-opus-5-5-high`，`high` 思考强度）做独立只读审查。
 3. **用户显式点名**：你在聊天中明确要求“用 Claude 审一下 / 用 Claude 看这个问题”时。
 
-#### 不建议消耗 Claude 池的场景
-- 日常文件检索、批量脚本运行、机械修改、常规单测（这些优先走 Codex `terra` 或 AGY `flash_lite` / `flash`）；
-- 当 Claude 池周进度已明显超前（`pacing_delta > 10%`）或进入 5h 警戒（$\ge 75\%$）/ 7d 保护（$\ge 90\%$）时，应暂停非必要调用并退回备用链。
+#### 不建议 / 禁止消耗 Claude 池的场景
+- 日常文件检索、批量脚本运行、机械修改、常规单测，以及非量化项目或量化项目中的非策略代码（数据下载/回补/清洗、界面/看板、运维工具、数据库同步等）；
+- **无剩余天数或无正向线性额度时禁止使用 Claude 审核**：`pool-run --exec-mode plan` 与自动 Diff 审查门禁要求 Claude 池同时满足未触及 7d 90% / 5h 88% 硬停线、有剩余天数且 `weekly_used_percent < target_used_percent`（`linear_quota_available=true`）；一旦超前线性进度（`linear_remaining_percent = 0`）或额度未标定，系统自动禁用 Claude 审核并改用 Gemini 强模型或 Codex 独立审查。
 
 #### Claude 模型选型与思考强度
 - **`review_model`（关键审核 / 复杂推理）**：`claude-opus-5-5-high`（`high` 思考强度）
@@ -317,9 +317,10 @@ pwsh -NoProfile -File scripts/Mode.ps1 pool --name claude --match claude --defau
 # 5. 将 AGY 额度探测目录放到非系统盘纯 ASCII 路径（自动轮转保留最近 10 份日志）
 pwsh -NoProfile -File scripts/Mode.ps1 probe-home --path 'D:/BridgeData/cache/agy-probe-home'
 
-# 6. 历史任务运行缓存瘦身（默认干跑预览，确认后加 --apply；保护活跃/近期任务与核心回执）
+# 6. 历史任务运行缓存与交接单/审查包归档瘦身（默认干跑预览，确认后加 --apply；保护活跃/近期任务、LATEST.md 与核心回执）
 pwsh -NoProfile -File scripts/Mode.ps1 prune-cache --older-than-days 7
 pwsh -NoProfile -File scripts/Mode.ps1 prune-cache --older-than-days 7 --apply
+pwsh -NoProfile -File scripts/Mode.ps1 prune-cache --handoffs-only --apply
 
 # 7. AGY 账号掉线或切号后显式重新登录
 pwsh -NoProfile -File scripts/Mode.ps1 agy-login

@@ -7,9 +7,14 @@ const path = require('node:path');
 const {
   inspectConversationContext,
   evaluateContextGuard,
-  checkContextStrictWriteBlock
+  checkContextStrictWriteBlock,
+  getConversationHandoffPrefs,
+  setConversationHandoffPrefs,
+  inheritConversationHandoffPrefs,
+  setConversationAutoHandoffSnooze,
+  evaluateContextStopAutoHandoff
 } = require('../src/context-guard.cjs');
-const { contextHook, bindOrigin } = require('../src/router.cjs');
+const { contextHook, bindOrigin, stopHook } = require('../src/router.cjs');
 const { saveAtomic } = require('../src/routing-policy.cjs');
 
 const CONV_A = 'aaaa1111-1111-1111-1111-111111111111';
@@ -172,4 +177,155 @@ test('contextHook bypasses 30-min dedup when context level transitions and stric
     toolCall: { name: 'write_file', args: { Path: path.join(project, 'HANDOFF.md') } }
   }, projects, { policyPath, nowMs: BASE_NOW + 62000 });
   assert.equal(allowDoc.decision, 'allow');
+});
+
+test('evaluateContextStopAutoHandoff respects toggle, per-conversation snooze, question pause, and single-pullback cap', t => {
+  const { project, data, transcriptPath, policyPath, writeTranscript } = makeFixture(t);
+  const stateFile = path.join(path.dirname(policyPath), 'context-guard-state.json');
+  const scope = { project, data };
+
+  writeTranscript([
+    { type: 'USER_INPUT', step_index: 1, content: 'finish task' },
+    { type: 'PLANNER_RESPONSE', step_index: 2, input_tokens: 30000, cache_read_tokens: 260000, content: '本阶段所有任务已完成。' }
+  ]);
+
+  // Default stop_auto_handoff=false must never pull back
+  const offRes = evaluateContextStopAutoHandoff(
+    { conversationId: CONV_A, transcriptPath, terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    [scope],
+    { context_guard: { enabled: true, mode: 'advisory', critical_tokens: 280000, stop_auto_handoff: false } },
+    { policyPath, contextGuardStateFile: stateFile, nowMs: BASE_NOW }
+  );
+  assert.deepEqual(offRes, {});
+
+  // Enabled + red + snoozed conversation must stay silent so user can keep using old session
+  setConversationAutoHandoffSnooze(stateFile, CONV_A, true, BASE_NOW + 1000);
+  const snoozedRes = evaluateContextStopAutoHandoff(
+    { conversationId: CONV_A, transcriptPath, terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    [scope],
+    { context_guard: { enabled: true, mode: 'advisory', critical_tokens: 280000, stop_auto_handoff: true } },
+    { policyPath, contextGuardStateFile: stateFile, nowMs: BASE_NOW + 2000 }
+  );
+  assert.deepEqual(snoozedRes, {});
+
+  // Un-snooze, but ending with a question for user must NOT interrupt
+  setConversationAutoHandoffSnooze(stateFile, CONV_A, false, BASE_NOW + 3000);
+  writeTranscript([
+    { type: 'USER_INPUT', step_index: 1, content: 'choose' },
+    { type: 'PLANNER_RESPONSE', step_index: 2, input_tokens: 30000, cache_read_tokens: 260000, content: '请问你倾向方案 A 还是方案 B？' }
+  ]);
+  const qRes = evaluateContextStopAutoHandoff(
+    { conversationId: CONV_A, transcriptPath, terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    [scope],
+    { context_guard: { enabled: true, mode: 'advisory', critical_tokens: 280000, stop_auto_handoff: true } },
+    { policyPath, contextGuardStateFile: stateFile, nowMs: BASE_NOW + 4000 }
+  );
+  assert.deepEqual(qRes, {});
+
+  // Clean red-light completion pulls back exactly once
+  writeTranscript([
+    { type: 'USER_INPUT', step_index: 1, content: 'finish task' },
+    { type: 'PLANNER_RESPONSE', step_index: 2, input_tokens: 30000, cache_read_tokens: 260000, content: '已完成全部测试并验证通过。' }
+  ]);
+  const firstPull = evaluateContextStopAutoHandoff(
+    { conversationId: CONV_A, transcriptPath, terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    [scope],
+    { context_guard: { enabled: true, mode: 'advisory', critical_tokens: 280000, stop_auto_handoff: true } },
+    { policyPath, contextGuardStateFile: stateFile, nowMs: BASE_NOW + 5000 }
+  );
+  assert.equal(firstPull.decision, 'continue');
+  assert.match(firstPull.reason, /BRIDGE_AUTO_HANDOFF/);
+
+  const secondPull = evaluateContextStopAutoHandoff(
+    { conversationId: CONV_A, transcriptPath, terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    [scope],
+    { context_guard: { enabled: true, mode: 'advisory', critical_tokens: 280000, stop_auto_handoff: true } },
+    { policyPath, contextGuardStateFile: stateFile, nowMs: BASE_NOW + 6000 }
+  );
+  assert.deepEqual(secondPull, {});
+});
+
+test('per-conversation handoff/archive prefs default off, enforce archive dependency, inherit across relay, and work in bridge self repo', t => {
+  const { project, data, transcriptPath, policyPath, writeTranscript } = makeFixture(t);
+  const stateFile = path.join(path.dirname(policyPath), 'context-guard-state.json');
+  const CONV_NEW = 'bbbb2222-2222-2222-2222-222222222222';
+  const CONV_OTHER = 'cccc3333-3333-3333-3333-333333333333';
+
+  // Defaults are OFF for any untouched conversation
+  assert.deepEqual(getConversationHandoffPrefs(stateFile, CONV_A), {
+    has_override: false,
+    auto_handoff: false,
+    archive_old: false,
+    auto_diff_review: null,
+    warn_tokens: null,
+    critical_tokens: null
+  });
+
+  // Archive cannot be enabled while auto_handoff is off
+  const blockedArch = setConversationHandoffPrefs(stateFile, CONV_A, { auto_handoff: false, archive_old: true }, BASE_NOW);
+  assert.equal(blockedArch.auto_handoff, false);
+  assert.equal(blockedArch.archive_old, false);
+
+  // Enable auto_handoff (auto-enables archive_old) + auto_diff_review + custom per-window thresholds for CONV_A only
+  const enabledPrefs = setConversationHandoffPrefs(
+    stateFile,
+    CONV_A,
+    { auto_handoff: true, auto_diff_review: false, warn_tokens: 140000, critical_tokens: 240000 },
+    BASE_NOW + 1000
+  );
+  assert.equal(enabledPrefs.auto_handoff, true);
+  assert.equal(enabledPrefs.archive_old, true);
+  assert.equal(enabledPrefs.auto_diff_review, false);
+  assert.equal(enabledPrefs.warn_tokens, 140000);
+  assert.equal(enabledPrefs.critical_tokens, 240000);
+  assert.equal(getConversationHandoffPrefs(stateFile, CONV_OTHER).auto_handoff, false);
+  assert.equal(getConversationHandoffPrefs(stateFile, CONV_OTHER).auto_diff_review, null);
+  assert.equal(getConversationHandoffPrefs(stateFile, CONV_OTHER).warn_tokens, null);
+
+  // Relay inheritance copies non-default switches AND thresholds to new conversation
+  const inherited = inheritConversationHandoffPrefs(stateFile, CONV_A, CONV_NEW, BASE_NOW + 2000);
+  assert.equal(inherited.auto_handoff, true);
+  assert.equal(inherited.archive_old, true);
+  assert.equal(inherited.auto_diff_review, false);
+  assert.equal(inherited.warn_tokens, 140000);
+  assert.equal(inherited.critical_tokens, 240000);
+  assert.deepEqual(getConversationHandoffPrefs(stateFile, CONV_NEW), {
+    has_override: true,
+    auto_handoff: true,
+    archive_old: true,
+    auto_diff_review: false,
+    warn_tokens: 140000,
+    critical_tokens: 240000
+  });
+
+  // Even inside bridge self repo (excluded from Codex orchestration), stopHook honors per-conversation auto_handoff
+  saveAtomic(policyPath, {
+    schema: 1,
+    default_mode: 'auto',
+    apply_to_unregistered_projects: true,
+    context_guard: { enabled: true, mode: 'advisory', warn_tokens: 180000, critical_tokens: 280000, stop_auto_handoff: false }
+  });
+  writeTranscript([
+    { type: 'USER_INPUT', step_index: 1, content: 'done' },
+    { type: 'PLANNER_RESPONSE', step_index: 2, input_tokens: 50000, cache_read_tokens: 260000, content: '请问你看这样满意吗？' }
+  ]);
+  const bridgeSelfRoot = path.resolve(__dirname, '..');
+  const pullInBridgeSelf = stopHook(
+    {
+      conversationId: CONV_A,
+      workspacePaths: [bridgeSelfRoot],
+      transcriptPath,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true
+    },
+    [{ project, data }],
+    { policyPath, contextGuardStateFile: stateFile, bridgeRoot: bridgeSelfRoot, nowMs: BASE_NOW + 3000 }
+  );
+  assert.equal(pullInBridgeSelf.decision, 'continue');
+  assert.match(pullInBridgeSelf.reason, /BRIDGE_AUTO_HANDOFF/);
+
+  // Turning off auto_handoff forces archive_old back to false
+  const turnedOff = setConversationHandoffPrefs(stateFile, CONV_A, { auto_handoff: false }, BASE_NOW + 4000);
+  assert.equal(turnedOff.auto_handoff, false);
+  assert.equal(turnedOff.archive_old, false);
 });

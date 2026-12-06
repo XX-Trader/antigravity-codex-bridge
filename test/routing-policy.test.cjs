@@ -1421,6 +1421,126 @@ test('unused / 0% unactivated windows, epoch-zero sentinels, cross-pool reset is
   assert.equal(blockedPoolRun.blocked, true);
   assert.equal(blockedPoolRun.kind, 'pool_quota_protected');
 
+  // Linear quota gate for `plan` (review) mode: 84.99% used with 107.69h (~4.49d) left -> target 32.31%, linear_remaining=0 -> MUST block review!
+  await runModeCli([
+    'pool', '--name', 'thirdparty', '--weekly-used', '84.99', '--weekly-reset', relIso(now, Math.round(107.69 * HOUR_MS)), '--policy', f.policyPath
+  ]);
+  const aheadPolicy = resolveProjectPolicy(loadRoutingPolicy(f.policyPath), { project: f.project });
+  const aheadPools = evaluateAgyModelPools({ agyUsage: { available: false }, agyExternal: null, projectPolicy: aheadPolicy, nowMs: now });
+  assert.equal(aheadPools.thirdparty.stopped, false);
+  assert.equal(aheadPools.thirdparty.linear_quota_available, false);
+  assert.equal(aheadPools.thirdparty.linear_remaining_percent, 0);
+  assert.equal(aheadPools.thirdparty.linear_quota_reason, 'pool_linear_quota_exhausted');
+  assert.ok(aheadPools.thirdparty.remaining_days > 4.4 && aheadPools.thirdparty.remaining_days < 4.6);
+  const blockedByLinear = await runAgyPoolTaskAsync({
+    poolName: 'thirdparty',
+    execMode: 'plan',
+    cwd: f.project,
+    prompt: 'should be blocked when linear quota is 0',
+    projectPolicy: aheadPolicy,
+    agyBin: [process.execPath, mockPoolCli],
+    probeHomeDir: path.join(f.root, 'probe-home'),
+    nowMs: now
+  });
+  assert.equal(blockedByLinear.ok, false);
+  assert.equal(blockedByLinear.blocked, true);
+  assert.equal(blockedByLinear.kind, 'pool_linear_quota_exhausted');
+  assert.match(blockedByLinear.error, /POOL_LINEAR_QUOTA_EXHAUSTED/);
+
+  // Untouched 0% unactivated bucket still has full remaining days & positive 1-day linear quota
+  const untouchedPools = evaluateAgyModelPools({
+    agyUsage: { available: false },
+    agyExternal: {
+      available: true,
+      source: 'agy_cli_usage',
+      buckets: { '3p-weekly': { id: '3p-weekly', used_percent: 0, remaining_percent: 100, resets_at: null } }
+    },
+    projectPolicy: aheadPolicy,
+    nowMs: now
+  });
+  assert.equal(untouchedPools.thirdparty.window_active, false);
+  assert.equal(untouchedPools.thirdparty.remaining_days, 7);
+  assert.equal(untouchedPools.thirdparty.linear_quota_available, true);
+  assert.ok(untouchedPools.thirdparty.linear_remaining_percent > 12);
+
+  // Additional boundary states: freshly activated 0% (elapsed=0), buffer-unlocked last 10s (no snap-back & remaining_days>=0.01),
+  // uncalibrated (null), unknown remaining days (window_active=false & used>0), and plan+force / auto execMode bypass
+  const freshActivePools = evaluateAgyModelPools({
+    agyUsage: { available: false },
+    agyExternal: {
+      available: true,
+      source: 'agy_cli_usage',
+      buckets: { '3p-weekly': { id: '3p-weekly', used_percent: 0, remaining_percent: 100, resets_at: relIso(now, 168 * HOUR_MS) } }
+    },
+    projectPolicy: aheadPolicy,
+    nowMs: now
+  });
+  assert.equal(freshActivePools.thirdparty.window_active, true);
+  assert.equal(freshActivePools.thirdparty.linear_quota_available, true);
+  assert.ok(freshActivePools.thirdparty.linear_remaining_percent > 12);
+
+  const lastTenSecPools = evaluateAgyModelPools({
+    agyUsage: { available: false },
+    agyExternal: {
+      available: true,
+      source: 'agy_cli_usage',
+      buckets: { '3p-weekly': { id: '3p-weekly', used_percent: 93, remaining_percent: 7, resets_at: new Date(now + 10_000).toISOString() } }
+    },
+    projectPolicy: aheadPolicy,
+    nowMs: now
+  });
+  assert.equal(lastTenSecPools.thirdparty.buffer_unlocked, true, 'Last 10s before reset must NOT snap buffer back to 90%');
+  assert.equal(lastTenSecPools.thirdparty.stopped, false);
+  assert.equal(lastTenSecPools.thirdparty.remaining_days, 0.01);
+  assert.equal(lastTenSecPools.thirdparty.linear_quota_available, true);
+  assert.ok(lastTenSecPools.thirdparty.linear_remaining_percent > 6);
+
+  const uncalPolicy = {
+    ...aheadPolicy,
+    agy_model_pools: { thirdparty: { ...aheadPolicy.agy_model_pools.thirdparty, manual_snapshot: null, window_7d_tokens: null } }
+  };
+  const uncalPools = evaluateAgyModelPools({ agyUsage: { available: false }, agyExternal: null, projectPolicy: uncalPolicy, nowMs: now });
+  assert.equal(uncalPools.thirdparty.linear_quota_available, false);
+  assert.equal(uncalPools.thirdparty.linear_quota_reason, 'pool_quota_uncalibrated');
+
+  const unknownDaysPolicy = {
+    ...aheadPolicy,
+    agy_model_pools: {
+      thirdparty: {
+        ...aheadPolicy.agy_model_pools.thirdparty,
+        manual_snapshot: { weekly_used_percent: 25, weekly_resets_at: null, five_hour_used_percent: 5, five_hour_resets_at: null, recorded_at: relIso(now, -MINUTE_MS) }
+      }
+    }
+  };
+  const unknownDaysPools = evaluateAgyModelPools({ agyUsage: { available: false }, agyExternal: null, projectPolicy: unknownDaysPolicy, nowMs: now });
+  assert.equal(unknownDaysPools.thirdparty.linear_quota_available, false);
+  assert.equal(unknownDaysPools.thirdparty.linear_quota_reason, 'pool_remaining_days_unknown');
+
+  const forcedPlanRun = await runAgyPoolTaskAsync({
+    poolName: 'thirdparty',
+    execMode: 'plan',
+    force: true,
+    cwd: f.project,
+    prompt: 'explicit force override',
+    projectPolicy: aheadPolicy,
+    agyBin: [process.execPath, mockPoolCli],
+    probeHomeDir: path.join(f.root, 'probe-home'),
+    nowMs: now
+  });
+  assert.equal(forcedPlanRun.ok, true);
+
+  const autoModeRun = await runAgyPoolTaskAsync({
+    poolName: 'thirdparty',
+    execMode: 'auto',
+    cwd: f.project,
+    prompt: 'non-review execution allowed when not stopped',
+    projectPolicy: aheadPolicy,
+    agyBin: [process.execPath, mockPoolCli],
+    probeHomeDir: path.join(f.root, 'probe-home'),
+    nowMs: now
+  });
+  assert.equal(autoModeRun.ok, true);
+
   // (d) Interactive OAuth browser popup suppression + multi-attempt stepped-backoff retry:
   //     1) When retries are disabled, `no-browser-bin/rundll32.cmd` blocks the browser launch and aborts cleanly.
   //     2) Across both `probeAgyQuotaAsync` and `runAgyPoolTaskAsync`, slow OAuth refreshes / transient blips retry multiple times
@@ -1834,6 +1954,55 @@ test('unused / 0% unactivated windows, epoch-zero sentinels, cross-pool reset is
     assert.equal(fs.existsSync(path.join(oldJobDir, 'receipt.json')), true, 'Core receipt.json must be preserved');
     assert.equal(fs.existsSync(path.join(oldJobDir, 'result.txt')), true, 'Core result.txt must be preserved');
     assert.equal(fs.existsSync(path.join(activeJobDir, 'events.jsonl')), true, 'Active/running jobs must NEVER be pruned');
+
+    // Also verify handoffsOnly pruning cleans expired archive handoffs (>60d) and old review packets (>7d)
+    // while NEVER touching unpruned Codex jobs, probe logs, or a separate policy handoff.storage_dir!
+    const { resolveHandoffDir, formatLocalDateFolder, formatLocalStamp } = require('../src/handoff.cjs');
+    const handoffStorage = path.join(f.root, 'handoff-prune-root');
+    const separatePolicyHandoffRoot = path.join(f.root, 'handoff-policy-root');
+    const separateDir = resolveHandoffDir({}, { project: f.project, data: pruneData }, f.project, { storageDir: separatePolicyHandoffRoot });
+    const separateExpired = path.join(separateDir, 'archive', formatLocalDateFolder(now - 65 * DAY_MS, 'day'), `${formatLocalStamp(now - 65 * DAY_MS)}-seq0-00001111.md`);
+    fs.mkdirSync(path.dirname(separateExpired), { recursive: true });
+    fs.writeFileSync(separateExpired, 'other storage', 'utf8');
+    fs.utimesSync(separateExpired, new Date(now - 65 * DAY_MS), new Date(now - 65 * DAY_MS));
+    fs.writeFileSync(path.join(separateDir, 'LATEST.md'), '# separate\n', 'utf8');
+
+    // Create another old completed job (10d old) and an extra probe log to verify handoffsOnly leaves them untouched
+    const oldJob2 = path.join(pruneData, 'jobs', 'cccccccccccccccccccccccc');
+    fs.mkdirSync(oldJob2, { recursive: true });
+    fs.writeFileSync(path.join(oldJob2, 'job.json'), JSON.stringify({ job_id: 'cccccccccccccccccccccccc', status: 'completed', ended_at: relIso(now, -10 * DAY_MS) }), 'utf8');
+    fs.writeFileSync(path.join(oldJob2, 'receipt.json'), '{"ok":true}', 'utf8');
+    fs.writeFileSync(path.join(oldJob2, 'events.jsonl'), 'keep-when-handoffs-only', 'utf8');
+
+    const projHandoffDir = resolveHandoffDir({}, { project: f.project, data: pruneData }, f.project, { storageDir: handoffStorage });
+    const oldArchMs = now - 65 * DAY_MS;
+    const oldRevMs = now - 10 * DAY_MS;
+    const recentActMs = now - 2 * DAY_MS;
+    const oldArchFile = path.join(projHandoffDir, 'archive', formatLocalDateFolder(oldArchMs, 'day'), `${formatLocalStamp(oldArchMs)}-seq1-aaaa1111.md`);
+    const oldRevFile = path.join(projHandoffDir, 'reviews', formatLocalDateFolder(oldRevMs, 'day'), `${formatLocalStamp(oldRevMs)}-review-diff-bbbb2222.md`);
+    const recentActFile = path.join(projHandoffDir, 'active', formatLocalDateFolder(recentActMs, 'day'), `${formatLocalStamp(recentActMs)}-seq2-cccc3333.md`);
+    const latestDoc = path.join(projHandoffDir, 'LATEST.md');
+    for (const [fp, ts] of [[oldArchFile, oldArchMs], [oldRevFile, oldRevMs], [recentActFile, recentActMs], [latestDoc, recentActMs]]) {
+      fs.mkdirSync(path.dirname(fp), { recursive: true });
+      fs.writeFileSync(fp, 'doc', 'utf8');
+      fs.utimesSync(fp, new Date(ts), new Date(ts));
+    }
+    const policyWithSeparateHandoff = { ...policyWithProbeHome, handoff: { ...(policyWithProbeHome.handoff || {}), storage_dir: separatePolicyHandoffRoot } };
+    const hPreview = pruneBridgeRuntimeCache({ dataRoots: [pruneData], handoffStorageDir: handoffStorage, handoffsOnly: true, policy: policyWithSeparateHandoff, nowMs: now, apply: false });
+    assert.equal(hPreview.handoffs_only, true);
+    assert.equal(hPreview.scanned_jobs, 0, 'handoffsOnly must skip scanning Codex jobs');
+    assert.equal(hPreview.handoffs.deleted_archived_handoffs, 1);
+    assert.equal(hPreview.handoffs.deleted_review_packets, 1);
+    assert.equal(fs.existsSync(oldArchFile), true);
+    const hApplied = pruneBridgeRuntimeCache({ dataRoots: [pruneData], handoffStorageDir: handoffStorage, handoffsOnly: true, policy: policyWithSeparateHandoff, nowMs: now, apply: true });
+    assert.equal(hApplied.handoffs.deleted_archived_handoffs, 1);
+    assert.equal(hApplied.handoffs.deleted_review_packets, 1);
+    assert.equal(fs.existsSync(oldArchFile), false);
+    assert.equal(fs.existsSync(oldRevFile), false);
+    assert.equal(fs.existsSync(recentActFile), true);
+    assert.equal(fs.existsSync(latestDoc), true);
+    assert.equal(fs.existsSync(path.join(oldJob2, 'events.jsonl')), true, 'handoffsOnly must NEVER prune Codex job files');
+    assert.equal(fs.existsSync(separateExpired), true, 'Explicit handoffStorageDir must NOT touch separate policy handoff.storage_dir');
   }
 });
 

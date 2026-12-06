@@ -80,10 +80,11 @@ const DEFAULT_MAINTENANCE = Object.freeze({
 const DEFAULT_CONTEXT_GUARD = Object.freeze({
   enabled: true,
   mode: 'advisory',
-  warn_tokens: 180000,
-  critical_tokens: 280000,
+  warn_tokens: 300000,
+  critical_tokens: 420000,
   warn_tool_rounds: 45,
-  checkpoint_triggers_critical: true
+  checkpoint_triggers_critical: true,
+  stop_auto_handoff: false
 });
 
 const DEFAULT_HANDOFF = Object.freeze({
@@ -91,13 +92,22 @@ const DEFAULT_HANDOFF = Object.freeze({
   block_on_active_tasks: true,
   storage_dir: null,
   title_suffix_style: 'hash',
-  inherit_model: true
+  inherit_model: true,
+  date_folder: 'day',
+  active_retention_days: 14,
+  active_keep_min: 20,
+  archive_expire_days: 60,
+  review_retention_days: 0,
+  review_keep_max: 1,
+  auto_maintain_interval_hours: 24
 });
 
 const DEFAULT_DIFF_REVIEW = Object.freeze({
   mode: 'auto',
   min_changed_lines: 40,
   min_changed_files: 3,
+  complex_min_changed_lines: 150,
+  complex_min_changed_files: 5,
   max_pullbacks_per_diff: 1,
   prefer_reviewer: 'auto'
 });
@@ -182,6 +192,7 @@ const PARAM_CATALOG = Object.freeze([
   { key: 'context_guard.critical_tokens', group: 'context_guard', type: 'integer', min: 40000, max: 3000000, default: DEFAULT_CONTEXT_GUARD.critical_tokens, unit: 'tokens', desc: '单轮上下文红灯换窗阈值（input+cache_read tokens）' },
   { key: 'context_guard.warn_tool_rounds', group: 'context_guard', type: 'integer', min: 0, max: 500, default: DEFAULT_CONTEXT_GUARD.warn_tool_rounds, unit: 'rounds', desc: '单窗工具调用轮数黄灯阈值（0 为不按轮数触发）' },
   { key: 'context_guard.checkpoint_triggers_critical', group: 'context_guard', type: 'boolean', default: DEFAULT_CONTEXT_GUARD.checkpoint_triggers_critical, unit: '', desc: '触发 Antigravity 原生 CHECKPOINT 压缩后是否直接升级为红灯建议换窗' },
+  { key: 'context_guard.stop_auto_handoff', group: 'context_guard', type: 'boolean', default: DEFAULT_CONTEXT_GUARD.stop_auto_handoff, unit: '', desc: '全局默认是否开启红灯 Stop 自动换窗（默认关闭；每个聊天窗可在面板独立开启「换窗」（自动归档旧窗）与「审核」，并在真实换窗时自动继承给新窗）' },
 
   // 10. Handoff & recall
   { key: 'handoff.archive_old_conversation', group: 'handoff', type: 'boolean', default: DEFAULT_HANDOFF.archive_old_conversation, unit: '', desc: '换窗接力完成后是否自动归档旧聊天窗（防误入旧窗）' },
@@ -189,13 +200,22 @@ const PARAM_CATALOG = Object.freeze([
   { key: 'handoff.storage_dir', group: 'handoff', type: 'string', nullable: true, default: DEFAULT_HANDOFF.storage_dir, unit: '', desc: '结构化交接单与温记忆索引的外部存储根目录（null 则回退至运行数据目录）' },
   { key: 'handoff.title_suffix_style', group: 'handoff', type: 'enum', values: ['hash', 'parens'], default: DEFAULT_HANDOFF.title_suffix_style, unit: '', desc: '接力新窗标题序号样式（hash: #2/#3；parens: (2)/(3)）' },
   { key: 'handoff.inherit_model', group: 'handoff', type: 'boolean', default: DEFAULT_HANDOFF.inherit_model, unit: '', desc: '换窗时是否自动继承当前规划主模型与思考强度' },
+  { key: 'handoff.date_folder', group: 'handoff', type: 'enum', values: ['day', 'month'], default: DEFAULT_HANDOFF.date_folder, unit: '', desc: '交接单与审查包的本地日期子目录粒度（day: YYYY-MM-DD；month: YYYY-MM）' },
+  { key: 'handoff.active_retention_days', group: 'handoff', type: 'integer', min: 1, max: 365, default: DEFAULT_HANDOFF.active_retention_days, unit: 'days', desc: '活跃交接单保留在 active/ 的天数（超出且不在最近 N 份内自动移入 archive/）' },
+  { key: 'handoff.active_keep_min', group: 'handoff', type: 'integer', min: 1, max: 200, default: DEFAULT_HANDOFF.active_keep_min, unit: 'files', desc: '无论是否超期，至少保留在 active/ 中的最新交接单份数' },
+  { key: 'handoff.archive_expire_days', group: 'handoff', type: 'integer', min: 0, max: 3650, default: DEFAULT_HANDOFF.archive_expire_days, unit: 'days', desc: '超过活跃保底份数且距创建满 N 天的旧/已归档交接单自动删除（默认 60 天，设 0 表示仅归档不自动删除）' },
+  { key: 'handoff.review_retention_days', group: 'handoff', type: 'integer', min: 0, max: 365, default: DEFAULT_HANDOFF.review_retention_days, unit: 'days', desc: '独立 Diff 审查包（reviews/）保留天数（默认 0=用完即删，仅保留 15 分钟异步读取宽限期）' },
+  { key: 'handoff.review_keep_max', group: 'handoff', type: 'integer', min: 0, max: 200, default: DEFAULT_HANDOFF.review_keep_max, unit: 'files', desc: '每个项目在 reviews/ 最多同时保留的审查包份数（默认 1，超出立即清理最旧包）' },
+  { key: 'handoff.auto_maintain_interval_hours', group: 'handoff', type: 'number', min: 0, max: 720, default: DEFAULT_HANDOFF.auto_maintain_interval_hours, unit: 'h', desc: '写入交接单或审查包时顺带执行自动归档与清理的最小节流间隔（小时，0 关闭自动触发）' },
 
   // 11. Independent diff review
   { key: 'diff_review.mode', group: 'diff_review', type: 'enum', values: ['off', 'advisory', 'auto'], default: DEFAULT_DIFF_REVIEW.mode, unit: '', desc: '重要代码改动收口独立零历史 Diff 审查门禁（off 关闭 / advisory 仅记录 / auto 自动拉回 1 次）' },
   { key: 'diff_review.min_changed_lines', group: 'diff_review', type: 'integer', min: 5, max: 2000, default: DEFAULT_DIFF_REVIEW.min_changed_lines, unit: 'lines', desc: '触发独立 Diff 审查的源码净增删行数门槛' },
   { key: 'diff_review.min_changed_files', group: 'diff_review', type: 'integer', min: 1, max: 50, default: DEFAULT_DIFF_REVIEW.min_changed_files, unit: 'files', desc: '触发独立 Diff 审查的变更源码文件数门槛' },
+  { key: 'diff_review.complex_min_changed_lines', group: 'diff_review', type: 'integer', min: 20, max: 5000, default: DEFAULT_DIFF_REVIEW.complex_min_changed_lines, unit: 'lines', desc: '升级为复杂/高风险大改（优先异构强模型审查）的源码净增删行数门槛' },
+  { key: 'diff_review.complex_min_changed_files', group: 'diff_review', type: 'integer', min: 2, max: 100, default: DEFAULT_DIFF_REVIEW.complex_min_changed_files, unit: 'files', desc: '升级为复杂/高风险大改（优先异构强模型审查）的变更源码文件数门槛' },
   { key: 'diff_review.max_pullbacks_per_diff', group: 'diff_review', type: 'integer', min: 1, max: 5, default: DEFAULT_DIFF_REVIEW.max_pullbacks_per_diff, unit: 'times', desc: '同一 diff 指纹在 Stop 钩子最多触发拉回审查的次数' },
-  { key: 'diff_review.prefer_reviewer', group: 'diff_review', type: 'enum', values: ['auto', 'codex', 'subagent', 'pool'], default: DEFAULT_DIFF_REVIEW.prefer_reviewer, unit: '', desc: '推荐使用的零历史独立审查通道（auto 按双端额度自动选择）' }
+  { key: 'diff_review.prefer_reviewer', group: 'diff_review', type: 'enum', values: ['auto', 'codex', 'subagent', 'pool'], default: DEFAULT_DIFF_REVIEW.prefer_reviewer, unit: '', desc: '推荐使用的零历史独立审查通道（auto 按改动复杂度与双端额度自动选择强模型）' }
 ]);
 
 const PARAM_BY_KEY = Object.freeze(Object.fromEntries(PARAM_CATALOG.map(spec => [spec.key, spec])));

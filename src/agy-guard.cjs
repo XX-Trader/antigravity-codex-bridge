@@ -6,6 +6,8 @@ const crypto = require('node:crypto');
 const { saveAtomic, isAgyQuotaError } = require('./routing-policy.cjs');
 
 const WRITE_TOOL_RE = /(?:^|[_/.:-])(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|apply_patch)$/i;
+const DOC_ONLY_EXT_RE = /\.(?:md|markdown|txt|rst)$/i;
+const PLAN_REVIEW_ROLE_RE = /(?:plan.?review|arch(?:itecture)?.?review|scheme.?review|diff.?review|independent.?review|方案审|架构审|前置审|独立审查|代码审查)/i;
 const EXEC_TOOL_RE = /(?:^|[_/.:-])(?:run_command|invoke_subagent|run_workflow|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|apply_patch)$/i;
 const AUTH_OR_POLICY_ERR_RE = /\b(?:401|403)\b|unauthenticated|invalid.*(?:api[_ -]?key|token|credential)|permission_denied|blocked by policy|\[AGY_LOOP_GUARD\]|\[AGY_REVIEW_REQUIRED\]/i;
 
@@ -115,6 +117,56 @@ function isReadOnlySubagentCall(toolName, args) {
   return String(args?.TypeName || args?.typeName || args?.type_name || '').trim().toLowerCase() === 'research';
 }
 
+function isPlanReviewSubagentCall(toolName, args) {
+  if (!/(?:^|[_/.:-])invoke_subagent$/i.test(toolName || '')) return false;
+  const model = String(args?.Model || args?.model || '').trim().toLowerCase();
+  const role = String(args?.Role || args?.role || '').trim();
+  return model === 'inherit' && PLAN_REVIEW_ROLE_RE.test(role);
+}
+
+function isDocOnlyWriteArgs(args) {
+  const target = String(args?.Path || args?.path || args?.TargetFile || args?.target_file || args?.FilePath || args?.filePath || '').trim();
+  return Boolean(target && DOC_ONLY_EXT_RE.test(target));
+}
+
+function isConversationReviewDisabled(policyPath, scope, convId, explicitStateFile = null) {
+  if (!convId) return false;
+  const stateFile = explicitStateFile || (policyPath
+    ? path.join(path.dirname(policyPath), 'context-guard-state.json')
+    : (typeof scope === 'string' ? path.join(path.resolve(scope), 'context-guard-state.json') : (scope?.data ? path.join(path.resolve(scope.data), 'context-guard-state.json') : null)));
+  if (!stateFile || !fs.existsSync(stateFile)) return false;
+  try {
+    const doc = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    const pref = doc?.conversation_prefs?.[convId];
+    return Boolean(pref && pref.auto_diff_review === false);
+  } catch {
+    return false;
+  }
+}
+
+function isHostModelStrongForPlanReview(modelName, projectPolicy = {}) {
+  const raw = String(modelName || '').trim().toLowerCase();
+  if (!raw) return false;
+  const expert = String(projectPolicy?.agy_host_models?.expert || '').trim().toLowerCase();
+  const quantThinking = String(projectPolicy?.thinking_model || projectPolicy?.thinking_models?.quant || '').trim().toLowerCase();
+  if ((expert && raw.includes(expert)) || (quantThinking && raw.includes(quantThinking))) return true;
+  const standard = String(projectPolicy?.agy_host_models?.standard || '').trim().toLowerCase();
+  if (standard && raw.includes(standard)) return false;
+  if (/(?:flash|lite|mini|nano|haiku)/i.test(raw)) return false;
+  // If expert is explicitly configured and host model does not match it, only allow strong complex/opus/carbon models
+  return /(?:carbon|opus|neon|xhigh|max)/i.test(raw);
+}
+
+function findRecentAgyPlanReview(stateFile, convId, validHours = 12, nowMs = Date.now()) {
+  if (!stateFile || !convId || validHours <= 0) return null;
+  const state = loadGuardState(stateFile);
+  const rev = state.conversations?.[convId]?.last_agy_plan_review;
+  if (!rev || typeof rev !== 'object' || !rev.at) return null;
+  const atMs = Date.parse(rev.at);
+  if (!Number.isFinite(atMs) || atMs < nowMs - validHours * 3600 * 1000) return null;
+  return rev;
+}
+
 function findRecentCodexReview(scope, validHours = 12, conversationId = null, nowMs = Date.now()) {
   const dataRoot = typeof scope === 'string' ? scope : scope?.data;
   if (!dataRoot || validHours <= 0) return null;
@@ -209,7 +261,8 @@ function findRecentCodexReview(scope, validHours = 12, conversationId = null, no
 function recordToolOutcome(payload, scope, projectPolicy, options = {}) {
   const name = payload?.toolCall?.name || '';
   const args = payload?.toolCall?.args || {};
-  if (!EXEC_TOOL_RE.test(name) || isReadOnlySubagentCall(name, args)) return { recorded: false };
+  const isPlanReviewSub = isPlanReviewSubagentCall(name, args);
+  if (!EXEC_TOOL_RE.test(name) || (isReadOnlySubagentCall(name, args) && !isPlanReviewSub)) return { recorded: false };
 
   const nowMs = options.nowMs ?? Date.now();
   const stateFile = options.guardStateFile || defaultGuardStatePath(options.policyPath, scope);
@@ -234,7 +287,7 @@ function recordToolOutcome(payload, scope, projectPolicy, options = {}) {
       recent_failures: []
     };
 
-    // A new human turn resets prior loop-guard counters cleanly.
+    // A new human turn resets prior loop-guard counters cleanly while preserving valid 12h plan review receipts.
     if (inputHash && entry.last_user_input_hash && inputHash !== entry.last_user_input_hash) {
       entry = {
         consecutive_failures: 0,
@@ -243,7 +296,8 @@ function recordToolOutcome(payload, scope, projectPolicy, options = {}) {
         tripped: false,
         trip_reason: null,
         last_user_input_hash: inputHash,
-        recent_failures: []
+        recent_failures: [],
+        ...(entry.last_agy_plan_review ? { last_agy_plan_review: entry.last_agy_plan_review } : {})
       };
     } else if (inputHash) {
       entry.last_user_input_hash = inputHash;
@@ -257,6 +311,13 @@ function recordToolOutcome(payload, scope, projectPolicy, options = {}) {
       entry.trip_reason = null;
       entry.last_success_tool = name;
       entry.last_success_at = new Date(nowMs).toISOString();
+      if (isPlanReviewSubagentCall(name, args) && isHostModelStrongForPlanReview(payload?.modelName || options.modelName || '', projectPolicy)) {
+        entry.last_agy_plan_review = {
+          at: new Date(nowMs).toISOString(),
+          model: payload?.modelName || options.modelName || 'inherit-top-gemini',
+          role: String(args?.Role || args?.role || 'Plan Reviewer').slice(0, 80)
+        };
+      }
       state.conversations[convId] = entry;
       persistGuardState(stateFile, state);
       return { recorded: true, outcome: 'success_reset', entry };
@@ -345,19 +406,33 @@ function checkAgyExecutionGate(payload, scope, projectPolicy, options = {}) {
     }
   }
 
-  // 2. Hybrid Review-Before-AGY Gate (off | advisory | strict)
+  // 2. Hybrid Review-Before-AGY Gate (off | advisory | strict):
+  //    Priority 1: Codex review_only (astra); Priority 2 (when Codex unavailable): top Gemini (expert/inherit Plan Reviewer).
+  //    Honors per-conversation bottom-bar "审核" switch when explicitly toggled OFF.
   const gateLevel = guardCfg.review_gate || 'advisory';
-  const requiresWriteReview = WRITE_TOOL_RE.test(name) || /(?:^|[_/.:-])(?:invoke_subagent|run_workflow)$/i.test(name);
-  const reviewLookupNeeded = gateLevel === 'strict' || (gateLevel === 'advisory' && projectPolicy?.review_category === 'quant');
+  const convReviewOff = isConversationReviewDisabled(options.policyPath, scope, payload?.conversationId || null, options.contextGuardStateFile);
+  const isSelfPlanReview = isPlanReviewSubagentCall(name, args);
+  const isDocWrite = WRITE_TOOL_RE.test(name) && isDocOnlyWriteArgs(args);
+  const requiresWriteReview = !isSelfPlanReview && !isDocWrite && (WRITE_TOOL_RE.test(name) || /(?:^|[_/.:-])(?:invoke_subagent|run_workflow)$/i.test(name));
+  const reviewLookupNeeded = !convReviewOff && (gateLevel === 'strict' || (gateLevel === 'advisory' && projectPolicy?.review_category === 'quant'));
   if (reviewLookupNeeded && requiresWriteReview) {
     const validHours = guardCfg.review_valid_hours ?? 12;
     const review = findRecentCodexReview(scope, validHours, payload?.conversationId || null, nowMs);
     if (!review) {
+      const expertName = String(projectPolicy?.agy_host_models?.expert || '').trim();
+      const expertLabel = expertName ? `本机顶配 Gemini（${expertName}）` : '本机顶配 Gemini';
+      const agyPlanRev = findRecentAgyPlanReview(stateFile, convId, validHours, nowMs);
+      if (agyPlanRev) {
+        return {
+          blocked: false,
+          advisory: `已关联 Gemini 顶配前置方案审核（${agyPlanRev.model} · ${agyPlanRev.role}）。`
+        };
+      }
       if (options.codexExhausted === true) {
         if (gateLevel === 'strict' || projectPolicy?.review_category === 'quant') {
           return {
             blocked: false,
-            advisory: '提示：当前 Codex 周额度已 100% 耗尽，先审后做门禁已自动免除 codex_run(review_only=true) 以防死锁；重要改动前请先派 AGY 只读 research 子代理完成独立核查。'
+            advisory: `提示：当前 Codex（astra）周额度已 100% 耗尽，先审后做硬拦截已自动免除以防死锁；开始修改前请其次使用${expertLabel}新建 invoke_subagent(Model="inherit", Role="Plan Reviewer") 完成独立方案审核后再动手。`
           };
         }
         return { blocked: false };
@@ -366,13 +441,13 @@ function checkAgyExecutionGate(payload, scope, projectPolicy, options = {}) {
         return {
           blocked: true,
           kind: 'review_required',
-          reason: `[AGY_REVIEW_REQUIRED] 当前项目启用了“先审后做”硬门禁（strict）：最近 ${validHours} 小时内未找到已通过的 Codex 独立只读审核回执。请先调用一次 codex_run(review_only=true) 获取独立审核通过，再由 AGY 低成本子代理实施（只读 read_file / research 子代理不受阻；如需放宽可运行 scripts/Mode.ps1 agy-review-gate --level advisory）。`
+          reason: `[AGY_REVIEW_REQUIRED] 当前项目启用了“动手前方案审核”硬门禁（strict）：最近 ${validHours} 小时内未找到已通过的前置方案审核回执。为保证方案正确性，开始写代码前请优先调用 codex_run(review_only=true) 让 astra 独立只读审核方案（若 Codex 不可用，其次使用${expertLabel}新建 invoke_subagent(Model="inherit", Role="Plan Reviewer") 审核方案），审核通过后再开始实施（只读 read_file / research / Plan Reviewer 审核子代理及纯文档写入不受阻；底栏关闭「审核」开关可对本窗临时放行）。`
         };
       }
       if (gateLevel === 'advisory' && projectPolicy?.review_category === 'quant') {
         return {
           blocked: false,
-          advisory: '提示：当前量化项目近期尚无 Codex review_only 审核记录；若涉及核心策略/数据/PIT 改动，建议先跑一次 codex_run(review_only=true) 独立审核后再交 AGY 实施。'
+          advisory: `提示：当前量化项目近期尚无前置方案审核记录；动手修改核心策略/数据/PIT 前，请优先调用 codex_run(review_only=true) 让 astra 审核方案（其次使用${expertLabel}独立审核）。`
         };
       }
     } else {

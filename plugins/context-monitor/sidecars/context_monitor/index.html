@@ -9,106 +9,96 @@
   <style>
     :root {
       color-scheme: light;
-      --bg: var(--background, #f6f7f9);
-      --card: var(--card, #ffffff);
-      --muted: var(--muted, #eef0f3);
+      --bg: transparent;
+      --card: color-mix(in srgb, var(--card-bg, #ffffff) 64%, transparent);
+      --muted: rgba(15, 23, 42, 0.05);
       --fg: var(--foreground, #171a1f);
       --fg-muted: var(--muted-foreground, #5f6874);
-      --border: var(--border, rgba(0, 0, 0, 0.09));
+      --border: var(--border, rgba(15, 23, 42, 0.11));
       --primary: var(--primary, #2563eb);
       --font: var(--font-family, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif);
       --mono: var(--editor-font-family, ui-monospace, SFMono-Regular, Consolas, monospace);
       --green: #16a34a;
       --yellow: #eab308;
       --red: #dc2626;
-      --housing: #1c2028;
-      --housing-border: #323947;
+      --housing: rgba(20, 24, 32, 0.88);
+      --housing-border: rgba(255, 255, 255, 0.15);
     }
     :root[data-theme="dark"] {
       color-scheme: dark;
+      --card: rgba(255, 255, 255, 0.045);
+      --muted: rgba(255, 255, 255, 0.055);
+      --border: rgba(255, 255, 255, 0.10);
       --green: #22c55e;
       --yellow: #facc15;
       --red: #ef4444;
-      --housing: #12151b;
-      --housing-border: #2c3342;
+      --housing: rgba(12, 15, 22, 0.86);
+      --housing-border: rgba(255, 255, 255, 0.14);
     }
     * { box-sizing: border-box; }
-    body {
+    html, body {
       margin: 0;
-      padding: 12px;
-      background: var(--bg);
+      padding: 0;
+      background: transparent;
       color: var(--fg);
       font-family: var(--font);
       font-size: 12.5px;
       line-height: 1.45;
     }
-    .wrap { display: flex; flex-direction: column; gap: 10px; max-width: 560px; margin: 0 auto; }
-    .topbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .title-group { display: flex; align-items: center; gap: 8px; }
-    .title { font-size: 13.5px; font-weight: 700; margin: 0; }
+    body { padding: 9px; }
+    .wrap { display: flex; flex-direction: column; gap: 7px; max-width: 520px; margin: 0 auto; }
+
+    /* 清爽两行顶栏 */
+    .topbar { display: flex; flex-direction: column; gap: 7px; }
+    .topbar-row1 { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .topbar-row2 { display: flex; align-items: center; gap: 6px; }
+    .title { font-size: 13.5px; font-weight: 700; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .live-pill {
-      display: inline-flex; align-items: center; gap: 5px;
-      font-size: 11px; color: var(--fg-muted);
+      display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
+      font-size: 11px; color: var(--fg-muted); white-space: nowrap;
       background: var(--muted); border: 1px solid var(--border);
-      border-radius: 999px; padding: 2px 8px;
+      backdrop-filter: blur(10px); border-radius: 999px; padding: 2px 9px;
     }
-    .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+    .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
     .live-pill.paused .live-dot { background: var(--fg-muted); }
-    .controls { display: flex; align-items: center; gap: 6px; }
     select, button {
       font: inherit; color: var(--fg); background: var(--card);
-      border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; cursor: pointer;
+      border: 1px solid var(--border); border-radius: 8px; padding: 5px 9px; cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
     }
-    select { max-width: 145px; font-size: 11.5px; font-family: var(--mono); }
+    select { flex: 1; min-width: 0; font-size: 12px; font-family: var(--font); text-overflow: ellipsis; backdrop-filter: blur(10px); }
+    button { flex-shrink: 0; white-space: nowrap; backdrop-filter: blur(10px); }
     button:hover { border-color: var(--primary); }
+    button:active { transform: scale(0.96); }
 
     .card {
       background: var(--card);
+      backdrop-filter: blur(16px) saturate(140%);
+      -webkit-backdrop-filter: blur(16px) saturate(140%);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 12px;
+      padding: 9px 10px;
     }
 
     /* 物理红黄绿交通信号灯主体 */
     .hero { display: flex; align-items: center; gap: 14px; }
     .traffic-housing {
-      flex-shrink: 0;
-      width: 48px;
-      padding: 8px 0;
-      background: linear-gradient(180deg, #252b36 0%, var(--housing) 100%);
-      border: 2px solid var(--housing-border);
-      border-radius: 16px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 8px;
-      box-shadow: inset 0 2px 4px rgba(255, 255, 255, 0.08), 0 4px 12px rgba(0, 0, 0, 0.25);
+      flex-shrink: 0; width: 46px; padding: 8px 0;
+      background: var(--housing); border: 1.5px solid var(--housing-border);
+      border-radius: 15px; display: flex; flex-direction: column; align-items: center; gap: 7px;
+      box-shadow: inset 0 1px 3px rgba(255, 255, 255, 0.08), 0 4px 12px rgba(0, 0, 0, 0.22);
     }
     .lamp {
-      position: relative;
-      width: 26px;
-      height: 26px;
-      border-radius: 50%;
-      border: 1.5px solid rgba(0, 0, 0, 0.55);
-      transition: all 0.25s ease;
-      overflow: hidden;
+      position: relative; width: 24px; height: 24px; border-radius: 50%;
+      border: 1.5px solid rgba(0, 0, 0, 0.5); transition: all 0.22s ease; overflow: hidden;
     }
-    /* 玻璃高光与遮檐质感 */
     .lamp::before {
-      content: "";
-      position: absolute;
-      top: 3px;
-      left: 5px;
-      width: 9px;
-      height: 5px;
-      border-radius: 50%;
-      background: rgba(255, 255, 255, 0.28);
-      transform: rotate(-18deg);
+      content: ""; position: absolute; top: 3px; left: 5px; width: 8px; height: 4px;
+      border-radius: 50%; background: rgba(255, 255, 255, 0.28); transform: rotate(-18deg);
     }
     .lamp-red { background: radial-gradient(circle at 35% 35%, #5c2222, #2b1111); }
     .lamp-yellow { background: radial-gradient(circle at 35% 35%, #5b4b18, #2b2209); }
     .lamp-green { background: radial-gradient(circle at 35% 35%, #1d4d2c, #0d2415); }
-
     .lamp-red.on {
       background: radial-gradient(circle at 35% 35%, #fca5a5 0%, #ef4444 45%, #b91c1c 100%);
       box-shadow: 0 0 12px 3px rgba(239, 68, 68, 0.72), 0 0 24px 6px rgba(239, 68, 68, 0.35);
@@ -130,48 +120,86 @@
     .hero-info { flex: 1; min-width: 0; }
     .status-badge {
       display: inline-flex; align-items: center; gap: 6px;
-      font-size: 11.5px; font-weight: 700; padding: 2px 8px; border-radius: 6px;
+      font-size: 11.5px; font-weight: 700; padding: 2px 9px; border-radius: 999px;
     }
-    .status-badge.green { background: rgba(34, 197, 94, 0.14); color: var(--green); }
-    .status-badge.yellow { background: rgba(234, 179, 8, 0.18); color: var(--yellow); }
-    .status-badge.red { background: rgba(239, 68, 68, 0.16); color: var(--red); }
+    .status-badge.green { background: rgba(34, 197, 94, 0.16); color: var(--green); }
+    .status-badge.yellow { background: rgba(234, 179, 8, 0.20); color: var(--yellow); }
+    .status-badge.red { background: rgba(239, 68, 68, 0.18); color: var(--red); }
 
-    .token-big {
-      font-family: var(--mono);
-      font-size: 26px;
-      font-weight: 800;
-      letter-spacing: -0.5px;
-      margin: 4px 0 2px;
-      line-height: 1.15;
-    }
-    .token-unit { font-size: 12px; font-weight: 500; color: var(--fg-muted); margin-left: 4px; }
+    .token-big { font-family: var(--mono); font-size: 25px; font-weight: 800; letter-spacing: -0.5px; margin: 4px 0 2px; line-height: 1.15; }
+    .token-unit { font-size: 11.5px; font-weight: 500; color: var(--fg-muted); margin-left: 4px; }
     .reasons { font-size: 11.5px; color: var(--fg-muted); margin-top: 4px; word-break: break-word; }
 
     /* 水位刻度进度条 */
     .gauge-wrap { margin-top: 10px; }
-    .gauge-track {
-      position: relative; height: 10px; border-radius: 999px;
-      background: var(--muted); overflow: visible; border: 1px solid var(--border);
-    }
-    .gauge-fill {
-      height: 100%; border-radius: 999px; transition: width 0.3s ease, background 0.3s ease;
-    }
-    .gauge-mark {
-      position: absolute; top: -3px; bottom: -3px; width: 2px; border-radius: 1px;
-    }
+    .gauge-track { position: relative; height: 9px; border-radius: 999px; background: var(--muted); overflow: visible; border: 1px solid var(--border); }
+    .gauge-fill { height: 100%; border-radius: 999px; transition: width 0.24s ease, background 0.24s ease; }
+    .gauge-mark { position: absolute; top: -3px; bottom: -3px; width: 2px; border-radius: 1px; }
     .gauge-mark.warn { background: var(--yellow); }
     .gauge-mark.crit { background: var(--red); }
-    .gauge-labels {
-      display: flex; justify-content: space-between; font-size: 10.5px;
-      color: var(--fg-muted); font-family: var(--mono); margin-top: 4px;
-    }
+    .gauge-labels { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--fg-muted); font-family: var(--mono); margin-top: 4px; }
 
-    /* 6 宫格统计 */
-    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-    .stat {
-      background: var(--muted); border: 1px solid var(--border);
-      border-radius: 8px; padding: 8px 10px;
+    /* 上下文构成条 */
+    .bd-head { font-size: 11.5px; color: var(--fg-muted); margin-bottom: 6px; display: flex; justify-content: space-between; }
+    .bd-bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; gap: 1px; background: var(--muted); }
+    .bd-legend { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 12px; margin-top: 7px; font-size: 11px; color: var(--fg-muted); }
+    .bd-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+    .bd-sw { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
+
+    /* 现代化单手快捷控制区 */
+    .ctrl-title { font-size: 11.5px; font-weight: 700; color: var(--fg-muted); margin-bottom: 9px; display: flex; justify-content: space-between; align-items: center; }
+    .ctrl-status { font-size: 10.5px; font-weight: 600; color: var(--primary); }
+    .switch-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 8px; }
+    .sw-chip {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 6px 9px; border-radius: 9px;
+      background: var(--muted); border: 1px solid var(--border); color: var(--fg);
     }
+    .sw-chip:disabled { opacity: 0.38; cursor: not-allowed; }
+    .sw-chip.on { background: rgba(37, 99, 235, 0.14); border-color: rgba(59, 130, 246, 0.55); }
+    .sw-chip.warn.on { background: rgba(234, 179, 8, 0.15); border-color: rgba(234, 179, 8, 0.55); }
+    .sw-lbl { font-size: 11px; font-weight: 600; white-space: nowrap; }
+    .sw-track { position: relative; width: 32px; height: 17px; border-radius: 999px; background: rgba(148, 163, 184, 0.35); transition: background 0.18s ease; }
+    .sw-knob {
+      position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%;
+      background: #ffffff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+      transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .sw-chip.on .sw-track { background: #3b82f6; }
+    .sw-chip.warn.on .sw-track { background: #eab308; }
+    .sw-chip.on .sw-knob { transform: translateX(15px); }
+    .manual-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 8px; }
+    .manual-btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      padding: 6px 9px; border-radius: 9px; font-size: 11px; font-weight: 700;
+      background: rgba(59, 130, 246, 0.12); border: 1px solid rgba(59, 130, 246, 0.35); color: var(--fg);
+    }
+    .manual-btn.review { background: rgba(34, 197, 94, 0.12); border-color: rgba(34, 197, 94, 0.35); }
+
+    .slider-row { display: flex; align-items: center; gap: 7px; margin-top: 7px; }
+    .sl-label { width: 34px; font-size: 11.5px; font-weight: 700; flex-shrink: 0; }
+    .sl-label.warn { color: var(--yellow); }
+    .sl-label.crit { color: var(--red); }
+    .step-btn {
+      width: 24px; height: 24px; padding: 0; border-radius: 999px;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-weight: 700; font-size: 13px; background: var(--muted);
+    }
+    input[type="range"] {
+      -webkit-appearance: none; appearance: none; flex: 1; min-width: 0;
+      height: 4px; border-radius: 999px; background: var(--muted); outline: none; cursor: pointer;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none; appearance: none; width: 15px; height: 15px; border-radius: 50%;
+      background: #ffffff; border: 2px solid var(--primary); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3); cursor: pointer;
+    }
+    input[type="range"].warn-sl::-webkit-slider-thumb { border-color: var(--yellow); }
+    input[type="range"].crit-sl::-webkit-slider-thumb { border-color: var(--red); }
+    .sl-val { width: 42px; text-align: right; font-family: var(--mono); font-size: 11.5px; font-weight: 700; flex-shrink: 0; }
+
+    /* 4 宫格统计 */
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .stat { background: var(--card); backdrop-filter: blur(12px); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; }
     .stat-label { font-size: 11px; color: var(--fg-muted); }
     .stat-val { font-family: var(--mono); font-size: 14px; font-weight: 700; margin-top: 2px; word-break: break-all; }
     .stat-val.danger { color: var(--red); }
@@ -179,7 +207,7 @@
 
     /* 趋势折线图 */
     .chart-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 11.5px; color: var(--fg-muted); }
-    svg.trend { width: 100%; height: 86px; display: block; overflow: visible; }
+    svg.trend { width: 100%; height: 82px; display: block; overflow: visible; }
 
     /* 命令操作 */
     .cmd-box { display: flex; flex-direction: column; gap: 6px; }
@@ -187,7 +215,7 @@
     .cmd-code {
       flex: 1; min-width: 0; font-family: var(--mono); font-size: 11px;
       background: var(--muted); border: 1px solid var(--border);
-      border-radius: 6px; padding: 5px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      border-radius: 7px; padding: 5px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
     .footer { font-size: 10.5px; color: var(--fg-muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px; }
   </style>
@@ -195,11 +223,11 @@
 <body>
   <div class="wrap">
     <div class="topbar">
-      <div class="title-group">
+      <div class="topbar-row1">
         <h1 class="title">上下文 Token 水位</h1>
         <span id="live-pill" class="live-pill"><span class="live-dot"></span><span id="live-text">实时</span></span>
       </div>
-      <div class="controls">
+      <div class="topbar-row2">
         <select id="conv-select" title="选择会话"></select>
         <button id="refresh-btn" type="button" title="立即刷新">刷新</button>
       </div>
@@ -227,10 +255,54 @@
         </div>
         <div class="gauge-labels">
           <span>0</span>
-          <span id="lbl-warn">黄灯 180k</span>
-          <span id="lbl-crit">红灯 280k</span>
-          <span id="lbl-scale">350k</span>
+          <span id="lbl-warn">黄灯 300k</span>
+          <span id="lbl-crit">红灯 420k</span>
+          <span id="lbl-scale">525k</span>
         </div>
+      </div>
+    </div>
+
+    <div id="bd-card" class="card" hidden>
+      <div class="bd-head">
+        <span>上下文构成（谁在占空间）</span>
+        <span id="bd-total">-</span>
+      </div>
+      <div id="bd-bar" class="bd-bar"></div>
+      <div id="bd-legend" class="bd-legend"></div>
+    </div>
+
+    <div class="card">
+      <div class="ctrl-title">
+        <span>单手快捷控制（异步保存即时生效）</span>
+        <span id="save-hint" class="ctrl-status"></span>
+      </div>
+      <div class="switch-grid">
+        <button id="tg-auto" class="sw-chip" type="button" role="switch" aria-checked="false" title="换窗：当本窗上下文超过红灯或压缩时，自动整理交接开新窗口并自动归档旧窗（默认关，各窗独立，换窗自动继承）">
+          <span class="sw-lbl">自动换窗</span>
+          <span class="sw-track"><span class="sw-knob"></span></span>
+        </button>
+        <button id="tg-review" class="sw-chip" type="button" role="switch" aria-checked="true" title="审核：复杂/高风险源码修改完成后，按额度优先自动交由 Gemini 强模型或 Codex 独立审查（Claude 池仅限量化项目审核；各窗独立，换窗自动继承）">
+          <span class="sw-lbl">自动审核</span>
+          <span class="sw-track"><span class="sw-knob"></span></span>
+        </button>
+      </div>
+      <div class="manual-grid">
+        <button id="btn-manual-handoff" class="manual-btn" type="button" title="复制防失忆手动换窗指令，粘贴至聊天框发送即可立即换窗并归档旧窗">↻ 手动换窗</button>
+        <button id="btn-manual-review" class="manual-btn review" type="button" title="复制独立强模型 Diff 审查指令，粘贴至聊天框发送即可立即审核">✦ 手动审核</button>
+      </div>
+      <div class="slider-row">
+        <span class="sl-label warn">黄灯</span>
+        <button id="w-minus" class="step-btn" type="button">−</button>
+        <input id="w-range" class="warn-sl" type="range" min="40" max="980" step="20" value="300">
+        <button id="w-plus" class="step-btn" type="button">+</button>
+        <span id="w-val" class="sl-val">300k</span>
+      </div>
+      <div class="slider-row">
+        <span class="sl-label crit">红灯</span>
+        <button id="c-minus" class="step-btn" type="button">−</button>
+        <input id="c-range" class="crit-sl" type="range" min="80" max="1000" step="20" value="420">
+        <button id="c-plus" class="step-btn" type="button">+</button>
+        <span id="c-val" class="sl-val">420k</span>
       </div>
     </div>
 
@@ -259,10 +331,10 @@
 
     <div class="card">
       <div class="chart-head">
-        <span>最近响应上下文增长轨迹（仅主窗口，不含子代理）</span>
+        <span>最近响应上下文增长轨迹（仅主窗口）</span>
         <span id="chart-points">0 个采样点</span>
       </div>
-      <svg id="trend-svg" class="trend" viewBox="0 0 360 86" preserveAspectRatio="none"></svg>
+      <svg id="trend-svg" class="trend" viewBox="0 0 360 82" preserveAspectRatio="none"></svg>
     </div>
 
     <div class="card cmd-box">
@@ -287,6 +359,15 @@
       const $ = id => document.getElementById(id);
       let pinnedConv = '';
       let timer = null;
+      let pollAbortCtrl = null;
+      let pollInFlight = false;
+      let lastData = null;
+      let lastBreakdownByConv = { id: null, breakdown: null };
+      let hintTimer = null;
+      let flushTimer = null;
+      let pendingPatch = {};
+      let settingsSeq = 0;
+      let optimisticUntilMs = 0;
 
       function syncTheme() {
         const probe = document.createElement('span');
@@ -315,18 +396,121 @@
         return params.get('conversationId') || '';
       }
 
-      async function fetchJson(url) {
+      async function fetchJson(url, opts = { method: 'GET' }) {
         const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
-        const res = await f(url, { method: 'GET' });
+        const res = await f(url, opts);
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.json();
       }
 
+      function flashHint(text) {
+        $('save-hint').textContent = text;
+        clearTimeout(hintTimer);
+        hintTimer = setTimeout(() => { $('save-hint').textContent = ''; }, 1600);
+      }
+
+      function recomputeLocalLevel(data) {
+        const m = data?.metrics || {};
+        const c = data?.config || {};
+        if (!m.available) { data.level = 'green'; return; }
+        const cur = m.latest_context_tokens || 0;
+        const ckpt = m.checkpoint_count || 0;
+        const reasons = [];
+        const isRedTok = cur >= (c.critical_tokens || 420000);
+        const isRedCk = Boolean(c.checkpoint_triggers_critical !== false && ckpt >= 1);
+        if (isRedTok) reasons.push(`单轮上下文已达 ${cur.toLocaleString('en-US')} >= 红灯 ${(c.critical_tokens || 420000).toLocaleString('en-US')}`);
+        if (isRedCk) reasons.push(`已触发原生 CHECKPOINT 压缩 ${ckpt} 次`);
+        if (isRedTok || isRedCk) { data.level = 'red'; data.reasons = reasons; return; }
+        const isWarnTok = cur >= (c.warn_tokens || 300000);
+        const isWarnRnd = (c.warn_tool_rounds || 0) > 0 && (m.tool_rounds || 0) >= c.warn_tool_rounds;
+        if (isWarnTok) reasons.push(`单轮上下文已达 ${cur.toLocaleString('en-US')} >= 黄灯 ${(c.warn_tokens || 300000).toLocaleString('en-US')}`);
+        if (isWarnRnd) reasons.push(`工具往返已达 ${m.tool_rounds} >= ${c.warn_tool_rounds} 轮`);
+        if (isWarnTok || isWarnRnd) { data.level = 'yellow'; data.reasons = reasons; return; }
+        data.level = 'green';
+        data.reasons = ['上下文保持轻量，处于高准确率区间'];
+      }
+
+      function queueSettingsPatch(patch, debounceMs = 0) {
+        const targetCid = String(lastData?.conversation_id || '').trim();
+        if (!lastData || !targetCid) {
+          flashHint('请先发送第一条消息创建会话');
+          return;
+        }
+        optimisticUntilMs = Date.now() + 1800;
+
+        const next = {
+          ...lastData,
+          config: { ...(lastData.config || {}) },
+          conversation_prefs: { ...(lastData.conversation_prefs || { has_override: false, auto_handoff: false, archive_old: false, auto_diff_review: null }) }
+        };
+        if (patch.auto_handoff !== undefined) {
+          next.conversation_prefs.has_override = true;
+          next.conversation_prefs.auto_handoff = Boolean(patch.auto_handoff);
+          next.conversation_prefs.archive_old = Boolean(patch.auto_handoff);
+        }
+        if (patch.auto_diff_review !== undefined) {
+          next.conversation_prefs.has_override = true;
+          next.conversation_prefs.auto_diff_review = Boolean(patch.auto_diff_review);
+          next.effective_auto_diff_review = Boolean(patch.auto_diff_review);
+        }
+        if (patch.warn_tokens !== undefined) {
+          next.config.warn_tokens = patch.warn_tokens;
+          if ((next.config.critical_tokens || 420000) < next.config.warn_tokens + 20000) {
+            next.config.critical_tokens = Math.min(2000000, next.config.warn_tokens + 20000);
+          }
+        }
+        if (patch.critical_tokens !== undefined) {
+          next.config.critical_tokens = Math.max(patch.critical_tokens, (next.config.warn_tokens || 300000) + 20000);
+        }
+        recomputeLocalLevel(next);
+        render(next);
+
+        pendingPatch = {
+          ...pendingPatch,
+          ...patch,
+          conversation_id: targetCid,
+          scope: 'conversation'
+        };
+
+        clearTimeout(flushTimer);
+        if (debounceMs <= 0) void flushPendingSettings(true);
+        else flushTimer = setTimeout(() => { void flushPendingSettings(true); }, debounceMs);
+      }
+
+      async function flushPendingSettings(allowApply = true) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+        const payload = pendingPatch;
+        pendingPatch = {};
+        if (!payload || !Object.keys(payload).length) return;
+        const reqSeq = ++settingsSeq;
+        try {
+          const out = await fetchJson('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          if (!allowApply || reqSeq !== settingsSeq) return;
+          if (out?.ok === false) flashHint(out.error || '保存失败');
+          else {
+            flashHint('已保存');
+            if (lastData && payload.conversation_id === lastData.conversation_id) {
+              lastData.config = { ...(lastData.config || {}), ...(out.config || {}) };
+              if (out.conversation_prefs) lastData.conversation_prefs = out.conversation_prefs;
+              recomputeLocalLevel(lastData);
+              render(lastData);
+            }
+          }
+        } catch {
+          if (allowApply && reqSeq === settingsSeq) flashHint('保存失败');
+        }
+      }
+
       function renderChart(series, warnTokens, critTokens) {
         const svg = $('trend-svg');
-        const W = 360, H = 86, pad = 6;
+        const W = 360, H = 82, pad = 6;
         if (!Array.isArray(series) || series.length === 0) {
-          svg.innerHTML = `<text x="180" y="46" text-anchor="middle" fill="var(--fg-muted)" font-size="11">暂无 token 采样点</text>`;
+          svg.innerHTML = `<text x="180" y="44" text-anchor="middle" fill="var(--fg-muted)" font-size="11">暂无 token 采样点</text>`;
           $('chart-points').textContent = '0 个采样点';
           return;
         }
@@ -334,27 +518,31 @@
         const maxVal = Math.max(critTokens * 1.15, ...series.map(p => p.tokens || 0), 10000);
         const toX = i => series.length === 1 ? W / 2 : pad + (i / (series.length - 1)) * (W - pad * 2);
         const toY = v => H - pad - (Math.min(v, maxVal) / maxVal) * (H - pad * 2);
-
-        const warnY = toY(warnTokens);
-        const critY = toY(critTokens);
         const pts = series.map((p, i) => `${toX(i).toFixed(1)},${toY(p.tokens).toFixed(1)}`).join(' ');
         const last = series[series.length - 1];
-        const lastX = toX(series.length - 1).toFixed(1);
-        const lastY = toY(last.tokens).toFixed(1);
         const ckDots = series.map((p, i) => p.is_checkpoint
           ? `<circle cx="${toX(i).toFixed(1)}" cy="${toY(p.tokens).toFixed(1)}" r="4" fill="var(--red)" stroke="#fff" stroke-width="1"/>`
           : '').join('');
 
         svg.innerHTML = `
-          <line x1="0" y1="${warnY.toFixed(1)}" x2="${W}" y2="${warnY.toFixed(1)}" stroke="var(--yellow)" stroke-width="1" stroke-dasharray="4 3" opacity="0.75"/>
-          <line x1="0" y1="${critY.toFixed(1)}" x2="${W}" y2="${critY.toFixed(1)}" stroke="var(--red)" stroke-width="1" stroke-dasharray="4 3" opacity="0.75"/>
+          <line x1="0" y1="${toY(warnTokens).toFixed(1)}" x2="${W}" y2="${toY(warnTokens).toFixed(1)}" stroke="var(--yellow)" stroke-width="1" stroke-dasharray="4 3" opacity="0.75"/>
+          <line x1="0" y1="${toY(critTokens).toFixed(1)}" x2="${W}" y2="${toY(critTokens).toFixed(1)}" stroke="var(--red)" stroke-width="1" stroke-dasharray="4 3" opacity="0.75"/>
           <polyline fill="none" stroke="var(--primary)" stroke-width="2" stroke-linejoin="round" points="${pts}"/>
           ${ckDots}
-          <circle cx="${lastX}" cy="${lastY}" r="3.5" fill="var(--primary)"/>
+          <circle cx="${toX(series.length - 1).toFixed(1)}" cy="${toY(last.tokens).toFixed(1)}" r="3.5" fill="var(--primary)"/>
         `;
       }
 
-      function render(data) {
+      function render(data, { fromPoll = false } = {}) {
+        if (fromPoll && Date.now() < optimisticUntilMs && lastData && lastData.conversation_id === data.conversation_id) {
+          data = {
+            ...data,
+            config: { ...(data.config || {}), ...(lastData.config || {}) },
+            conversation_prefs: { ...(data.conversation_prefs || {}), ...(lastData.conversation_prefs || {}) }
+          };
+          recomputeLocalLevel(data);
+        }
+        lastData = data;
         const level = data.level || 'green';
         $('lamp-red').classList.toggle('on', level === 'red');
         $('lamp-yellow').classList.toggle('on', level === 'yellow');
@@ -368,12 +556,13 @@
 
         const m = data.metrics || {};
         const cfg = data.config || {};
+        const handoff = data.handoff || {};
         const curTokens = m.latest_context_tokens || 0;
         $('token-big').innerHTML = `${esc(fmtK(curTokens))}<span class="token-unit">tokens（${esc(curTokens.toLocaleString('en-US'))}）</span>`;
         $('reasons').textContent = (data.reasons || []).join('；') || (m.available ? '正常' : '暂未找到该会话的 transcript.jsonl');
 
-        const warnT = cfg.warn_tokens || 180000;
-        const critT = cfg.critical_tokens || 280000;
+        const warnT = cfg.warn_tokens || 300000;
+        const critT = cfg.critical_tokens || 420000;
         const scaleMax = Math.max(Math.round(critT * 1.25), curTokens, 100000);
         const pct = Math.min(100, Math.round((curTokens / scaleMax) * 1000) / 10);
         const fill = $('gauge-fill');
@@ -384,6 +573,64 @@
         $('lbl-warn').textContent = `黄灯 ${fmtK(warnT)}`;
         $('lbl-crit').textContent = `红灯 ${fmtK(critT)}`;
         $('lbl-scale').textContent = fmtK(scaleMax);
+
+        const activeConvId = data.conversation_id || null;
+        if (activeConvId && data.breakdown?.items?.length) {
+          lastBreakdownByConv = { id: activeConvId, breakdown: data.breakdown };
+        } else if (activeConvId !== lastBreakdownByConv.id) {
+          lastBreakdownByConv = { id: activeConvId, breakdown: null };
+        }
+        const effectiveBd = data.breakdown?.items?.length
+          ? data.breakdown
+          : (activeConvId && lastBreakdownByConv.id === activeConvId ? lastBreakdownByConv.breakdown : null);
+
+        const bdCard = $('bd-card');
+        if (Array.isArray(effectiveBd?.items) && effectiveBd.items.length > 0) {
+          bdCard.hidden = false;
+          $('bd-total').textContent = fmtK(effectiveBd.total_tokens || curTokens);
+          $('bd-bar').innerHTML = effectiveBd.items.map(it =>
+            `<div style="width:${Math.max(1, it.percent)}%;background:${esc(it.color)}" title="${esc(it.label)} ${esc(fmtK(it.tokens))} (${esc(it.percent)}%)"></div>`
+          ).join('');
+          $('bd-legend').innerHTML = effectiveBd.items.map(it =>
+            `<span class="bd-item"><span style="display:inline-flex;align-items:center;gap:4px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><span class="bd-sw" style="background:${esc(it.color)}"></span>${esc(it.label)}</span><span style="font-family:var(--mono);font-weight:700;flex-shrink:0">${esc(it.percent)}%</span></span>`
+          ).join('');
+        } else {
+          bdCard.hidden = true;
+        }
+
+        const p = data.conversation_prefs || {};
+        const autoOn = Boolean(p.auto_handoff);
+        const reviewOn = typeof p.auto_diff_review === 'boolean'
+          ? p.auto_diff_review
+          : (data.effective_auto_diff_review !== undefined
+            ? Boolean(data.effective_auto_diff_review)
+            : ((data.diff_review?.mode || 'auto') === 'auto'));
+        const hasConv = Boolean(data.conversation_id);
+        $('tg-auto').disabled = !hasConv;
+        $('tg-auto').classList.toggle('on', autoOn);
+        $('tg-auto').setAttribute('aria-checked', String(autoOn));
+
+        $('tg-review').disabled = !hasConv;
+        $('tg-review').classList.toggle('on', reviewOn);
+        $('tg-review').setAttribute('aria-checked', String(reviewOn));
+
+        const sliderMaxK = () => {
+          const ck = Math.round(critT / 1000);
+          return Math.min(2000, Math.max(1000, Math.ceil(ck / 100) * 100));
+        };
+        const maxK = sliderMaxK();
+        $('w-range').max = String(maxK - 20);
+        $('c-range').max = String(maxK);
+        $('w-range').disabled = !hasConv;
+        $('w-range').value = String(Math.round(warnT / 1000));
+        $('w-val').textContent = `${Math.round(warnT / 1000)}k`;
+        $('c-range').disabled = !hasConv;
+        $('c-range').value = String(Math.round(critT / 1000));
+        $('c-val').textContent = `${Math.round(critT / 1000)}k`;
+        $('w-minus').disabled = !hasConv;
+        $('w-plus').disabled = !hasConv;
+        $('c-minus').disabled = !hasConv;
+        $('c-plus').disabled = !hasConv;
 
         $('st-peak').textContent = m.available ? fmtK(m.max_context_tokens || 0) : '-';
         $('st-turns').textContent = `用户输入 ${m.user_turns ?? 0} 轮 · 响应 ${m.planner_responses ?? 0} 次`;
@@ -407,46 +654,110 @@
 
         const sel = $('conv-select');
         const list = data.recent_conversations || [];
-        const activeId = data.conversation_id || '';
+        const activeTitle = data.conversation_title || (data.conversation_id ? `${data.conversation_id.slice(0, 8)}…` : '未选定');
         const optionsHtml = [
-          `<option value="">跟随当前会话</option>`,
-          ...list.map(c => `<option value="${esc(c.id)}" ${pinnedConv === c.id ? 'selected' : ''}>${esc(c.id.slice(0, 8))}...</option>`)
+          `<option value="">跟随当前会话（${esc(activeTitle.slice(0, 26))}）</option>`,
+          ...list.map(c => {
+            const label = `${c.archived ? '[已归档] ' : ''}${c.title || `${c.id.slice(0, 8)}…`}`;
+            return `<option value="${esc(c.id)}" ${pinnedConv === c.id ? 'selected' : ''} title="${esc(label)} (${esc(c.id)})">${esc(label)}</option>`;
+          })
         ].join('');
         if (sel.innerHTML !== optionsHtml) sel.innerHTML = optionsHtml;
 
         $('ft-source').textContent = `模式：${cfg.mode || 'advisory'} · 阈值来源：${data.config_source || 'default'}`;
-        $('ft-conv').textContent = `会话：${activeId ? activeId.slice(0, 12) + '…' : '未选定'}${data.fallback_used ? '（最近活跃）' : ''}`;
+        $('ft-conv').textContent = `会话：${activeTitle}${data.fallback_used ? '（最近活跃）' : ''}`;
       }
 
-      async function tick() {
+      function scheduleNext() {
+        if (timer) clearTimeout(timer);
+        const ms = document.hidden ? 15000 : 2000;
+        timer = setTimeout(() => { void tick(false); }, ms);
+      }
+
+      async function tick(immediate = false) {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (pollInFlight) {
+          if (!immediate) return;
+          try { pollAbortCtrl?.abort(); } catch {}
+          pollAbortCtrl = null;
+          pollInFlight = false;
+        }
+        const ac = new AbortController();
+        pollAbortCtrl = ac;
+        pollInFlight = true;
         try {
           const cid = activeQueryConv();
           const url = cid ? `/api/context?conversationId=${encodeURIComponent(cid)}` : '/api/context';
-          const data = await fetchJson(url);
-          render(data);
+          const data = await fetchJson(url, { method: 'GET', signal: ac.signal });
+          if (pollAbortCtrl !== ac) return;
+          render(data, { fromPoll: true });
           $('live-pill').classList.remove('paused');
           $('live-text').textContent = '实时';
         } catch (err) {
-          $('live-pill').classList.add('paused');
-          $('live-text').textContent = '重试中';
+          if (err?.name !== 'AbortError') {
+            $('live-pill').classList.add('paused');
+            $('live-text').textContent = '重试中';
+          }
+        } finally {
+          if (pollAbortCtrl === ac) {
+            pollAbortCtrl = null;
+            pollInFlight = false;
+            scheduleNext();
+          }
         }
       }
 
-      function schedule() {
-        if (timer) clearInterval(timer);
-        const ms = document.hidden ? 15000 : 2000;
-        timer = setInterval(tick, ms);
-      }
-
       $('conv-select').addEventListener('change', e => {
+        void flushPendingSettings(false);
         pinnedConv = e.target.value || '';
-        tick();
+        optimisticUntilMs = 0;
+        void tick(true);
       });
-      $('refresh-btn').addEventListener('click', tick);
-      document.addEventListener('visibilitychange', () => {
-        schedule();
-        if (!document.hidden) tick();
+      $('refresh-btn').addEventListener('click', () => { optimisticUntilMs = 0; void tick(true); });
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) void tick(true); else scheduleNext(); });
+
+      $('tg-auto').addEventListener('click', () => {
+        if (!lastData?.conversation_id) return;
+        const curOn = Boolean(lastData?.conversation_prefs?.auto_handoff);
+        const nextOn = !curOn;
+        queueSettingsPatch({ auto_handoff: nextOn, archive_old: nextOn }, 0);
       });
+      $('tg-review').addEventListener('click', () => {
+        if (!lastData?.conversation_id) return;
+        const p = lastData?.conversation_prefs || {};
+        const curRev = typeof p.auto_diff_review === 'boolean'
+          ? p.auto_diff_review
+          : (lastData?.effective_auto_diff_review !== undefined
+            ? Boolean(lastData.effective_auto_diff_review)
+            : ((lastData?.diff_review?.mode || 'auto') === 'auto'));
+        queueSettingsPatch({ auto_diff_review: !curRev }, 0);
+      });
+      $('btn-manual-handoff').addEventListener('click', async () => {
+        const txt = lastData?.commands?.handoff_prompt || '';
+        if (!txt) return;
+        try { await navigator.clipboard.writeText(txt); $('save-hint').textContent = '已复制换窗指令'; } catch {}
+      });
+      $('btn-manual-review').addEventListener('click', async () => {
+        const txt = lastData?.commands?.review_prompt || '';
+        if (!txt) return;
+        try { await navigator.clipboard.writeText(txt); $('save-hint').textContent = '已复制审核指令'; } catch {}
+      });
+
+      const panelMaxK = () => Math.min(2000, Math.max(1000, Number($('c-range').max || 1000)));
+      const adjustWarn = deltaK => {
+        const nextK = Math.max(40, Math.min(panelMaxK() - 20, Number($('w-range').value || 300) + deltaK));
+        queueSettingsPatch({ warn_tokens: nextK * 1000 }, 200);
+      };
+      const adjustCrit = deltaK => {
+        const nextK = Math.max(80, Math.min(panelMaxK(), Number($('c-range').value || 420) + deltaK));
+        queueSettingsPatch({ critical_tokens: nextK * 1000 }, 200);
+      };
+      $('w-minus').addEventListener('click', () => adjustWarn(-20));
+      $('w-plus').addEventListener('click', () => adjustWarn(20));
+      $('c-minus').addEventListener('click', () => adjustCrit(-20));
+      $('c-plus').addEventListener('click', () => adjustCrit(20));
+      $('w-range').addEventListener('input', e => { queueSettingsPatch({ warn_tokens: Number(e.target.value) * 1000 }, 200); });
+      $('c-range').addEventListener('input', e => { queueSettingsPatch({ critical_tokens: Number(e.target.value) * 1000 }, 200); });
 
       const bindCopy = (btnId, textId) => {
         $(btnId).addEventListener('click', async () => {
@@ -462,8 +773,7 @@
       bindCopy('copy-handoff', 'cmd-handoff');
       bindCopy('copy-recall', 'cmd-recall');
 
-      tick();
-      schedule();
+      void tick(true);
     })();
   </script>
 </body>

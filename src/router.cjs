@@ -7,6 +7,7 @@ const {
   loadRoutingPolicy,
   resolveProjectPolicy,
   evaluateAgyPacing,
+  evaluateAgyModelPools,
   evaluateCodexConcurrencyGate,
   evaluateAgyQuotaGate,
   codexIsExhausted,
@@ -24,8 +25,12 @@ const {
   readGuardQuotaCooldown
 } = require('./agy-guard.cjs');
 const { evaluateStopGuard } = require('./stop-guard.cjs');
-const { evaluateContextGuard, checkContextStrictWriteBlock } = require('./context-guard.cjs');
-const { recordDiffReviewActivity, evaluateDiffReviewStopGate } = require('./diff-review-guard.cjs');
+const { evaluateContextGuard, checkContextStrictWriteBlock, evaluateContextStopAutoHandoff } = require('./context-guard.cjs');
+const {
+  recordDiffReviewActivity,
+  evaluateDiffReviewStopGate,
+  buildDiffReviewPromptGuidance
+} = require('./diff-review-guard.cjs');
 
 const real = p => fs.realpathSync(p);
 const same = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
@@ -134,6 +139,7 @@ function bindOrigin(payload, projects, options = {}) {
     const gate = checkAgyExecutionGate(payload, selected.scope, effPolicy, {
       policyPath,
       guardStateFile: guardFile,
+      contextGuardStateFile: options.contextGuardStateFile,
       codexExhausted: isUnregistered ? true : codexIsExhausted(codexPacing),
       nowMs: options.nowMs
     });
@@ -285,12 +291,27 @@ function contextHook(payload, projects, options = {}) {
 
   const eventName = payload?.hookEventName || 'SessionStart';
   const conversationId = payload?.conversationId || '';
+  const diffReviewGuidance = buildDiffReviewPromptGuidance(projectPolicy, conversationId, {
+    policyPath,
+    scope: selected.scope,
+    contextGuardStateFile: options.contextGuardStateFile,
+    projectRoot: selected.scope?.project || '',
+    modelName: payload?.modelName || '',
+    codexExhausted: isUnregistered ? true : codexIsExhausted(codexPacing),
+    codexPacing,
+    agyPacing: route.agy_pacing,
+    agyModelPools: route.agy_model_pools,
+    preferredEngine: route.preferred_engine,
+    bridgeRoot: options.bridgeRoot
+  });
   const fingerprint = JSON.stringify({
     mode: route.mode,
     preferred: route.preferred_engine,
     reason: route.reason,
     updated_at: rawPolicy.updated_at || null,
     context_level: ctxGuard.level,
+    diff_review_enabled: diffReviewGuidance.enabled,
+    pool_linear_ok: Object.fromEntries(Object.entries(route.agy_model_pools || {}).map(([k, v]) => [k, Boolean(v?.linear_quota_available)])),
     quant_reminder: route.thinking_guidance?.matches_required === false ? route.thinking_guidance.required_thinking_model : null,
     pool_stopped: Boolean(route.thinking_guidance?.current_model_pool_stopped),
     agy_alert: route.agy_health?.alert_needed ? `${route.agy_health.status}:${route.agy_health.since || ''}` : null,
@@ -327,11 +348,19 @@ function contextHook(payload, projects, options = {}) {
       ? (st.window_active === false
         ? `7天待激活 / 已用 ${st.weekly_used_percent}%`
         : (st.target_used_percent !== null
-          ? `7天线性目标 ${st.target_used_percent}% / 已用 ${st.weekly_used_percent}%（偏差 ${st.pacing_delta >= 0 ? '+' : ''}${st.pacing_delta}%）`
+          ? `7天线性目标 ${st.target_used_percent}% / 已用 ${st.weekly_used_percent}%（偏差 ${st.pacing_delta >= 0 ? '+' : ''}${st.pacing_delta}%），剩余 ${st.remaining_days ?? '?'}天，线性余量 ${st.linear_remaining_percent ?? 0}%`
           : `7天已用 ${st.weekly_used_percent}%`))
       : `7天线性(上限${st.weekly_protect_used_percent}%未标定)`;
     const h5Text = st.five_hour_used_percent !== null ? `5h已用 ${st.five_hour_used_percent}%` : (st.tokens_5h ? `5h=${st.tokens_5h} tokens` : '5h正常');
-    const stateLabel = st.stopped ? '已硬停' : st.caution ? '5h警戒' : st.band === 'ahead_of_pace' ? '超前建议控速' : (st.window_active === false ? '未激活可用' : '可用');
+    const stateLabel = st.stopped
+      ? '已硬停'
+      : st.caution
+        ? (!st.linear_quota_available ? '5h警戒/无线性额度禁审' : '5h警戒')
+        : st.band === 'ahead_of_pace'
+          ? '超前建议控速/无线性额度禁审'
+          : (!st.linear_quota_available
+            ? '无线性额度禁审'
+            : (st.window_active === false ? '未激活可用' : '可审可用'));
     const modelTag = st.review_model ? `，本地直调=${st.review_model}` : '';
     return `${name}池(${pctText}，≥${st.weekly_protect_used_percent}%硬停留${st.buffer_percent}%缓冲，${h5Text}，状态=${stateLabel}${modelTag})`;
   });
@@ -352,7 +381,8 @@ function contextHook(payload, projects, options = {}) {
     `求真与反附和红线：严禁盲目附和或迎合用户观点（禁用“你说得对”等顺应套话，用户陈述亦须实证，不符时直接出示反证）；严禁无依据随意下结论（一切结论必须绑定实查代码/日志/数据/测试事实）；凡未经证实的推测必须显式标注【假设】或【待验证假设】，严禁把假设写成事实。`,
     `编码与主代理必审门禁：严禁无依据硬编码（尤其是日期时间与环境常量，统一注入时钟基准或用相对偏移）；关键信息（外部接口原始 payload、核心阈值/PIT 公式、跨模块契约与子代理测试 diff）必须由主代理亲自回读审核；显式处理未使用/未激活(0%/null/纪元零值)及重置归零等特殊边界态。`,
     `任务缓存与临时产物规范：临时脚本、解析缓存与研究输出按全局/项目外部产物目录按项目与功能复用，阶段收尾及时清理 .tmp 无依赖文件；禁止向系统盘会话 scratch/ 堆积大文件或跨聊天重复缓存（browser_sandbox 等宿主强制目录除外）。`,
-    `AGY 安全门禁：先审后做=${projectPolicy.agy_guard.review_gate}（重要/量化改动建议先 codex_run(review_only=true) 再交 AGY 实施）；防死循环=同一错误连错 ${projectPolicy.agy_guard.max_same_error_failures} 次或无进展连错 ${projectPolicy.agy_guard.max_consecutive_failures} 次自动熔断（不同错误允许自行修复，成功即清零）。`
+    `AGY 安全门禁：动手前方案审核=${projectPolicy.agy_guard.review_gate}（无论走 codex_run 还是 AGY 写代码，开始实施前均须先过顶级模型方案审核：优先 codex_run(review_only=true) 调 astra 审核，Codex 不可用时其次使用本机顶配 Gemini（${hostModels.expert || 'expert'}）新建 invoke_subagent(Model="inherit", Role="Plan Reviewer") 审核；底栏「审核」关闭时本窗放行）；防死循环=同一错误连错 ${projectPolicy.agy_guard.max_same_error_failures} 次或无进展连错 ${projectPolicy.agy_guard.max_consecutive_failures} 次自动熔断（不同错误允许自行修复，成功即清零）。`,
+    diffReviewGuidance.line
   ];
   if (route.agy_health?.alert_needed && route.agy_health.message) {
     lines.push(`[AGY 账号与额度告警] ${route.agy_health.message}（请在回复开头向用户简要提示一次该状态及恢复方式，禁止未经用户同意自行打开浏览器）。`);
@@ -374,7 +404,23 @@ function postToolHook(payload, projects, options = {}) {
   const workspaces = payload?.workspacePaths || [];
   const scopes = scopesFor(workspaces, projects);
   const unregisteredCtx = !scopes.length ? resolveUnregisteredContext(workspaces, projects, options) : null;
-  if (!scopes.length && !unregisteredCtx) return {};
+  if (!scopes.length && !unregisteredCtx) {
+    if (isBridgeSelfWorkspace(workspaces, options)) {
+      const fallbackPolicyPath = options.policyPath || defaultPolicyPath(projects?.[0] || null);
+      if (fallbackPolicyPath) {
+        const rawPolicy = options.policy || loadRoutingPolicy(fallbackPolicyPath, { defaultMode: options.defaultMode || 'auto', nowMs: options.nowMs });
+        let selfRoot;
+        try { selfRoot = real(workspaces[0]); } catch { selfRoot = path.resolve(workspaces[0]); }
+        const selfScope = { project: selfRoot, data: projects?.[0]?.data || null };
+        recordDiffReviewActivity(payload, selfScope, resolveProjectPolicy(rawPolicy, selfScope), {
+          policyPath: fallbackPolicyPath,
+          diffReviewStateFile: options.diffReviewStateFile,
+          nowMs: options.nowMs
+        });
+      }
+    }
+    return {};
+  }
   const { policyPath, selected } = scopes.length ? effectiveScopePolicy(scopes, options) : unregisteredCtx;
   if (selected.policy.mode === 'codex') return {};
   recordToolOutcome(payload, selected.scope, selected.policy, {
@@ -394,7 +440,55 @@ function stopHook(payload, projects, options = {}) {
   const workspaces = payload?.workspacePaths || [];
   const scopes = scopesFor(workspaces, projects);
   const unregisteredCtx = !scopes.length ? resolveUnregisteredContext(workspaces, projects, options) : null;
-  if (!scopes.length && !unregisteredCtx) return {};
+  if (!scopes.length && !unregisteredCtx) {
+    // Even in excluded workspaces (e.g. bridge self repo or chat-only windows without workspace),
+    // honor per-conversation red-light auto-handoff and bridge-self strong-model diff review (never Codex recursion).
+    const fallbackPolicyPath = options.policyPath || defaultPolicyPath(projects?.[0] || null);
+    if (!fallbackPolicyPath) return {};
+    const rawPolicy = options.policy || loadRoutingPolicy(fallbackPolicyPath, { defaultMode: options.defaultMode || 'auto', nowMs: options.nowMs });
+    if (isBridgeSelfWorkspace(workspaces, options) && workspaces.length) {
+      let selfRoot;
+      try { selfRoot = real(workspaces[0]); } catch { selfRoot = path.resolve(workspaces[0]); }
+      const selfScope = { project: selfRoot, data: projects?.[0]?.data || null };
+      const selfGuardFile = options.guardStateFile || defaultGuardStatePath(fallbackPolicyPath, selfScope);
+      const selfGuardCooldown = readGuardQuotaCooldown(selfGuardFile, options.nowMs);
+      const selfPolicy = { ...resolveProjectPolicy(rawPolicy, selfScope), ...(selfGuardCooldown ? { guard_quota_cooldown: selfGuardCooldown } : {}) };
+      let selfAgyPacing = null;
+      let selfAgyPools = null;
+      try {
+        const snap = resolveSharedQuotaSnapshot(selfScope, selfPolicy, { ...options, policyPath: fallbackPolicyPath, transcriptPath: payload?.transcriptPath });
+        selfAgyPacing = evaluateAgyPacing({
+          agyUsage: snap.agyUsage,
+          agyExternal: snap.agyExternal,
+          agyHealth: snap.agyHealth,
+          projectPolicy: selfPolicy,
+          codexPacing: snap.codexPacing,
+          nowMs: options.nowMs
+        });
+        selfAgyPools = evaluateAgyModelPools({
+          agyUsage: snap.agyUsage,
+          agyExternal: snap.agyExternal,
+          projectPolicy: selfPolicy,
+          codexPacing: snap.codexPacing,
+          nowMs: options.nowMs
+        });
+      } catch {}
+      const diffReply = evaluateDiffReviewStopGate(payload, [selfScope], selfPolicy, {
+        ...options,
+        policyPath: fallbackPolicyPath,
+        guardStateFile: options.guardStateFile || defaultGuardStatePath(fallbackPolicyPath, selfScope),
+        codexExhausted: true,
+        agyPacing: selfAgyPacing,
+        agyModelPools: selfAgyPools
+      });
+      if (diffReply?.decision === 'continue') return diffReply;
+    }
+    return evaluateContextStopAutoHandoff(payload, [], rawPolicy, {
+      ...options,
+      policyPath: fallbackPolicyPath,
+      guardStateFile: options.guardStateFile || defaultGuardStatePath(fallbackPolicyPath, null)
+    });
+  }
   const { policyPath, selected } = scopes.length ? effectiveScopePolicy(scopes, options) : unregisteredCtx;
   const activeScopes = scopes.length ? scopes : [selected.scope];
   const stopReply = evaluateStopGuard(payload, activeScopes, selected.policy, {
@@ -403,7 +497,46 @@ function stopHook(payload, projects, options = {}) {
     guardStateFile: options.guardStateFile || defaultGuardStatePath(policyPath, selected.scope)
   });
   if (stopReply?.decision === 'continue') return stopReply;
-  return evaluateDiffReviewStopGate(payload, activeScopes, selected.policy, {
+  let stopCodexPacing = null;
+  let stopAgyPacing = null;
+  let stopAgyModelPools = null;
+  let stopCodexExhausted = options.codexExhausted ?? (!scopes.length);
+  const stopGuardFile = options.guardStateFile || defaultGuardStatePath(policyPath, selected.scope);
+  const stopGuardCooldown = readGuardQuotaCooldown(stopGuardFile, options.nowMs);
+  const stopProjectPolicy = { ...selected.policy, ...(stopGuardCooldown ? { guard_quota_cooldown: stopGuardCooldown } : {}) };
+  try {
+    const snap = resolveSharedQuotaSnapshot(selected.scope, stopProjectPolicy, { ...options, policyPath, transcriptPath: payload?.transcriptPath });
+    stopCodexPacing = scopes.length ? snap.codexPacing : null;
+    stopAgyPacing = evaluateAgyPacing({
+      agyUsage: snap.agyUsage,
+      agyExternal: snap.agyExternal,
+      agyHealth: snap.agyHealth,
+      projectPolicy: stopProjectPolicy,
+      codexPacing: snap.codexPacing,
+      nowMs: options.nowMs
+    });
+    stopAgyModelPools = evaluateAgyModelPools({
+      agyUsage: snap.agyUsage,
+      agyExternal: snap.agyExternal,
+      projectPolicy: stopProjectPolicy,
+      codexPacing: snap.codexPacing,
+      nowMs: options.nowMs
+    });
+    if (scopes.length && options.codexExhausted === undefined) {
+      stopCodexExhausted = codexIsExhausted(snap.codexPacing);
+    }
+  } catch {}
+  const diffReply = evaluateDiffReviewStopGate(payload, activeScopes, stopProjectPolicy, {
+    ...options,
+    policyPath,
+    guardStateFile: stopGuardFile,
+    codexExhausted: stopCodexExhausted,
+    codexPacing: stopCodexPacing,
+    agyPacing: stopAgyPacing,
+    agyModelPools: stopAgyModelPools
+  });
+  if (diffReply?.decision === 'continue') return diffReply;
+  return evaluateContextStopAutoHandoff(payload, activeScopes, selected.policy, {
     ...options,
     policyPath,
     guardStateFile: options.guardStateFile || defaultGuardStatePath(policyPath, selected.scope)

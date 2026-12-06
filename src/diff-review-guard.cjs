@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
-const { DEFAULT_DIFF_REVIEW } = require('./param-catalog.cjs');
+const { DEFAULT_DIFF_REVIEW, DEFAULT_HANDOFF } = require('./param-catalog.cjs');
 const { saveAtomic } = require('./routing-policy.cjs');
 const { defaultGuardStatePath, loadGuardState, withGuardLock } = require('./agy-guard.cjs');
 const {
@@ -12,7 +12,14 @@ const {
   readLastTurnFromTranscript,
   isWaitingForUserOrQuestion
 } = require('./stop-guard.cjs');
-const { resolveHandoffDir } = require('./handoff.cjs');
+const {
+  resolveHandoffDir,
+  resolveHandoffBucketDir,
+  formatLocalStamp,
+  cleanupReviewPacketsForProject,
+  maybeAutoMaintainProjectHandoffs
+} = require('./handoff.cjs');
+const { defaultContextGuardStatePath, getConversationHandoffPrefs } = require('./context-guard.cjs');
 
 const WRITE_TOOL_RE = /(?:^|[_/.:-])(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|apply_patch)$/i;
 const SUBAGENT_INVOKE_RE = /(?:^|[_/.:-])invoke_subagent$/i;
@@ -24,6 +31,19 @@ const NON_SOURCE_EXT_RE = /\.(?:md|markdown|txt|rst|png|jpe?g|gif|svg|webp|ico|p
 const LOCK_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|poetry\.lock)$/i;
 const IGNORED_DIR_RE = /(?:^|[/\\])(?:\.tmp|cache|dist|target|node_modules|\.git)(?:[/\\]|$)/i;
 const HIGH_RISK_PATH_RE = /(?:^|[/\\._-])(?:router|guard|policy|auth|migration|schema|strategy|backtest|order|trade|server|notifier|handoff|context)(?:[/\\._-]|$)/i;
+const QUANT_STRATEGY_EN_RE = /(?:^|[/\\._-])(?:strateg(?:y|ies)|alpha|factor(?:s)?|signal(?:s)?|portfolio|position|sizing|risk.?model|rebalanc(?:e|er|ing)|scoring|ranking|selector|timing|execution.?engine|backtest(?:er|ing)?|simulator)(?:[/\\._-]|$)/i;
+const QUANT_STRATEGY_ZH_RE = /(?:策略|因子|信号|选股|择时|仓位|回测)/;
+const QUANT_NON_STRATEGY_DIR_RE = /(?:^|[/\\])(?:tests?|__tests__|fixtures?|mocks?|scripts?|tools?|etl|ingest|crawler|fetch(?:er)?|download(?:er)?|sync|backfill|ui|web|frontend|dashboard|pages?|components?|static|assets|migrations?|docs?|ops|infra)(?:[/\\]|$)|\.(?:test|spec)\.[^./\\]+$/i;
+const QUANT_NON_STRATEGY_FILE_RE = /(?:^|[/\\._-])(?:download(?:er)?|backfill|sync|fetch(?:er)?|crawl(?:er)?|ingest|etl|scrape(?:r)?|import(?:er)?|export(?:er)?|dump|migrate|migration|ui|panel|dashboard|chart|widget|view|page|cli|server|api|route|router|db|mysql|sqlite|parquet|cache|log|logger|monitor|notifier|collector|cleaner|loader)(?:[/\\._-]|$)|(?:下载|回补|采集|同步|清洗|入库|看板|界面|页面|面板|监控|脚本|工具)/i;
+
+function isQuantStrategySourceFile(relPath) {
+  const normalized = String(relPath || '').replace(/\\/g, '/').trim();
+  if (!normalized || !isSourceFile(normalized)) return false;
+  if (QUANT_NON_STRATEGY_DIR_RE.test(normalized)) return false;
+  const baseName = normalized.split('/').pop() || normalized;
+  if (QUANT_NON_STRATEGY_FILE_RE.test(baseName)) return false;
+  return QUANT_STRATEGY_EN_RE.test(normalized) || QUANT_STRATEGY_ZH_RE.test(normalized);
+}
 
 const MAX_CONVERSATION_STATES = 40;
 const MAX_DIFF_PACKET_BYTES = 80 * 1024;
@@ -102,14 +122,14 @@ function parseNumstat(output) {
 function inspectWorkingTreeDiff(projectRoot, options = {}) {
   const cfg = { ...DEFAULT_DIFF_REVIEW, ...(options.diffReviewConfig || {}) };
   if (!projectRoot || !fs.existsSync(projectRoot)) {
-    return { available: false, is_significant: false, source_files: [], source_changed_lines: 0, high_risk_hits: [], diff_hash: null };
+    return { available: false, is_significant: false, is_complex: false, is_quant_strategy_change: false, source_files: [], source_changed_lines: 0, high_risk_hits: [], quant_strategy_hits: [], diff_hash: null };
   }
   const inside = runGit(projectRoot, ['rev-parse', '--is-inside-work-tree']);
   if (!inside.ok || inside.stdout.trim() !== 'true') {
-    return { available: false, is_significant: false, source_files: [], source_changed_lines: 0, high_risk_hits: [], diff_hash: null };
+    return { available: false, is_significant: false, is_complex: false, is_quant_strategy_change: false, source_files: [], source_changed_lines: 0, high_risk_hits: [], quant_strategy_hits: [], diff_hash: null };
   }
 
-  const statusRes = runGit(projectRoot, ['status', '--porcelain']);
+  const statusRes = runGit(projectRoot, ['status', '--porcelain', '-uall']);
   const unstagedNum = parseNumstat(runGit(projectRoot, ['diff', '--numstat']).stdout);
   const cachedNum = parseNumstat(runGit(projectRoot, ['diff', '--cached', '--numstat']).stdout);
 
@@ -158,12 +178,15 @@ function inspectWorkingTreeDiff(projectRoot, options = {}) {
 
   const sourceFiles = [...new Set([...trackedSet, ...untrackedSource])].sort();
   if (!sourceFiles.length) {
-    return { available: true, is_significant: false, source_files: [], source_changed_lines: 0, high_risk_hits: [], diff_hash: null };
+    return { available: true, is_significant: false, is_complex: false, is_quant_strategy_change: false, source_files: [], source_changed_lines: 0, high_risk_hits: [], quant_strategy_hits: [], diff_hash: null };
   }
 
   let totalLines = 0;
   for (const f of sourceFiles) totalLines += lineCountByFile.get(f) || 0;
   const highRiskHits = sourceFiles.filter(f => HIGH_RISK_PATH_RE.test(f));
+  const quantStrategyHits = sourceFiles.filter(f => isQuantStrategySourceFile(f));
+  let quantStrategyLines = 0;
+  for (const f of quantStrategyHits) quantStrategyLines += lineCountByFile.get(f) || 0;
 
   const hash = crypto.createHash('sha256');
   hash.update(sourceFiles.join('\n') + '\n');
@@ -179,16 +202,25 @@ function inspectWorkingTreeDiff(projectRoot, options = {}) {
   if (untrackedDigests.length) hash.update(untrackedDigests.join('\n'));
   const diffHash = hash.digest('hex').slice(0, 16);
 
+  const isQuantStrategyChange = quantStrategyHits.length > 0 && quantStrategyLines >= 15;
   const isSignificant = totalLines >= (cfg.min_changed_lines ?? 40)
     || sourceFiles.length >= (cfg.min_changed_files ?? 3)
-    || (totalLines >= 15 && highRiskHits.length > 0);
+    || (totalLines >= 15 && highRiskHits.length > 0)
+    || isQuantStrategyChange;
+  const isComplex = totalLines >= (cfg.complex_min_changed_lines ?? 150)
+    || sourceFiles.length >= (cfg.complex_min_changed_files ?? 5)
+    || (totalLines >= 15 && highRiskHits.length > 0)
+    || isQuantStrategyChange;
 
   return {
     available: true,
     is_significant: isSignificant,
+    is_complex: isComplex,
+    is_quant_strategy_change: isQuantStrategyChange,
     source_files: sourceFiles,
     source_changed_lines: totalLines,
     high_risk_hits: highRiskHits,
+    quant_strategy_hits: quantStrategyHits,
     diff_hash: diffHash
   };
 }
@@ -233,9 +265,18 @@ function recordDiffReviewActivity(payload, scope, projectPolicy, options = {}) {
   const isAgyWrite = (WRITE_TOOL_RE.test(name) && isWriteTargetSource(args, projectRoot))
     || (SUBAGENT_INVOKE_RE.test(name) && String(args?.TypeName || args?.typeName || '').trim().toLowerCase() !== 'research' && !INDEPENDENT_REVIEW_ROLE_RE.test(String(args?.Role || args?.role || '')));
 
+  const hostModel = payload?.modelName || options.modelName || '';
+  const isStrongSubagentReview = SUBAGENT_INVOKE_RE.test(name)
+    && String(args?.Model || args?.model || '').trim().toLowerCase() === 'inherit'
+    && INDEPENDENT_REVIEW_ROLE_RE.test(String(args?.Role || args?.role || ''))
+    && (!hostModel || !isHostModelWeakForComplexReview(hostModel, projectPolicy));
+
+  const isPoolOrMarkedReviewCmd = RUN_COMMAND_RE.test(name)
+    && /(?:Mode\.ps1|mode\.cjs)["']?\s+(?:pool-run\b(?![^\n]*--exec-mode(?:\s+|=)["']?(?:auto|accept-edits)\b)|review-diff\b[^\n]*--mark-reviewed\b)/i.test(String(args?.CommandLine || args?.commandLine || ''));
+
   const isReviewAction = (CODEX_RUN_RE.test(name) && args?.review_only === true)
-    || (SUBAGENT_INVOKE_RE.test(name) && String(args?.Model || args?.model || '').trim().toLowerCase() === 'inherit' && INDEPENDENT_REVIEW_ROLE_RE.test(String(args?.Role || args?.role || '')))
-    || (RUN_COMMAND_RE.test(name) && /(?:Mode\.ps1|mode\.cjs)\s+(?:pool-run\b|review-diff\b[^\n]*--mark-reviewed\b)/i.test(String(args?.CommandLine || args?.commandLine || '')));
+    || isStrongSubagentReview
+    || isPoolOrMarkedReviewCmd;
 
   if (!isAgyWrite && !isReviewAction) return { recorded: false };
 
@@ -283,18 +324,318 @@ function markDiffReviewed(stateFile, conversationId, diffHash, nowMs = Date.now(
   });
 }
 
-function chooseRecommendedReviewer({ cfg, codexExhausted = false }) {
+function resolveModeScriptPath(options = {}) {
+  const bridgeRoot = options.bridgeRoot || path.resolve(__dirname, '..');
+  return path.join(bridgeRoot, 'scripts', 'Mode.ps1').replace(/\\/g, '/');
+}
+
+function isQuantReviewProject(projectPolicy = {}) {
+  return String(projectPolicy?.review_category || '').trim().toLowerCase() === 'quant';
+}
+
+function isClaudePoolEntry(poolName, cfg = {}) {
+  const name = String(poolName || '').trim().toLowerCase();
+  const match = String(cfg?.match || '').trim().toLowerCase();
+  const rev = String(cfg?.review_model || cfg?.default_model || '').trim().toLowerCase();
+  return name.includes('claude') || match.includes('claude') || rev.includes('claude');
+}
+
+function pickConfiguredReviewPool(projectPolicy = {}, { allowQuantOnlyPools = false } = {}) {
+  const pools = projectPolicy?.agy_model_pools;
+  if (!pools || typeof pools !== 'object' || Array.isArray(pools)) return null;
+  for (const [poolName, cfg] of Object.entries(pools)) {
+    if (!cfg || typeof cfg !== 'object') continue;
+    const isQuantOnly = cfg.quant_only === true || isClaudePoolEntry(poolName, cfg);
+    if (isQuantOnly && !allowQuantOnlyPools) continue;
+    const model = String(cfg.review_model || cfg.default_model || '').trim();
+    if (model) return { poolName, model, isQuantOnly };
+  }
+  return null;
+}
+
+function isHostModelWeakForComplexReview(modelName, projectPolicy = {}) {
+  const raw = String(modelName || '').trim().toLowerCase();
+  if (!raw) return false;
+  const strongTokens = [
+    projectPolicy?.agy_host_models?.expert,
+    projectPolicy?.agy_host_models?.complex,
+    projectPolicy?.thinking_model,
+    projectPolicy?.thinking_models?.quant,
+    projectPolicy?.thinking_models?.general,
+    ...(Array.isArray(projectPolicy?.thinking_backups) ? projectPolicy.thinking_backups : []),
+    ...(Array.isArray(projectPolicy?.thinking_models?.backups) ? projectPolicy.thinking_models.backups : [])
+  ]
+    .map(v => String(v || '').trim().toLowerCase())
+    .filter(Boolean);
+  if (strongTokens.some(tok => raw.includes(tok))) {
+    return false;
+  }
+  const pools = projectPolicy?.agy_model_pools || {};
+  for (const cfg of Object.values(pools)) {
+    const rev = String(cfg?.review_model || '').trim().toLowerCase();
+    if (rev && raw.includes(rev)) return false;
+  }
+  const standard = String(projectPolicy?.agy_host_models?.standard || '').trim().toLowerCase();
+  if (standard && raw.includes(standard)) return true;
+  return /(?:flash|lite|mini|nano|haiku)/i.test(raw);
+}
+
+function formatPoolRunCmd(modePs1Path, pool, projectRoot) {
+  const cwdPart = projectRoot ? ` --cwd "${String(projectRoot).replace(/\\/g, '/')}"` : '';
+  return `pwsh -NoProfile -File "${modePs1Path}" pool-run --pool ${pool.poolName} --exec-mode plan${cwdPart} --prompt-file "<review-diff文件>"（强模型 ${pool.model}）`;
+}
+
+function formatGeminiStrongReviewer(modelName, projectPolicy = {}) {
+  const weakHost = isHostModelWeakForComplexReview(modelName, projectPolicy);
+  const expertName = String(projectPolicy?.agy_host_models?.expert || '').trim();
+  const complexName = String(projectPolicy?.agy_host_models?.complex || '').trim();
+  const targetLabel = expertName || complexName || '顶配 Gemini';
+  if (weakHost) {
+    return `切换至 Gemini 强模型（${targetLabel}）后新建 invoke_subagent(Model="inherit", Role="Independent Diff Reviewer")（当前主窗为常规/轻量模型，禁止直接自审）`;
+  }
+  return `新建 invoke_subagent(Model="inherit", Role="Independent Diff Reviewer")（继承 Gemini 强模型独立零历史审查）`;
+}
+
+function evaluateReviewPoolEligibility(pool, agyModelPools = null) {
+  if (!pool) return { eligible: false, poolState: null, okNote: null, blockNote: null };
+  const st = agyModelPools && typeof agyModelPools === 'object' ? (agyModelPools[pool.poolName] || null) : null;
+  if (!st || typeof st !== 'object') {
+    return {
+      eligible: false,
+      poolState: null,
+      okNote: null,
+      blockNote: `${pool.poolName} 池实时线性额度未标定，禁止使用 ${pool.poolName} 审核`
+    };
+  }
+  if (st.linear_quota_available === true) {
+    const daysPart = typeof st.remaining_days === 'number' ? `剩余 ${st.remaining_days} 天` : '窗口未激活';
+    const linPart = typeof st.linear_remaining_percent === 'number' ? `线性余量 ${st.linear_remaining_percent}%` : '线性额度充足';
+    return {
+      eligible: true,
+      poolState: st,
+      okNote: `${pool.poolName} 池具备线性审核额度（${daysPart}，${linPart}）`,
+      blockNote: null
+    };
+  }
+  const detail = st.window_active
+    ? `7天目标 ${st.target_used_percent ?? '?'}% / 已用 ${st.weekly_used_percent ?? '?'}%，剩余 ${st.remaining_days ?? '?'} 天，可用余量 ${st.usable_remaining_percent ?? '?'}%，线性余量 ${st.linear_remaining_percent ?? 0}%`
+    : `原因=${st.linear_quota_reason || st.reason || 'uncalibrated'}`;
+  return {
+    eligible: false,
+    poolState: st,
+    okNote: null,
+    blockNote: `${pool.poolName} 池当前无可用线性额度（${detail}），禁止使用 ${pool.poolName} 审核`
+  };
+}
+
+function pickQuotaPreferredEngine({ codexPacing = null, agyPacing = null, preferredEngine = null, codexExhausted = false } = {}) {
+  const codexHardOut = Boolean(
+    codexExhausted ||
+    (codexPacing?.available && typeof codexPacing.used_percent === 'number' && codexPacing.used_percent >= 100)
+  );
+  if (codexHardOut) {
+    return { engine: 'gemini', note: 'Codex 当前不可用/已耗尽，由 Gemini 强模型独立审查' };
+  }
+  if (agyPacing?.exhausted) {
+    return { engine: 'codex', note: 'Gemini 当前已耗尽，优先 Codex 独立强审' };
+  }
+  const codexRem = (codexPacing?.available && typeof codexPacing.used_percent === 'number')
+    ? Math.max(0, Math.round(100 - codexPacing.used_percent))
+    : null;
+  const codexProtected = Boolean(codexPacing?.band === 'codex_protected' || codexPacing?.hard_limited);
+
+  const agyW7Used = typeof agyPacing?.window_7d?.used_percent === 'number' ? agyPacing.window_7d.used_percent : null;
+  const agyH5Used = typeof agyPacing?.window_5h?.used_percent === 'number' ? agyPacing.window_5h.used_percent : null;
+  const agyUsable7d = typeof agyPacing?.window_7d?.usable_remaining_percent === 'number'
+    ? Math.round(agyPacing.window_7d.usable_remaining_percent)
+    : (typeof agyPacing?.usable_remaining_percent === 'number'
+      ? Math.round(agyPacing.usable_remaining_percent)
+      : (agyW7Used !== null ? Math.max(0, Math.round(100 - agyW7Used)) : null));
+  const agyRem5h = agyH5Used !== null ? Math.max(0, Math.round(100 - agyH5Used)) : null;
+  const agyRem = (agyUsable7d !== null && agyRem5h !== null)
+    ? Math.min(agyUsable7d, agyRem5h)
+    : (agyUsable7d !== null ? agyUsable7d : agyRem5h);
+  const agyConstrained = Boolean(agyPacing?.limited || agyPacing?.exhausted);
+
+  if (agyConstrained && !codexProtected) {
+    return {
+      engine: 'codex',
+      note: agyRem !== null ? `Gemini 受限/可用余量约 ${agyRem}%，优先 Codex 独立强审` : 'Gemini 当前受限，优先 Codex 独立强审'
+    };
+  }
+  if (codexProtected && !agyConstrained) {
+    return {
+      engine: 'gemini',
+      note: codexRem !== null ? `Codex 处于保护线（余量 ${codexRem}%），优先 Gemini 强模型审核` : 'Codex 处于保护线，优先 Gemini 强模型审核'
+    };
+  }
+  const codexDelta = typeof codexPacing?.pacing_delta === 'number' && Number.isFinite(codexPacing.pacing_delta)
+    ? Math.round(codexPacing.pacing_delta * 10) / 10
+    : null;
+  const agyDelta = typeof agyPacing?.window_7d?.pacing_delta === 'number' && Number.isFinite(agyPacing.window_7d.pacing_delta)
+    ? Math.round(agyPacing.window_7d.pacing_delta * 10) / 10
+    : null;
+  if (codexDelta !== null && agyDelta !== null) {
+    if (codexDelta - agyDelta > 5 && (!agyPacing?.caution || codexProtected)) {
+      return {
+        engine: 'gemini',
+        note: `Gemini 7天线性余量更充裕（偏差 ${agyDelta >= 0 ? '+' : ''}${agyDelta}% vs Codex ${codexDelta >= 0 ? '+' : ''}${codexDelta}%），优先 Gemini 强模型审核`
+      };
+    }
+    if (agyDelta - codexDelta > 5) {
+      return {
+        engine: 'codex',
+        note: `Codex 线性余量更充裕（偏差 ${codexDelta >= 0 ? '+' : ''}${codexDelta}% vs Gemini ${agyDelta >= 0 ? '+' : ''}${agyDelta}%），优先 Codex 强审`
+      };
+    }
+  }
+  if (codexRem !== null && agyRem !== null) {
+    if (codexRem > agyRem + 5) {
+      return { engine: 'codex', note: `Codex 余量 ${codexRem}% > Gemini 可用余量 ${agyRem}%，优先 Codex 强审` };
+    }
+    if (agyRem >= codexRem) {
+      return { engine: 'gemini', note: `Gemini 可用余量 ${agyRem}% ≥ Codex 余量 ${codexRem}%，优先 Gemini 强模型审核` };
+    }
+    return { engine: 'gemini', note: `Gemini 可用余量 ${agyRem}% 与 Codex 余量 ${codexRem}% 接近，优先 Gemini 强模型审核` };
+  }
+  if (preferredEngine === 'codex') {
+    return { engine: 'codex', note: '当前双引擎路由偏向 Codex，优先 Codex 强审' };
+  }
+  return { engine: 'gemini', note: '优先 Gemini 强模型，次选 Codex 强审（按实时额度余量择优）' };
+}
+
+function chooseRecommendedReviewer({
+  cfg,
+  projectPolicy = {},
+  diffInfo = null,
+  modelName = '',
+  projectRoot = '',
+  codexExhausted = false,
+  codexPacing = null,
+  agyPacing = null,
+  agyModelPools = null,
+  preferredEngine = null,
+  modePs1Path = resolveModeScriptPath()
+}) {
   const pref = cfg?.prefer_reviewer || 'auto';
-  if (pref === 'codex' && !codexExhausted) return 'codex_run(review_only=true)';
-  if (pref === 'pool') return 'pwsh -NoProfile -File scripts/Mode.ps1 pool-run --pool claude --exec-mode plan --prompt-file "<review-diff文件>"';
-  if (pref === 'subagent') return 'invoke_subagent(Model="inherit", Role="Independent Diff Reviewer")';
-  if (!codexExhausted) return 'codex_run(review_only=true)（或新建 invoke_subagent(Model="inherit", Role="Independent Diff Reviewer")）';
-  return '新建 invoke_subagent(Model="inherit", Role="Independent Diff Reviewer")（或 Mode.ps1 pool-run --pool claude）';
+  const isQuant = isQuantReviewProject(projectPolicy);
+  const isQuantStrategy = Boolean(diffInfo?.is_quant_strategy_change);
+  const allowQuantPool = isQuant && isQuantStrategy;
+  const pool = pickConfiguredReviewPool(projectPolicy, { allowQuantOnlyPools: allowQuantPool });
+  const poolCheck = evaluateReviewPoolEligibility(pool, agyModelPools);
+  const weakHost = isHostModelWeakForComplexReview(modelName, projectPolicy);
+  const geminiReviewer = formatGeminiStrongReviewer(modelName, projectPolicy);
+  const isComplex = Boolean(diffInfo?.is_complex);
+  const quotaPick = pickQuotaPreferredEngine({ codexPacing, agyPacing, preferredEngine, codexExhausted });
+  const codexUsable = !codexExhausted && !(codexPacing?.available && typeof codexPacing.used_percent === 'number' && codexPacing.used_percent >= 100);
+  const claudeScopeNote = (allowQuantPool && pool && !poolCheck.eligible && poolCheck.blockNote)
+    ? poolCheck.blockNote
+    : 'Claude 池仅限量化策略编写且具备线性审核额度时使用';
+
+  if (pref === 'codex' && codexUsable) return 'codex_run(review_only=true)';
+  if (pref === 'pool') {
+    if (pool && poolCheck.eligible) return formatPoolRunCmd(modePs1Path, pool, projectRoot);
+    const poolReason = poolCheck.blockNote || claudeScopeNote;
+    return quotaPick.engine === 'codex' && codexUsable
+      ? `codex_run(review_only=true)（${poolReason}；${quotaPick.note}）`
+      : `${geminiReviewer}（${poolReason}；${quotaPick.note}）`;
+  }
+  if (pref === 'subagent') {
+    return geminiReviewer;
+  }
+
+  // Strictly limit Claude strong pool to actual quantitative STRATEGY coding inside quant projects,
+  // AND require verified remaining days + positive linear pacing headroom before allowing Claude review.
+  if (allowQuantPool && isComplex && pool && poolCheck.eligible) {
+    if (codexUsable) {
+      return `${formatPoolRunCmd(modePs1Path, pool, projectRoot)} 或 codex_run(review_only=true) / ${geminiReviewer}（${poolCheck.okNote}；量化策略编写改动可动用 Claude 强模型池，或按额度选 Gemini/Codex）`;
+    }
+    return `${formatPoolRunCmd(modePs1Path, pool, projectRoot)} 或 ${geminiReviewer}（${poolCheck.okNote}；量化策略编写改动可动用 Claude 强模型池或 Gemini 顶配）`;
+  }
+
+  // Non-strategy changes (and non-quant projects, or quant strategy when Claude has no linear quota):
+  // if current host is a weak/light model and Codex is usable, prefer Codex directly instead of asking user to switch host model first.
+  if (weakHost && codexUsable) {
+    return `codex_run(review_only=true)（当前主窗为常规/轻量模型，优先直接走 Codex 强审；次选：${geminiReviewer}；${quotaPick.note}；${claudeScopeNote}）`;
+  }
+
+  // Strictly pick between Gemini strong model and Codex by remaining linear/usable quota; never auto-pick Claude pool without linear headroom.
+  if (quotaPick.engine === 'codex' && codexUsable) {
+    return `codex_run(review_only=true)（次选：${geminiReviewer}；${quotaPick.note}；${claudeScopeNote}）`;
+  }
+  if (codexUsable) {
+    return `${geminiReviewer}（次选：codex_run(review_only=true)；${quotaPick.note}；${claudeScopeNote}）`;
+  }
+  return `${geminiReviewer}（${quotaPick.note}；${claudeScopeNote}）`;
+}
+
+function resolveEffectiveDiffReviewSetting(projectPolicy, convId, options = {}) {
+  const cfg = { ...DEFAULT_DIFF_REVIEW, ...(projectPolicy?.diff_review || {}) };
+  const ctxStateFile = options.contextGuardStateFile || defaultContextGuardStatePath(options.policyPath, options.scope || null);
+  const convPref = ctxStateFile && convId ? getConversationHandoffPrefs(ctxStateFile, convId) : null;
+  if (convPref && typeof convPref.auto_diff_review === 'boolean') {
+    return {
+      enabled: convPref.auto_diff_review,
+      mode: convPref.auto_diff_review ? 'auto' : 'off',
+      source: 'conversation_override',
+      cfg
+    };
+  }
+  const mode = cfg.mode || 'auto';
+  return {
+    enabled: mode === 'auto',
+    mode,
+    source: 'global_policy',
+    cfg
+  };
+}
+
+function buildDiffReviewPromptGuidance(projectPolicy, convId, options = {}) {
+  const eff = resolveEffectiveDiffReviewSetting(projectPolicy, convId, options);
+  if (!eff.enabled) {
+    return {
+      enabled: false,
+      source: eff.source,
+      line: `复杂改动自动强模型审核：当前状态=已关闭（${eff.source === 'conversation_override' ? '本窗手动关闭' : `全局 mode=${eff.mode}`}，可随时通过底栏「审核」开关开启）。`
+    };
+  }
+  const modePs1Path = resolveModeScriptPath(options);
+  const isQuant = isQuantReviewProject(projectPolicy);
+  const strongHintGeneral = chooseRecommendedReviewer({
+    cfg: eff.cfg,
+    projectPolicy,
+    diffInfo: { is_significant: true, is_complex: true, is_quant_strategy_change: false },
+    modelName: options.modelName || '',
+    projectRoot: options.projectRoot || '',
+    codexExhausted: options.codexExhausted === true,
+    codexPacing: options.codexPacing || null,
+    agyPacing: options.agyPacing || null,
+    agyModelPools: options.agyModelPools || null,
+    preferredEngine: options.preferredEngine || null,
+    modePs1Path
+  });
+  const quantStrategyPool = isQuant ? pickConfiguredReviewPool(projectPolicy, { allowQuantOnlyPools: true }) : null;
+  const quantPoolCheck = evaluateReviewPoolEligibility(quantStrategyPool, options.agyModelPools || null);
+  const quantStrategyExtra = quantStrategyPool
+    ? (quantPoolCheck.eligible
+      ? `；仅当本次改动属于「量化策略编写」（策略/因子/信号/选股/择时/仓位/回测核心源码）且 Claude 池具备剩余天数与正向线性额度（当前：${quantPoolCheck.okNote}）时，方可使用 Claude 强模型池（${formatPoolRunCmd(modePs1Path, quantStrategyPool, options.projectRoot || '')}），量化项目中的其它代码（数据采集/清洗/UI/运维/工具等）严禁动用 Claude 池`
+      : `；量化策略编写仅在 Claude 池同时具备剩余天数与正向线性额度时方可使用，当前 ${quantPoolCheck.blockNote}，因此本次量化策略改动亦改用 Gemini 强模型或 Codex 独立审查`)
+    : '';
+  const complexLines = eff.cfg.complex_min_changed_lines ?? 150;
+  const complexFiles = eff.cfg.complex_min_changed_files ?? 5;
+  return {
+    enabled: true,
+    source: eff.source,
+    line: `复杂改动自动强模型审核：当前状态=已开启（底栏「审核」开关可按窗控制并自动继承）。凡完成复杂/高风险源码改动（净变动≥${complexLines}行、源码≥${complexFiles}文件或核心路径变动≥15行，以及常规重要源码改动）后，无需等待用户催促，必须自动先运行 \`pwsh -NoProfile -File "${modePs1Path}" review-diff --project "${String(options.projectRoot || '').replace(/\\/g, '/')}"\` 打包干净差异，再自动交由最强独立审查模型（${strongHintGeneral}${quantStrategyExtra}）独立挑刺复核后再回复用户；禁止轻量主窗或写代码的同一子代理自检。`
+  };
 }
 
 function evaluateDiffReviewStopGate(payload, scopes, projectPolicy, options = {}) {
-  const cfg = { ...DEFAULT_DIFF_REVIEW, ...(projectPolicy?.diff_review || {}) };
-  if (cfg.mode === 'off') return {};
+  const primaryScope = scopes?.[0] || null;
+  const convId = payload?.conversationId || '';
+  const eff = resolveEffectiveDiffReviewSetting(projectPolicy, convId, { ...options, scope: primaryScope });
+  const cfg = eff.cfg;
+  if (eff.mode === 'off') return {};
 
   const terminationReason = String(payload?.terminationReason || '');
   if (terminationReason && terminationReason !== 'NO_TOOL_CALL') return {};
@@ -302,10 +643,8 @@ function evaluateDiffReviewStopGate(payload, scopes, projectPolicy, options = {}
   if (payload?.continuationActive === true) return {};
   if (payload?.fullyIdle === false) return {};
 
-  const convId = payload?.conversationId || '';
   if (!convId) return {};
 
-  const primaryScope = scopes?.[0] || null;
   const agyGuardFile = options.guardStateFile || defaultGuardStatePath(options.policyPath, primaryScope);
   if (agyGuardFile) {
     const agyState = loadGuardState(agyGuardFile);
@@ -340,7 +679,7 @@ function evaluateDiffReviewStopGate(payload, scopes, projectPolicy, options = {}
   const currentPullbacks = entry.pullback_counts?.[diffInfo.diff_hash] || 0;
   if (currentPullbacks >= maxPullbacks) return {};
 
-  if (cfg.mode === 'advisory') return {};
+  if (eff.mode === 'advisory') return {};
 
   const updated = withGuardLock(stateFile, () => {
     const latest = loadDiffReviewState(stateFile);
@@ -358,10 +697,27 @@ function evaluateDiffReviewStopGate(payload, scopes, projectPolicy, options = {}
 
   if (!updated) return {};
 
-  const recReviewer = chooseRecommendedReviewer({ cfg, codexExhausted: options.codexExhausted === true });
+  const modePs1Path = resolveModeScriptPath(options);
+  const recReviewer = chooseRecommendedReviewer({
+    cfg,
+    projectPolicy,
+    diffInfo,
+    modelName: payload?.modelName || options.modelName || '',
+    projectRoot,
+    codexExhausted: options.codexExhausted === true,
+    codexPacing: options.codexPacing || null,
+    agyPacing: options.agyPacing || null,
+    agyModelPools: options.agyModelPools || null,
+    preferredEngine: options.preferredEngine || null,
+    modePs1Path
+  });
+  const severityTag = diffInfo.is_complex ? '复杂/高风险源码改动' : '重要源码改动';
+  const highRiskNote = diffInfo.high_risk_hits?.length
+    ? `，命中核心路径：${diffInfo.high_risk_hits.slice(0, 4).join(', ')}`
+    : '';
   return {
     decision: 'continue',
-    reason: `[BRIDGE_DIFF_REVIEW_GUARD] 检测到本会话刚刚在 AGY 侧完成了重要源码改动（${diffInfo.source_files.length} 个源码文件，净变动 ${diffInfo.source_changed_lines} 行，diff=${diffInfo.diff_hash}），且尚未做过零历史上下文独立审查。为避免同窗自审盲区，请先运行 \`pwsh -NoProfile -File scripts/Mode.ps1 review-diff --project "${String(projectRoot || '').replace(/\\/g, '/')}"\` 打包干净的审查材料（仅含用户要求 + git diff + 测试结果），再交由 ${recReviewer} 独立挑刺后回复用户；不要让写代码的同一个复用子代理自检。`
+    reason: `[BRIDGE_DIFF_REVIEW_GUARD] 检测到本会话刚刚在 AGY 侧完成了${severityTag}（${diffInfo.source_files.length} 个源码文件，净变动 ${diffInfo.source_changed_lines} 行${highRiskNote}，diff=${diffInfo.diff_hash}），且尚未做过零历史上下文独立审查。为避免同窗自审盲区，请先运行 \`pwsh -NoProfile -File "${modePs1Path}" review-diff --project "${String(projectRoot || '').replace(/\\/g, '/')}"\` 打包干净的审查材料（仅含用户要求 + git diff + 测试结果），再交由 ${recReviewer} 独立挑刺后回复用户；不要让写代码的同一个复用子代理自检。`
   };
 }
 
@@ -407,13 +763,28 @@ function buildReviewDiffPacket(options = {}) {
     truncated = true;
   }
 
+  const handoffCfg = { ...DEFAULT_HANDOFF, ...(projectPolicy.handoff || {}) };
   const handoffDir = resolveHandoffDir(projectPolicy, options.scope, projectRoot, options);
-  fs.mkdirSync(handoffDir, { recursive: true });
-  const packetFile = path.join(handoffDir, `review-diff-${diffInfo.diff_hash}.md`);
+  const reviewsBucketDir = resolveHandoffBucketDir(handoffDir, 'reviews', nowMs, handoffCfg.date_folder || 'day');
+  fs.mkdirSync(reviewsBucketDir, { recursive: true });
+  const packetFile = path.join(reviewsBucketDir, `${formatLocalStamp(nowMs)}-review-diff-${diffInfo.diff_hash}.md`);
 
   const userGoal = options.goal || '（请核对用户原始要求与当前改动是否完全对齐）';
   const testSummary = options.testSummary || '（请审查者核查是否提供了真实运行测试/命令输出，缺失则指出）';
-  const recommended = chooseRecommendedReviewer({ cfg, codexExhausted: options.codexExhausted === true });
+  const modePs1Path = resolveModeScriptPath(options);
+  const recommended = chooseRecommendedReviewer({
+    cfg,
+    projectPolicy,
+    diffInfo,
+    modelName: options.modelName || '',
+    projectRoot,
+    codexExhausted: options.codexExhausted === true,
+    codexPacing: options.codexPacing || null,
+    agyPacing: options.agyPacing || null,
+    agyModelPools: options.agyModelPools || null,
+    preferredEngine: options.preferredEngine || null,
+    modePs1Path
+  });
 
   const packetBody = [
     `# 零历史独立代码审查包（diff=${diffInfo.diff_hash}）`,
@@ -426,6 +797,8 @@ function buildReviewDiffPacket(options = {}) {
     `## 生成信息`,
     `- **生成时间**：\`${new Date(nowMs).toISOString()}\``,
     `- **项目根**：\`${projectRoot}\``,
+    `- **改动评级**：\`${diffInfo.is_quant_strategy_change ? 'quant-strategy/high-risk（量化策略编写）' : (diffInfo.is_complex ? 'complex/high-risk（复杂/高风险）' : 'significant（重要）')}\``,
+    `- **推荐强模型审查通道**：${recommended}`,
     `- **源码变更文件（${diffInfo.source_files.length} 个，共 ${diffInfo.source_changed_lines} 行）**：`,
     ...diffInfo.source_files.map(f => `  - \`${f}\`${diffInfo.high_risk_hits.includes(f) ? ' ⚠️(核心路径)' : ''}`),
     '',
@@ -447,6 +820,19 @@ function buildReviewDiffPacket(options = {}) {
   ].join('\n');
 
   fs.writeFileSync(packetFile, packetBody, 'utf8');
+  if (options.nowMs !== undefined) {
+    try {
+      const ts = new Date(nowMs);
+      fs.utimesSync(packetFile, ts, ts);
+    } catch {}
+  }
+
+  if (!options.skipMaintenance) {
+    try {
+      cleanupReviewPacketsForProject(handoffDir, handoffCfg, { nowMs, apply: true, protectFiles: [packetFile] });
+      maybeAutoMaintainProjectHandoffs(handoffDir, handoffCfg, { nowMs, protectFiles: [packetFile] });
+    } catch {}
+  }
 
   let marked = false;
   if (options.markReviewed) {
@@ -459,9 +845,12 @@ function buildReviewDiffPacket(options = {}) {
     empty: false,
     diff_hash: diffInfo.diff_hash,
     is_significant: diffInfo.is_significant,
+    is_complex: diffInfo.is_complex,
+    is_quant_strategy_change: Boolean(diffInfo.is_quant_strategy_change),
     source_files: diffInfo.source_files,
     source_changed_lines: diffInfo.source_changed_lines,
     high_risk_hits: diffInfo.high_risk_hits,
+    quant_strategy_hits: diffInfo.quant_strategy_hits || [],
     packet_file: packetFile,
     recommended_reviewer: recommended,
     marked_reviewed: marked
@@ -472,7 +861,16 @@ module.exports = {
   defaultDiffReviewStatePath,
   loadDiffReviewState,
   isSourceFile,
+  isQuantStrategySourceFile,
   inspectWorkingTreeDiff,
+  isQuantReviewProject,
+  pickConfiguredReviewPool,
+  evaluateReviewPoolEligibility,
+  isHostModelWeakForComplexReview,
+  pickQuotaPreferredEngine,
+  chooseRecommendedReviewer,
+  resolveEffectiveDiffReviewSetting,
+  buildDiffReviewPromptGuidance,
   recordDiffReviewActivity,
   markDiffReviewed,
   evaluateDiffReviewStopGate,
