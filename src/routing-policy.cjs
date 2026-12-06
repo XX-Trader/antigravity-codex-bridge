@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 const {
   DEFAULT_PACING,
@@ -165,6 +166,19 @@ function parsePolicy(raw) {
         if (entry.enforce_subagent_low_cost !== undefined) next.enforce_subagent_low_cost = Boolean(entry.enforce_subagent_low_cost);
         if (typeof entry.agy_review_gate === 'string' && REVIEW_GATES.has(entry.agy_review_gate.trim().toLowerCase())) {
           next.agy_review_gate = entry.agy_review_gate.trim().toLowerCase();
+        }
+        if (Array.isArray(entry.artifact_roots)) {
+          const safeRoots = [];
+          const seenRoots = new Set();
+          for (const rawR of entry.artifact_roots) {
+            const checked = validateSafeTmpRoot(rawR);
+            if (!checked.ok) continue;
+            const key = process.platform === 'win32' ? checked.value.toLowerCase() : checked.value;
+            if (seenRoots.has(key)) continue;
+            seenRoots.add(key);
+            safeRoots.push(checked.value);
+          }
+          if (safeRoots.length > 0) next.artifact_roots = safeRoots;
         }
         projects[root] = next;
       }
@@ -566,7 +580,7 @@ function takeQuotaRefreshClaim(cachePath, staleMs = 30000, nowMs = Date.now()) {
 
 function saveAtomic(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
   for (let attempt = 0; ; attempt++) {
     try { fs.renameSync(tmp, file); return; }
@@ -731,6 +745,7 @@ function resolveProjectPolicy(policy, projectScope) {
     agy_host_models: { ...base.agy_host_models },
     agy_probe: { ...base.agy_probe, retry_delays_ms: [...base.agy_probe.retry_delays_ms] },
     maintenance: { ...base.maintenance, project_tmp_roots: [...(base.maintenance.project_tmp_roots || [])] },
+    artifact_roots: Array.isArray(override?.artifact_roots) ? [...override.artifact_roots] : [],
     context_guard: { ...base.context_guard },
     handoff: { ...base.handoff },
     diff_review: { ...base.diff_review },
@@ -3571,11 +3586,18 @@ function resolveSharedQuotaSnapshot(scope, projectPolicy, options = {}) {
 
 const SAFE_PRUNE_TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'timed_out']);
 const DELIVERED_NOTICE_STATES = new Set(['accepted', 'sent', 'superseded', 'suppressed']);
+const PRUNE_STATE_MAX_ENTRIES = 5000;
+const PRUNE_STATE_RECHECK_MS = 30 * 24 * 3600 * 1000;
+const PRUNE_LOCK_LEASE_MS = 15 * 60 * 1000;
+const DEFAULT_TMP_MAX_ENTRIES = 10000;
+const DEFAULT_TMP_MAX_DURATION_MS = 30000;
 
 const PROJECT_TMP_BLACKLIST = new Set([
   'secrets', 'envs', 'toolchains', 'runtime', 'windows', 'backups', 'cache',
-  'codex', 'antigravity', '.git', 'node_modules', '.venv', 'venv', '__pycache__', '.hg', '.svn'
+  'codex', 'antigravity', 'storagemigration', 'diskhealth', 'study', 'archives',
+  '.git', 'node_modules', '.venv', 'venv', '__pycache__', '.hg', '.svn'
 ]);
+const PROJECT_TMP_PROTECTED_FILES = new Set(['desktop.ini', 'thumbs.db', '.ds_store']);
 const PROJECT_TMP_PROTECTED_EXTS = new Set([
   '.bak', '.backup', '.orig', '.db', '.sqlite', '.sqlite3', '.duckdb', '.parquet',
   '.wal', '.shm', '.journal',
@@ -3583,6 +3605,143 @@ const PROJECT_TMP_PROTECTED_EXTS = new Set([
 ]);
 const PROJECT_TMP_PROTECTED_SUFFIX_RE = /-(?:wal|shm|journal)$/i;
 const MAX_TMP_WALK_DEPTH = 12;
+
+function isPidAliveSafe(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function acquireLeaseLock(lockPath, { leaseMs = PRUNE_LOCK_LEASE_MS, scope = 'maintenance', nowMs = Date.now() } = {}) {
+  if (!lockPath) return { acquired: true, release: () => {} };
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const owner = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  const payload = JSON.stringify({
+    pid: process.pid,
+    owner,
+    scope,
+    started_at: new Date(nowMs).toISOString(),
+    lease_ms: leaseMs
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try { fs.writeFileSync(fd, payload, 'utf8'); } finally { fs.closeSync(fd); }
+      return {
+        acquired: true,
+        release: () => {
+          try {
+            const cur = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+            if (cur?.owner === owner) fs.unlinkSync(lockPath);
+          } catch {}
+        }
+      };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return { acquired: false, reason: err?.code || 'lock_error', release: () => {} };
+      let stale = false;
+      try {
+        const prev = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        const startedMs = Date.parse(prev?.started_at || '');
+        const prevLease = Number(prev?.lease_ms) > 0 ? Number(prev.lease_ms) : leaseMs;
+        const expired = !Number.isFinite(startedMs) || (nowMs - startedMs) >= prevLease;
+        const dead = !isPidAliveSafe(Number(prev?.pid));
+        if (expired || dead) stale = true;
+      } catch {
+        try {
+          const st = fs.statSync(lockPath);
+          if ((nowMs - st.mtimeMs) >= leaseMs) stale = true;
+        } catch { stale = true; }
+      }
+      if (!stale || attempt > 0) return { acquired: false, reason: 'locked', release: () => {} };
+      try { fs.unlinkSync(lockPath); } catch { return { acquired: false, reason: 'locked', release: () => {} }; }
+    }
+  }
+  return { acquired: false, reason: 'locked', release: () => {} };
+}
+
+function readJobPruneSignature(jobDir, jobFile, notifDir, bgDir) {
+  try {
+    const dirSt = fs.statSync(jobDir);
+    const fileSt = fs.statSync(jobFile);
+    let je = 0;
+    try { je = fs.readdirSync(jobDir).length; } catch { je = -1; }
+    let nm = 0;
+    let ne = 0;
+    if (fs.existsSync(notifDir)) {
+      try {
+        nm = Math.trunc(fs.statSync(notifDir).mtimeMs);
+        ne = fs.readdirSync(notifDir).length;
+      } catch { nm = -1; ne = -1; }
+    }
+    let bm = 0;
+    let be = 0;
+    if (fs.existsSync(bgDir)) {
+      try {
+        bm = Math.trunc(fs.statSync(bgDir).mtimeMs);
+        const top = fs.readdirSync(bgDir, { withFileTypes: true });
+        be = top.length;
+        for (const e of top) {
+          if (e.isSymbolicLink() || !e.isDirectory() || !/^[a-f0-9]{24}$/.test(e.name)) continue;
+          const subDir = path.join(bgDir, e.name);
+          try {
+            const subM = Math.trunc(fs.statSync(subDir).mtimeMs);
+            if (subM > bm) bm = subM;
+            be += fs.readdirSync(subDir).length;
+          } catch {}
+        }
+      } catch { bm = -1; be = -1; }
+    }
+    return {
+      dm: Math.trunc(dirSt.mtimeMs),
+      jm: Math.trunc(fileSt.mtimeMs),
+      js: fileSt.size,
+      je,
+      nm,
+      ne,
+      bm,
+      be
+    };
+  } catch {
+    return null;
+  }
+}
+
+function loadPruneState(statePath) {
+  try {
+    if (!statePath || !fs.existsSync(statePath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && parsed.entries && typeof parsed.entries === 'object' && !Array.isArray(parsed.entries)) {
+      return { ...parsed.entries };
+    }
+  } catch {}
+  return {};
+}
+
+function savePruneStateBounded(statePath, entries, nowMs) {
+  if (!statePath) return;
+  const keys = Object.keys(entries);
+  let bounded = entries;
+  if (keys.length > PRUNE_STATE_MAX_ENTRIES) {
+    const sorted = keys
+      .map(k => [k, Number(entries[k]?.p) || 0])
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, PRUNE_STATE_MAX_ENTRIES);
+    bounded = {};
+    for (const [k] of sorted) bounded[k] = entries[k];
+  }
+  try {
+    saveAtomic(statePath, {
+      schema: 2,
+      updated_at: new Date(nowMs).toISOString(),
+      entries: bounded
+    });
+  } catch {}
+}
 
 function isPathInsideBase(targetReal, baseReal) {
   const normTarget = process.platform === 'win32' ? targetReal.toLowerCase() : targetReal;
@@ -3600,6 +3759,7 @@ function normalizeDirKey(dir) {
 function isProtectedTmpFileName(name) {
   const lower = String(name || '').toLowerCase();
   if (!lower) return true;
+  if (PROJECT_TMP_PROTECTED_FILES.has(lower)) return true;
   if (lower === '.env' || lower.startsWith('.env.')) return true;
   if (PROJECT_TMP_PROTECTED_SUFFIX_RE.test(lower)) return true;
   return PROJECT_TMP_PROTECTED_EXTS.has(path.extname(lower));
@@ -3637,8 +3797,18 @@ function removeEmptySubdirsNoSymlink(dir, { removeSelf = false, cutoffMs = null,
   return removed;
 }
 
-function pruneProjectTmpRoots({ roots = [], expireDays = 7, nowMs = Date.now(), apply = false } = {}) {
+function pruneProjectTmpRoots({
+  roots = [],
+  expireDays = 7,
+  maxEntries = DEFAULT_TMP_MAX_ENTRIES,
+  maxDurationMs = DEFAULT_TMP_MAX_DURATION_MS,
+  nowMs = Date.now(),
+  apply = false
+} = {}) {
   const safeDays = typeof expireDays === 'number' && Number.isFinite(expireDays) && expireDays >= 1 ? expireDays : 7;
+  const safeMaxEntries = typeof maxEntries === 'number' && Number.isFinite(maxEntries) && maxEntries >= 1 ? Math.floor(maxEntries) : DEFAULT_TMP_MAX_ENTRIES;
+  const safeMaxDurationMs = typeof maxDurationMs === 'number' && Number.isFinite(maxDurationMs) && maxDurationMs >= 1 ? maxDurationMs : DEFAULT_TMP_MAX_DURATION_MS;
+  const startedWallMs = Date.now();
   const cutoffMs = nowMs - safeDays * 24 * 3600 * 1000;
   const resolvedRoots = [];
   const rootRealMap = new Map();
@@ -3710,6 +3880,16 @@ function pruneProjectTmpRoots({ roots = [], expireDays = 7, nowMs = Date.now(), 
   let skippedProtectedFiles = 0;
   let removedEmptyDirs = 0;
   let freedBytes = 0;
+  let scannedEntries = 0;
+  let budgetExhausted = false;
+
+  const isOverBudget = () => {
+    if (scannedEntries >= safeMaxEntries || (Date.now() - startedWallMs) >= safeMaxDurationMs) {
+      budgetExhausted = true;
+      return true;
+    }
+    return false;
+  };
 
   const markTouchedAncestors = (dir, stopDir, touchedDirs) => {
     const stopKey = normalizeDirKey(stopDir);
@@ -3724,22 +3904,22 @@ function pruneProjectTmpRoots({ roots = [], expireDays = 7, nowMs = Date.now(), 
     }
   };
 
-  const walkTmp = (dir, tmpRootPath, tmpRootReal, touchedDirs, depth = 0) => {
-    if (depth > MAX_TMP_WALK_DEPTH) return;
+  const walkTmp = (dir, tmpRootPath, touchedDirs, depth = 0) => {
+    if (depth > MAX_TMP_WALK_DEPTH || isOverBudget()) return;
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
+      if (isOverBudget()) return;
+      scannedEntries += 1;
       if (e.isSymbolicLink()) continue;
       const fp = path.join(dir, e.name);
       let st;
       try { st = fs.lstatSync(fp); } catch { continue; }
       if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) {
-        try {
-          const subReal = fs.realpathSync(fp);
-          if (!isPathInsideBase(subReal, tmpRootReal)) continue;
-        } catch { continue; }
-        walkTmp(fp, tmpRootPath, tmpRootReal, touchedDirs, depth + 1);
+        // tmpRootReal was already realpath-verified and every edge is checked with lstatSync(!isSymbolicLink),
+        // avoiding costly per-subdir realpathSync on Windows spinning HDDs while still blocking junctions/symlinks.
+        walkTmp(fp, tmpRootPath, touchedDirs, depth + 1);
       } else if (st.isFile()) {
         if (isProtectedTmpFileName(e.name)) {
           skippedProtectedFiles += 1;
@@ -3760,9 +3940,10 @@ function pruneProjectTmpRoots({ roots = [], expireDays = 7, nowMs = Date.now(), 
   };
 
   for (const tmpEntry of tmpDirs) {
+    if (isOverBudget()) break;
     const touchedDirs = new Set();
-    walkTmp(tmpEntry.path, tmpEntry.path, tmpEntry.real, touchedDirs, 0);
-    if (apply) {
+    walkTmp(tmpEntry.path, tmpEntry.path, touchedDirs, 0);
+    if (apply && !budgetExhausted) {
       removedEmptyDirs += removeEmptySubdirsNoSymlink(tmpEntry.path, {
         removeSelf: false,
         cutoffMs,
@@ -3775,6 +3956,8 @@ function pruneProjectTmpRoots({ roots = [], expireDays = 7, nowMs = Date.now(), 
   return {
     roots: resolvedRoots,
     scanned_tmp_dirs: tmpDirs.length,
+    scanned_entries: scannedEntries,
+    budget_exhausted: budgetExhausted,
     deleted_files: deletedFiles,
     skipped_protected_files: skippedProtectedFiles,
     removed_empty_dirs: removedEmptyDirs,
@@ -3798,6 +3981,7 @@ function pruneBridgeRuntimeCache(options = {}) {
   let scannedJobs = 0;
   let eligibleJobs = 0;
   let skippedActiveOrRecent = 0;
+  let skippedAlreadyPruned = 0;
   let candidateFiles = 0;
   let freedBytes = 0;
   const byCategory = {
@@ -3823,108 +4007,201 @@ function pruneBridgeRuntimeCache(options = {}) {
   };
 
   if (!handoffsOnly) {
+    const pruneStateGraceMs = (olderThanDays + 1) * 24 * 3600 * 1000;
     for (const dataRoot of dataRoots) {
-    const jobsDir = path.join(dataRoot, 'jobs');
-    const activeDir = path.join(dataRoot, 'active-tasks');
-    if (!fs.existsSync(jobsDir)) continue;
-    let jobIds = [];
-    try { jobIds = fs.readdirSync(jobsDir).filter(n => /^[a-f0-9]{24}$/.test(n)); } catch { continue; }
-    for (const id of jobIds) {
-      scannedJobs += 1;
-      const jobDir = path.join(jobsDir, id);
-      const jobFile = path.join(jobDir, 'job.json');
-      if (!fs.existsSync(jobFile)) { skippedActiveOrRecent += 1; continue; }
-      if (fs.existsSync(path.join(activeDir, `${id}.json`))) { skippedActiveOrRecent += 1; continue; }
-      let job;
-      let jobStat;
+      const jobsDir = path.join(dataRoot, 'jobs');
+      const activeDir = path.join(dataRoot, 'active-tasks');
+      if (!fs.existsSync(jobsDir)) continue;
+      let jobIds = [];
+      try { jobIds = fs.readdirSync(jobsDir).filter(n => /^[a-f0-9]{24}$/.test(n)); } catch { continue; }
+      const dataLock = apply
+        ? acquireLeaseLock(path.join(dataRoot, 'prune-state.lock.json'), { scope: 'prune-state', nowMs })
+        : { acquired: true, release: () => {} };
       try {
-        jobStat = fs.statSync(jobFile);
-        job = JSON.parse(fs.readFileSync(jobFile, 'utf8'));
-      } catch {
-        skippedActiveOrRecent += 1;
-        continue;
-      }
-      const refMs = Date.parse(job.ended_at || job.updated_at || '') || jobStat.mtimeMs;
-      if (
-        !SAFE_PRUNE_TERMINAL_STATUSES.has(job.status)
-        || job.background_wait
-        || job.handoff?.requires_user_decision
-        || job.execution_block
-        || refMs > cutoffMs
-      ) {
-        skippedActiveOrRecent += 1;
-        continue;
-      }
-
-      eligibleJobs += 1;
-      const hasFinalSummary = fs.existsSync(path.join(jobDir, 'receipt.json')) || fs.existsSync(path.join(jobDir, 'result.txt'));
-
-      // 1. Verbose raw stream events.jsonl (only if final receipt/result exists; job.json/receipt.json/result.txt stay intact!)
-      if (hasFinalSummary) {
-        const eventsFile = path.join(jobDir, 'events.jsonl');
-        try {
-          if (fs.existsSync(eventsFile)) {
-            const st = fs.statSync(eventsFile);
-            if (st.isFile()) recordCandidate('events_jsonl', eventsFile, st.size);
+        const pruneStatePath = path.join(dataRoot, 'prune-state.json');
+        const pruneEntries = loadPruneState(pruneStatePath);
+        const liveSet = new Set(jobIds);
+        let stateDirty = false;
+        for (const existingId of Object.keys(pruneEntries)) {
+          if (!liveSet.has(existingId)) {
+            delete pruneEntries[existingId];
+            stateDirty = true;
           }
-        } catch {}
-      }
-
-      // 2. Intermediate attempt-*.result.txt / review-attempt-*.result.txt when final result.txt exists
-      if (fs.existsSync(path.join(jobDir, 'result.txt'))) {
-        try {
-          for (const e of fs.readdirSync(jobDir, { withFileTypes: true })) {
-            if (!e.isFile()) continue;
-            if (!/^(?:review-)?attempt-\d+\.result\.txt$/i.test(e.name)) continue;
-            const fp = path.join(jobDir, e.name);
-            recordCandidate('attempt_results', fp, fs.statSync(fp).size);
-          }
-        } catch {}
-      }
-
-      // 3. Already delivered/superseded/suppressed non-terminal notification outbox files.
-      // ALWAYS preserve `terminal` and `execution_alert` events + their `.delivery.json` receipts so
-      // `notifier.cjs` never mistakes a pruned completed job for a crashed worker that missed its final notice.
-      const notifDir = path.join(jobDir, 'notifications');
-      if (fs.existsSync(notifDir)) {
-        try {
-          const notifEntries = fs.readdirSync(notifDir, { withFileTypes: true }).filter(e => e.isFile());
-          for (const e of notifEntries) {
-            if (!/^\d{8}\.delivery\.json$/.test(e.name)) continue;
-            const dFile = path.join(notifDir, e.name);
-            let dDoc;
-            try { dDoc = JSON.parse(fs.readFileSync(dFile, 'utf8')); } catch { continue; }
-            if (!DELIVERED_NOTICE_STATES.has(dDoc?.state)) continue;
-            const evtFile = path.join(notifDir, e.name.replace(/\.delivery\.json$/, '.json'));
-            if (fs.existsSync(evtFile)) {
-              let evtDoc = null;
-              try { evtDoc = JSON.parse(fs.readFileSync(evtFile, 'utf8')); } catch {}
-              if (['terminal', 'execution_alert'].includes(evtDoc?.kind)) continue;
-              recordCandidate('delivered_notifications', evtFile, fs.statSync(evtFile).size);
+        }
+        for (const id of jobIds) {
+          scannedJobs += 1;
+          const jobDir = path.join(jobsDir, id);
+          const jobFile = path.join(jobDir, 'job.json');
+          const notifDir = path.join(jobDir, 'notifications');
+          const bgDir = path.join(jobDir, 'background');
+          if (fs.existsSync(path.join(activeDir, `${id}.json`))) {
+            if (pruneEntries[id]) {
+              delete pruneEntries[id];
+              stateDirty = true;
             }
-            recordCandidate('delivered_notifications', dFile, fs.statSync(dFile).size);
+            skippedActiveOrRecent += 1;
+            continue;
           }
-        } catch {}
-      }
+          const sigBefore = readJobPruneSignature(jobDir, jobFile, notifDir, bgDir);
+          if (!sigBefore) {
+            if (pruneEntries[id]) {
+              delete pruneEntries[id];
+              stateDirty = true;
+            }
+            skippedActiveOrRecent += 1;
+            continue;
+          }
+          const cached = pruneEntries[id];
+          if (
+            cached &&
+            cached.dm === sigBefore.dm &&
+            cached.jm === sigBefore.jm &&
+            cached.js === sigBefore.js &&
+            cached.je === sigBefore.je &&
+            cached.nm === sigBefore.nm &&
+            cached.ne === sigBefore.ne &&
+            cached.bm === sigBefore.bm &&
+            cached.be === sigBefore.be &&
+            typeof cached.d === 'number' && cached.d <= olderThanDays &&
+            typeof cached.p === 'number' && nowMs >= cached.p && (nowMs - cached.p) < PRUNE_STATE_RECHECK_MS
+          ) {
+            skippedAlreadyPruned += 1;
+            continue;
+          }
 
-      // 4. Finished background command logs (job.background_wait already verified null above)
-      const bgDir = path.join(jobDir, 'background');
-      if (fs.existsSync(bgDir)) {
-        try {
-          for (const e of fs.readdirSync(bgDir, { withFileTypes: true })) {
-            if (!e.isFile()) continue;
-            const fp = path.join(bgDir, e.name);
-            recordCandidate('finished_background_logs', fp, fs.statSync(fp).size);
+          let job;
+          try {
+            job = JSON.parse(fs.readFileSync(jobFile, 'utf8'));
+          } catch {
+            skippedActiveOrRecent += 1;
+            continue;
           }
-        } catch {}
+          const refMs = Date.parse(job.ended_at || job.updated_at || '') || sigBefore.jm;
+          if (
+            !SAFE_PRUNE_TERMINAL_STATUSES.has(job.status)
+            || job.background_wait
+            || job.handoff?.requires_user_decision
+            || job.execution_block
+            || refMs > cutoffMs
+          ) {
+            if (pruneEntries[id]) {
+              delete pruneEntries[id];
+              stateDirty = true;
+            }
+            skippedActiveOrRecent += 1;
+            continue;
+          }
+
+          eligibleJobs += 1;
+          const hasFinalSummary = fs.existsSync(path.join(jobDir, 'receipt.json')) || fs.existsSync(path.join(jobDir, 'result.txt'));
+
+          // 1. Verbose raw stream events.jsonl (only if final receipt/result exists; job.json/receipt.json/result.txt stay intact!)
+          if (hasFinalSummary) {
+            const eventsFile = path.join(jobDir, 'events.jsonl');
+            try {
+              if (fs.existsSync(eventsFile)) {
+                const st = fs.statSync(eventsFile);
+                if (st.isFile()) recordCandidate('events_jsonl', eventsFile, st.size);
+              }
+            } catch {}
+          }
+
+          // 2. Intermediate attempt-*.result.txt / review-attempt-*.result.txt when final result.txt exists
+          if (fs.existsSync(path.join(jobDir, 'result.txt'))) {
+            try {
+              for (const e of fs.readdirSync(jobDir, { withFileTypes: true })) {
+                if (!e.isFile()) continue;
+                if (!/^(?:review-)?attempt-\d+\.result\.txt$/i.test(e.name)) continue;
+                const fp = path.join(jobDir, e.name);
+                recordCandidate('attempt_results', fp, fs.statSync(fp).size);
+              }
+            } catch {}
+          }
+
+          // 3. Already delivered/superseded/suppressed non-terminal notification outbox files.
+          // ALWAYS preserve `terminal` and `execution_alert` events + their `.delivery.json` receipts,
+          // and fail closed on corrupt event JSON so we never delete an unreadable terminal receipt.
+          let hasPendingNotifications = false;
+          if (fs.existsSync(notifDir)) {
+            try {
+              const notifEntries = fs.readdirSync(notifDir, { withFileTypes: true }).filter(e => e.isFile());
+              const deliveryNames = new Set(notifEntries.filter(e => /^\d{8}\.delivery\.json$/.test(e.name)).map(e => e.name));
+              for (const e of notifEntries) {
+                if (/^\d{8}\.json$/.test(e.name) && !deliveryNames.has(e.name.replace(/\.json$/, '.delivery.json'))) {
+                  hasPendingNotifications = true;
+                }
+                if (!/^\d{8}\.delivery\.json$/.test(e.name)) continue;
+                const dFile = path.join(notifDir, e.name);
+                let dDoc;
+                try { dDoc = JSON.parse(fs.readFileSync(dFile, 'utf8')); } catch { hasPendingNotifications = true; continue; }
+                if (!DELIVERED_NOTICE_STATES.has(dDoc?.state)) {
+                  hasPendingNotifications = true;
+                  continue;
+                }
+                const evtFile = path.join(notifDir, e.name.replace(/\.delivery\.json$/, '.json'));
+                if (fs.existsSync(evtFile)) {
+                  let evtDoc;
+                  try { evtDoc = JSON.parse(fs.readFileSync(evtFile, 'utf8')); } catch { hasPendingNotifications = true; continue; }
+                  if (!evtDoc || ['terminal', 'execution_alert'].includes(evtDoc.kind)) continue;
+                  recordCandidate('delivered_notifications', evtFile, fs.statSync(evtFile).size);
+                }
+                recordCandidate('delivered_notifications', dFile, fs.statSync(dFile).size);
+              }
+            } catch { hasPendingNotifications = true; }
+          }
+
+          // 4. Finished background command logs (job.background_wait already verified null above).
+          // Handle both top-level legacy files and real `<bgId>/output.log(.N)` files while preserving
+          // small audit metadata (`launch.json`, `request.json`, `status.json`) and unfinished bg dirs.
+          let hasUnfinishedBackground = false;
+          if (fs.existsSync(bgDir)) {
+            try {
+              for (const e of fs.readdirSync(bgDir, { withFileTypes: true })) {
+                if (e.isSymbolicLink()) continue;
+                const fp = path.join(bgDir, e.name);
+                if (e.isFile()) {
+                  recordCandidate('finished_background_logs', fp, fs.statSync(fp).size);
+                } else if (e.isDirectory() && /^[a-f0-9]{24}$/.test(e.name)) {
+                  const statusPath = path.join(fp, 'status.json');
+                  if (!fs.existsSync(statusPath)) {
+                    hasUnfinishedBackground = true;
+                    continue;
+                  }
+                  try {
+                    for (const sub of fs.readdirSync(fp, { withFileTypes: true })) {
+                      if (sub.isSymbolicLink() || !sub.isFile()) continue;
+                      if (!/^output\.log(?:\.\d+)?$/i.test(sub.name) && !sub.name.toLowerCase().endsWith('.log')) continue;
+                      const logFp = path.join(fp, sub.name);
+                      recordCandidate('finished_background_logs', logFp, fs.statSync(logFp).size);
+                    }
+                  } catch {}
+                }
+              }
+            } catch { hasUnfinishedBackground = true; }
+          }
+
+          const pastGraceWindow = (nowMs - refMs) >= pruneStateGraceMs;
+          if (apply && dataLock.acquired && hasFinalSummary && pastGraceWindow && !hasPendingNotifications && !hasUnfinishedBackground) {
+            const sigAfter = readJobPruneSignature(jobDir, jobFile, notifDir, bgDir);
+            if (sigAfter) {
+              pruneEntries[id] = { ...sigAfter, d: olderThanDays, p: nowMs };
+              stateDirty = true;
+            }
+          }
+        }
+        if (apply && dataLock.acquired && stateDirty) {
+          savePruneStateBounded(pruneStatePath, pruneEntries, nowMs);
+        }
+      } finally {
+        dataLock.release();
       }
-    }
     }
   }
 
   // 5. Probe-home CLI logs rotation
   const probeHome = options.probeHomeDir || defaultAgyProbeHome({ projectPolicy: options.projectPolicy, policy: options.policy });
-  if (!handoffsOnly) {
+  const includeProbeLogs = options.includeProbeLogs !== undefined ? options.includeProbeLogs === true : !handoffsOnly;
+  if (includeProbeLogs) {
     const rot = rotateAgyProbeLogs(probeHome, { maxLogs: keepProbeLogs, nowMs, dryRun: !apply });
     if (rot.pruned > 0) {
       candidateFiles += rot.pruned;
@@ -3948,19 +4225,24 @@ function pruneBridgeRuntimeCache(options = {}) {
     freed_bytes: 0,
     freed_mb: 0
   };
+  let handoffRoots = [];
   if (includeHandoffs || handoffsOnly) {
     const { maintainHandoffStorage } = require('./handoff.cjs');
+    const explicitProjectDirs = Array.isArray(options.handoffProjectDirs)
+      ? options.handoffProjectDirs.filter(p => typeof p === 'string' && p.trim())
+      : [];
     const explicitStorageDir = typeof options.handoffStorageDir === 'string' && options.handoffStorageDir.trim()
       ? options.handoffStorageDir.trim()
       : null;
-    const rawRoots = explicitStorageDir
-      ? [explicitStorageDir]
-      : [
-          options.policy?.handoff?.storage_dir,
-          ...dataRoots.map(d => path.join(d, 'handoffs')),
-          options.policyPath ? path.join(path.dirname(path.resolve(options.policyPath)), 'handoffs') : null
-        ];
-    const handoffRoots = [];
+    const rawRoots = options.handoffProjectDirsOnly === true
+      ? []
+      : (explicitStorageDir
+        ? [explicitStorageDir]
+        : [
+            options.policy?.handoff?.storage_dir,
+            ...dataRoots.map(d => path.join(d, 'handoffs')),
+            options.policyPath ? path.join(path.dirname(path.resolve(options.policyPath)), 'handoffs') : null
+          ]);
     const seenRoots = new Set();
     for (const r of rawRoots) {
       if (!r || typeof r !== 'string' || !r.trim()) continue;
@@ -3972,7 +4254,7 @@ function pruneBridgeRuntimeCache(options = {}) {
     }
     const res = maintainHandoffStorage({
       rootDirs: handoffRoots,
-      projectDirs: options.handoffProjectDirs || [],
+      projectDirs: explicitProjectDirs,
       policy: options.policy || {},
       nowMs,
       apply
@@ -4028,11 +4310,14 @@ function pruneBridgeRuntimeCache(options = {}) {
   let projectTmpSummary = {
     roots: [],
     scanned_tmp_dirs: 0,
+    scanned_entries: 0,
+    budget_exhausted: false,
     deleted_files: 0,
     skipped_protected_files: 0,
     removed_empty_dirs: 0,
     freed_bytes: 0,
-    freed_mb: 0
+    freed_mb: 0,
+    ...(options.projectTmpSkippedReason ? { skipped_reason: options.projectTmpSkippedReason } : {})
   };
   if (!handoffsOnly && options.includeProjectTmp !== false) {
     const rawTmpRoots = Array.isArray(options.projectTmpRoots)
@@ -4040,7 +4325,14 @@ function pruneBridgeRuntimeCache(options = {}) {
       : (Array.isArray(options.policy?.maintenance?.project_tmp_roots) ? options.policy.maintenance.project_tmp_roots : []);
     if (rawTmpRoots.length > 0) {
       const expireDays = options.projectTmpExpireDays ?? options.policy?.maintenance?.project_tmp_expire_days ?? DEFAULT_MAINTENANCE.project_tmp_expire_days;
-      projectTmpSummary = pruneProjectTmpRoots({ roots: rawTmpRoots, expireDays, nowMs, apply });
+      projectTmpSummary = pruneProjectTmpRoots({
+        roots: rawTmpRoots,
+        expireDays,
+        maxEntries: options.projectTmpMaxEntries,
+        maxDurationMs: options.projectTmpMaxDurationMs,
+        nowMs,
+        apply
+      });
       candidateFiles += projectTmpSummary.deleted_files;
       freedBytes += projectTmpSummary.freed_bytes;
       byCategory.stale_project_tmp.files += projectTmpSummary.deleted_files;
@@ -4058,6 +4350,7 @@ function pruneBridgeRuntimeCache(options = {}) {
     scanned_jobs: scannedJobs,
     eligible_jobs: eligibleJobs,
     skipped_active_or_recent: skippedActiveOrRecent,
+    skipped_already_pruned: skippedAlreadyPruned,
     candidate_files: candidateFiles,
     freed_bytes: freedBytes,
     freed_mb: round2(freedBytes / 1048576),
@@ -4081,41 +4374,52 @@ function runScheduledBridgeMaintenanceIfDue({ dataRoots = [], policy = null, pol
   const stateFile = policyPath
     ? path.join(path.dirname(path.resolve(policyPath)), 'auto-prune-state.json')
     : (dataRoots[0] ? path.join(path.resolve(dataRoots[0]), 'auto-prune-state.json') : null);
-  if (stateFile && fs.existsSync(stateFile)) {
-    try {
-      const prev = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-      const lastMs = Date.parse(prev?.last_run_at || '');
-      if (Number.isFinite(lastMs) && nowMs >= lastMs && (nowMs - lastMs) < intervalHours * 3600 * 1000) {
-        return { skipped: true, reason: 'throttled', last_run_at: prev.last_run_at };
-      }
-    } catch {}
+  const lockFile = stateFile ? path.join(path.dirname(stateFile), 'maintenance.lock.json') : null;
+  const lock = apply && lockFile
+    ? acquireLeaseLock(lockFile, { scope: 'scheduled-maintenance', nowMs })
+    : { acquired: true, release: () => {} };
+  if (!lock.acquired) {
+    return { skipped: true, reason: 'locked', lock_file: lockFile };
   }
-  const report = pruneBridgeRuntimeCache({
-    dataRoots,
-    policy: effectivePolicy,
-    policyPath,
-    olderThanDays: mt.prune_older_than_days,
-    keepProbeLogs: mt.keep_probe_logs,
-    apply,
-    nowMs
-  });
-  if (apply && stateFile) {
-    try {
-      saveAtomic(stateFile, {
-        schema: 1,
-        last_run_at: new Date(nowMs).toISOString(),
-        candidate_files: report.candidate_files,
-        freed_mb: report.freed_mb,
-        handoffs: {
-          archived: report.handoffs?.archived_files || 0,
-          deleted_handoffs: report.handoffs?.deleted_archived_handoffs || 0,
-          deleted_reviews: report.handoffs?.deleted_review_packets || 0
-        },
-        project_tmp_deleted: report.project_tmp?.deleted_files || 0
-      });
-    } catch {}
+  try {
+    if (stateFile && fs.existsSync(stateFile)) {
+      try {
+        const prev = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+        const lastMs = Date.parse(prev?.last_run_at || '');
+        if (Number.isFinite(lastMs) && nowMs >= lastMs && (nowMs - lastMs) < intervalHours * 3600 * 1000) {
+          return { skipped: true, reason: 'throttled', last_run_at: prev.last_run_at };
+        }
+      } catch {}
+    }
+    const report = pruneBridgeRuntimeCache({
+      dataRoots,
+      policy: effectivePolicy,
+      policyPath,
+      olderThanDays: mt.prune_older_than_days,
+      keepProbeLogs: mt.keep_probe_logs,
+      apply,
+      nowMs
+    });
+    if (apply && stateFile) {
+      try {
+        saveAtomic(stateFile, {
+          schema: 1,
+          last_run_at: new Date(nowMs).toISOString(),
+          candidate_files: report.candidate_files,
+          freed_mb: report.freed_mb,
+          handoffs: {
+            archived: report.handoffs?.archived_files || 0,
+            deleted_handoffs: report.handoffs?.deleted_archived_handoffs || 0,
+            deleted_reviews: report.handoffs?.deleted_review_packets || 0
+          },
+          project_tmp_deleted: report.project_tmp?.deleted_files || 0
+        });
+      } catch {}
+    }
+    return { skipped: false, state_file: stateFile, report };
+  } finally {
+    lock.release();
   }
-  return { skipped: false, state_file: stateFile, report };
 }
 
 module.exports = {

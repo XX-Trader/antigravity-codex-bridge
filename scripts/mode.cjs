@@ -35,7 +35,7 @@ const {
   buildDefaultTemplate
 } = require('../src/routing-policy.cjs');
 const { defaultGuardStatePath, resetAgyGuard, readGuardQuotaCooldown } = require('../src/agy-guard.cjs');
-const { executeHandoff, recallHistory, cleanupConsumedEphemeralPromptFile } = require('../src/handoff.cjs');
+const { executeHandoff, recallHistory, cleanupConsumedEphemeralPromptFile, resolveHandoffDir } = require('../src/handoff.cjs');
 const { buildReviewDiffPacket } = require('../src/diff-review-guard.cjs');
 
 function usage() {
@@ -46,7 +46,7 @@ function usage() {
     '  status [--refresh] [--project ABS_PATH] [--config MCP_JSON]',
     '  agy-login [--timeout-ms N] [--config MCP_JSON] [--policy POLICY_JSON]',
     '  probe-home [--path ABS_ASCII_DIR | --clear] [--policy POLICY_JSON]',
-    '  prune-cache [--older-than-days N] [--keep-probe-logs N] [--handoffs-only] [--storage-dir DIR] [--project ABS_PATH] [--clean-merged-worktrees] [--apply] [--config MCP_JSON] [--policy POLICY_JSON]',
+    '  prune-cache [--older-than-days N] [--keep-probe-logs N] [--handoffs-only] [--storage-dir DIR] [--project ABS_PATH] [--tmp-root DIR] [--all] [--clean-merged-worktrees] [--apply] [--config MCP_JSON] [--policy POLICY_JSON]',
     '  set --mode auto|agy|codex [--project ABS_PATH] [--config MCP_JSON] [--policy POLICY_JSON]',
     '      (aliases: agy/AGY/Agy/antigravity -> agy; auto/hybrid/balanced -> auto)',
     '  reset-project --project ABS_PATH [--config MCP_JSON] [--policy POLICY_JSON]',
@@ -225,11 +225,22 @@ async function run(argv) {
 
   if (opts.command === 'prune-cache') {
     const current = loadRoutingPolicy(policyFile, { forceReload: true });
+    const allScopes = settings ? (settings.projects || [settings]) : [];
+    const singleProjectMode = Boolean(opts.project) && opts.all !== true;
+    const targetProjectAbs = opts.project ? path.resolve(opts.project) : null;
+
     const dataRoots = [];
     if (opts['data-root']) {
       dataRoots.push(path.resolve(opts['data-root']));
-    } else if (settings) {
-      for (const p of (settings.projects || [settings])) {
+    } else if (singleProjectMode) {
+      for (const p of allScopes) {
+        if (!p?.data || !p?.project) continue;
+        if (pathWithinScope(targetProjectAbs, p.project) || pathWithinScope(p.project, targetProjectAbs)) {
+          dataRoots.push(p.data);
+        }
+      }
+    } else {
+      for (const p of allScopes) {
         if (p?.data) dataRoots.push(p.data);
       }
     }
@@ -244,22 +255,67 @@ async function run(argv) {
       throw new Error('--keep-probe-logs must be an integer in 1..500');
     }
     const projectRoots = [];
-    if (opts.project) {
-      projectRoots.push(path.resolve(opts.project));
-    } else if (settings) {
-      for (const p of (settings.projects || [settings])) {
+    if (targetProjectAbs) {
+      projectRoots.push(targetProjectAbs);
+    } else {
+      for (const p of allScopes) {
         if (p?.project) projectRoots.push(p.project);
       }
     }
+
+    let handoffProjectDirs = [];
+    let handoffProjectDirsOnly = false;
+    let projectTmpRoots = undefined;
+    let projectTmpSkippedReason = null;
+    if (singleProjectMode) {
+      const matchedScope = allScopes.find(p => p?.project && (pathWithinScope(targetProjectAbs, p.project) || pathWithinScope(p.project, targetProjectAbs))) || null;
+      const singleHandoffDir = resolveHandoffDir(
+        current,
+        matchedScope,
+        targetProjectAbs,
+        {
+          storageDir: opts['storage-dir'] ? path.resolve(opts['storage-dir']) : undefined,
+          policyPath: policyFile
+        }
+      );
+      if (singleHandoffDir && fs.existsSync(singleHandoffDir)) {
+        handoffProjectDirs = [singleHandoffDir];
+      }
+      handoffProjectDirsOnly = true;
+
+      // Never guess <artifact-root>/<basename> heuristically (avoids missing aliases or hitting same-named projects).
+      // Only prune project_tmp in single-project mode when explicitly bound via --tmp-root or projects[p].artifact_roots.
+      const explicitTmpRoots = [];
+      if (opts['tmp-root']) {
+        explicitTmpRoots.push(path.resolve(opts['tmp-root']));
+      } else {
+        const effProjPolicy = resolveProjectPolicy(current, { project: targetProjectAbs });
+        if (Array.isArray(effProjPolicy.artifact_roots) && effProjPolicy.artifact_roots.length > 0) {
+          explicitTmpRoots.push(...effProjPolicy.artifact_roots);
+        }
+      }
+      projectTmpRoots = explicitTmpRoots;
+      if (explicitTmpRoots.length === 0) {
+        projectTmpSkippedReason = 'no_explicit_artifact_roots';
+      }
+    } else if (opts['tmp-root']) {
+      projectTmpRoots = [path.resolve(opts['tmp-root'])];
+    }
+
     const report = pruneBridgeRuntimeCache({
       dataRoots,
       projectRoots,
-      activeScopes: settings?.projects || (settings ? [settings] : []),
+      activeScopes: allScopes,
       cleanMergedWorktrees: opts['clean-merged-worktrees'] === true,
       policy: current,
       policyPath: policyFile,
       handoffStorageDir: opts['storage-dir'] ? path.resolve(opts['storage-dir']) : null,
+      handoffProjectDirs,
+      handoffProjectDirsOnly,
       handoffsOnly: opts['handoffs-only'] === true,
+      includeProbeLogs: singleProjectMode ? false : undefined,
+      projectTmpRoots,
+      projectTmpSkippedReason,
       probeHomeDir: opts['probe-home'] ? path.resolve(opts['probe-home']) : undefined,
       olderThanDays,
       keepProbeLogs,

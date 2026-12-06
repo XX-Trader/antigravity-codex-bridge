@@ -2750,3 +2750,237 @@ test('project tmp pruning security boundaries, companion DB files, fresh empty s
   assert.equal(fs.existsSync(otherDir), true);
   assert.equal(fs.existsSync(path.join(linkTarget, 'b.txt')), true);
 });
+
+test('prune-cache single-project isolation, explicit artifact_roots, bounded incremental prune-state, nested bg logs, lease lock, and budget cap', async t => {
+  const {
+    pruneBridgeRuntimeCache,
+    pruneProjectTmpRoots,
+    runScheduledBridgeMaintenanceIfDue,
+    defaultPolicy,
+    saveRoutingPolicy
+  } = require('../src/routing-policy.cjs');
+  const f = fixture(t);
+  const now = Date.now();
+  const DAY_MS = 24 * 3600 * 1000;
+
+  const dataStore = path.join(f.root, 'codex-data-store');
+  const projA = path.join(f.root, 'proj-alpha');
+  const projB = path.join(f.root, 'proj-beta');
+  const dataA = path.join(dataStore, 'proj-alpha', 'runtime-data');
+  const dataB = path.join(dataStore, 'proj-beta', 'runtime-data');
+  const tmpA = path.join(dataStore, 'proj-alpha', 'feat1', '.tmp');
+  const tmpAAlias = path.join(dataStore, 'AlphaAlias', 'feat-alias', '.tmp');
+  const tmpB = path.join(dataStore, 'proj-beta', 'feat2', '.tmp');
+  const junctionTargetEmpty = path.join(dataStore, 'proj-alpha', 'browser_recordings');
+  for (const d of [projA, projB, dataA, dataB, tmpA, tmpAAlias, tmpB, junctionTargetEmpty]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  const staleTs = new Date(now - 10 * DAY_MS);
+  fs.utimesSync(junctionTargetEmpty, staleTs, staleTs);
+
+  const writeAged = (fp, text, ageMs) => {
+    fs.mkdirSync(path.dirname(fp), { recursive: true });
+    fs.writeFileSync(fp, text, 'utf8');
+    const ts = new Date(now - ageMs);
+    fs.utimesSync(fp, ts, ts);
+  };
+
+  const jobIdA = 'aaaaaaaaaaaaaaaaaaaaaaaa';
+  const jobIdB = 'bbbbbbbbbbbbbbbbbbbbbbbb';
+  const jobIdCorruptNotif = 'dddddddddddddddddddddddd';
+  const bgDoneId = '111111111111111111111111';
+  const bgUnfinishedId = '222222222222222222222222';
+  const seedOldJob = (rootData, id, { withBg = false, withUnfinishedBg = false, corruptNotif = false } = {}) => {
+    const dir = path.join(rootData, 'jobs', id);
+    fs.mkdirSync(dir, { recursive: true });
+    const endedAt = new Date(now - 10 * DAY_MS).toISOString();
+    writeAged(path.join(dir, 'job.json'), JSON.stringify({ id, status: 'completed', ended_at: endedAt }), 10 * DAY_MS);
+    writeAged(path.join(dir, 'receipt.json'), JSON.stringify({ ok: true }), 10 * DAY_MS);
+    writeAged(path.join(dir, 'events.jsonl'), '{"type":"stream"}\n', 10 * DAY_MS);
+    if (withBg) {
+      const doneDir = path.join(dir, 'background', bgDoneId);
+      writeAged(path.join(doneDir, 'status.json'), JSON.stringify({ id: bgDoneId, exit_code: 0 }), 10 * DAY_MS);
+      writeAged(path.join(doneDir, 'launch.json'), JSON.stringify({ id: bgDoneId }), 10 * DAY_MS);
+      writeAged(path.join(doneDir, 'output.log'), 'huge-log-body', 10 * DAY_MS);
+      writeAged(path.join(doneDir, 'output.log.1'), 'rotated-log-body', 10 * DAY_MS);
+    }
+    if (withUnfinishedBg) {
+      const unfinishedDir = path.join(dir, 'background', bgUnfinishedId);
+      writeAged(path.join(unfinishedDir, 'launch.json'), JSON.stringify({ id: bgUnfinishedId }), 10 * DAY_MS);
+      writeAged(path.join(unfinishedDir, 'output.log'), 'keep-unfinished-log', 10 * DAY_MS);
+    }
+    if (corruptNotif) {
+      const nDir = path.join(dir, 'notifications');
+      writeAged(path.join(nDir, '00000001.json'), '{broken-json', 10 * DAY_MS);
+      writeAged(path.join(nDir, '00000001.delivery.json'), JSON.stringify({ state: 'sent' }), 10 * DAY_MS);
+    }
+    return dir;
+  };
+  const jobDirA = seedOldJob(dataA, jobIdA, { withBg: true });
+  const jobDirCorrupt = seedOldJob(dataA, jobIdCorruptNotif, { withUnfinishedBg: true, corruptNotif: true });
+  const jobDirB = seedOldJob(dataB, jobIdB);
+
+  const oldTmpA = path.join(tmpA, 'old-a.log');
+  const oldTmpAlias = path.join(tmpAAlias, 'old-alias.log');
+  const oldTmpB = path.join(tmpB, 'old-b.log');
+  const desktopIni = path.join(tmpA, 'desktop.ini');
+  writeAged(oldTmpA, 'stale-a', 10 * DAY_MS);
+  writeAged(oldTmpAlias, 'stale-alias', 10 * DAY_MS);
+  writeAged(oldTmpB, 'stale-b', 10 * DAY_MS);
+  writeAged(desktopIni, '[.ShellClassInfo]', 10 * DAY_MS);
+
+  const mcpConfigPath = path.join(f.root, 'mcp_config.json');
+  fs.writeFileSync(mcpConfigPath, JSON.stringify({
+    mcpServers: {
+      'codex-executor': {
+        env: {
+          CODEX_EXECUTOR_PROJECT: projA,
+          CODEX_EXECUTOR_DATA: dataA,
+          CODEX_EXECUTOR_ENTRY: path.resolve(__dirname, '..', 'src', 'invoke-codex.ps1'),
+          CODEX_EXECUTOR_PROJECTS: JSON.stringify([
+            { project: projA, data: dataA },
+            { project: projB, data: dataB }
+          ])
+        }
+      }
+    }
+  }), 'utf8');
+  const pol = defaultPolicy();
+  pol.maintenance.project_tmp_roots = [dataStore];
+  pol.projects = {
+    [projA]: {
+      mode: 'auto',
+      artifact_roots: [path.join(dataStore, 'proj-alpha'), path.join(dataStore, 'AlphaAlias')]
+    }
+  };
+  saveRoutingPolicy(f.policyPath, pol);
+
+  // 1) Single-project mode (--project projA) uses explicit artifact_roots only, never touches projB or non-.tmp empty dirs
+  const singleRes = JSON.parse(await runModeCli([
+    'prune-cache',
+    '--project', projA,
+    '--apply',
+    '--config', mcpConfigPath,
+    '--policy', f.policyPath
+  ]));
+  assert.deepEqual(singleRes.data_roots, [path.resolve(dataA)]);
+  assert.equal(fs.existsSync(path.join(jobDirA, 'events.jsonl')), false, 'projA old job events must be pruned');
+  assert.equal(fs.existsSync(path.join(jobDirA, 'background', bgDoneId, 'output.log')), false, 'finished nested bg output.log must be pruned');
+  assert.equal(fs.existsSync(path.join(jobDirA, 'background', bgDoneId, 'output.log.1')), false, 'finished nested bg rotated log must be pruned');
+  assert.equal(fs.existsSync(path.join(jobDirA, 'background', bgDoneId, 'status.json')), true, 'bg status.json metadata must survive');
+  assert.equal(fs.existsSync(path.join(jobDirCorrupt, 'background', bgUnfinishedId, 'output.log')), true, 'unfinished bg dir without status.json must not be pruned');
+  assert.equal(fs.existsSync(path.join(jobDirCorrupt, 'notifications', '00000001.delivery.json')), true, 'corrupt notification event must fail closed and preserve delivery receipt');
+  assert.equal(fs.existsSync(oldTmpA), false, 'projA explicit artifact_root tmp file must be pruned');
+  assert.equal(fs.existsSync(oldTmpAlias), false, 'projA alias artifact_root tmp file must be pruned');
+  assert.equal(fs.existsSync(desktopIni), true, 'desktop.ini must be protected');
+  assert.equal(fs.existsSync(tmpA), true, '.tmp root shell must survive');
+  assert.equal(fs.existsSync(junctionTargetEmpty), true, 'non-.tmp empty dir (potential junction target) must NEVER be deleted');
+  assert.equal(fs.existsSync(path.join(jobDirB, 'events.jsonl')), true, 'projB jobs must NOT be touched in single-project mode');
+  assert.equal(fs.existsSync(oldTmpB), true, 'projB tmp must NOT be touched in single-project mode');
+
+  // 1b) Single-project mode without explicit artifact_roots skips project_tmp cleanly instead of guessing by basename
+  const unmappedRes = JSON.parse(await runModeCli([
+    'prune-cache',
+    '--project', projB,
+    '--apply',
+    '--config', mcpConfigPath,
+    '--policy', f.policyPath
+  ]));
+  assert.equal(unmappedRes.project_tmp.skipped_reason, 'no_explicit_artifact_roots');
+  assert.equal(fs.existsSync(oldTmpB), true, 'unmapped project must not guess <artifact-root>/<basename>');
+
+  // 2) Incremental prune-state.json: clean jobA is skipped in O(1), while jobDirCorrupt (corrupt notif + unfinished bg) is NOT cached
+  const secondRun = pruneBridgeRuntimeCache({
+    dataRoots: [dataA],
+    policy: pol,
+    policyPath: f.policyPath,
+    includeHandoffs: false,
+    includeProjectTmp: false,
+    includeProbeLogs: false,
+    nowMs: now + 60_000,
+    apply: true
+  });
+  assert.equal(secondRun.scanned_jobs, 2);
+  assert.equal(secondRun.skipped_already_pruned, 1, 'only clean terminal job past grace window should be cached');
+  assert.equal(secondRun.eligible_jobs, 1, 'job with pending/corrupt notif or unfinished bg must keep re-checking');
+
+  // 3) Secondary junk written into previously pruned job dir invalidates signature and gets cleaned
+  const lateEvents = path.join(jobDirA, 'events.jsonl');
+  fs.writeFileSync(lateEvents, '{"type":"late-junk"}\n', 'utf8');
+  const laterTs = new Date(now + 120_000);
+  fs.utimesSync(jobDirA, laterTs, laterTs);
+  const recheckRun = pruneBridgeRuntimeCache({
+    dataRoots: [dataA],
+    policy: pol,
+    policyPath: f.policyPath,
+    includeHandoffs: false,
+    includeProjectTmp: false,
+    includeProbeLogs: false,
+    nowMs: now + 180_000,
+    apply: true
+  });
+  assert.equal(recheckRun.skipped_already_pruned, 0, 'new file in pruned job dir must invalidate cached skip');
+  assert.equal(fs.existsSync(lateEvents), false, 'late junk written into old job dir must be pruned');
+
+  // 4) Dead jobId GC keeps prune-state.json bounded and self-cleaning
+  const statePathA = path.join(dataA, 'prune-state.json');
+  const stateDoc = JSON.parse(fs.readFileSync(statePathA, 'utf8'));
+  stateDoc.entries.cccccccccccccccccccccccc = { dm: 1, jm: 1, js: 1, je: 1, nm: 0, ne: 0, bm: 0, be: 0, d: 7, p: 1 };
+  fs.writeFileSync(statePathA, JSON.stringify(stateDoc), 'utf8');
+  fs.rmSync(jobDirA, { recursive: true, force: true });
+  pruneBridgeRuntimeCache({
+    dataRoots: [dataA],
+    policy: pol,
+    policyPath: f.policyPath,
+    includeHandoffs: false,
+    includeProjectTmp: false,
+    includeProbeLogs: false,
+    nowMs: now + 240_000,
+    apply: true
+  });
+  const afterGc = JSON.parse(fs.readFileSync(statePathA, 'utf8'));
+  assert.deepEqual(Object.keys(afterGc.entries), [], 'Deleted and ghost jobIds must be garbage-collected from prune-state.json');
+
+  // 5) --all cleans projB tmp too
+  const allRes = JSON.parse(await runModeCli([
+    'prune-cache',
+    '--project', projA,
+    '--all',
+    '--apply',
+    '--config', mcpConfigPath,
+    '--policy', f.policyPath
+  ]));
+  assert.equal(allRes.data_roots.length, 2);
+  assert.equal(fs.existsSync(oldTmpB), false, '--all must prune projB tmp too');
+
+  // 6) Lease lock blocks live concurrent run and reclaims dead-PID stale lock
+  const maintLockPath = path.join(path.dirname(f.policyPath), 'maintenance.lock.json');
+  fs.writeFileSync(maintLockPath, JSON.stringify({
+    pid: process.pid,
+    owner: 'other-live-holder',
+    scope: 'scheduled-maintenance',
+    started_at: new Date(now).toISOString(),
+    lease_ms: 900000
+  }), 'utf8');
+  const lockedRun = runScheduledBridgeMaintenanceIfDue({ dataRoots: [dataA], policy: pol, policyPath: f.policyPath, nowMs: now + 1000, apply: true });
+  assert.equal(lockedRun.skipped, true);
+  assert.equal(lockedRun.reason, 'locked');
+
+  fs.writeFileSync(maintLockPath, JSON.stringify({
+    pid: 99999999,
+    owner: 'dead-holder',
+    scope: 'scheduled-maintenance',
+    started_at: new Date(now).toISOString(),
+    lease_ms: 900000
+  }), 'utf8');
+  const reclaimedRun = runScheduledBridgeMaintenanceIfDue({ dataRoots: [dataA], policy: pol, policyPath: f.policyPath, nowMs: now + 2000, apply: true });
+  assert.equal(reclaimedRun.skipped, false, 'dead PID lock must be reclaimed safely');
+  assert.equal(fs.existsSync(maintLockPath), false, 'lock file must be released after completion');
+
+  // 7) Budget cap stops scan cleanly when maxEntries is reached
+  const budgetDir = path.join(f.root, 'budget-store', 'proj', '.tmp');
+  for (let i = 0; i < 6; i++) writeAged(path.join(budgetDir, `f-${i}.log`), 'x', 10 * DAY_MS);
+  const capped = pruneProjectTmpRoots({ roots: [path.join(f.root, 'budget-store')], expireDays: 7, maxEntries: 3, nowMs: now, apply: false });
+  assert.equal(capped.budget_exhausted, true);
+  assert.equal(capped.scanned_entries, 3);
+});
