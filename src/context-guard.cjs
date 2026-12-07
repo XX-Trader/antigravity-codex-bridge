@@ -8,9 +8,113 @@ const { defaultGuardStatePath, loadGuardState, withGuardLock } = require('./agy-
 const { hasActiveCodexTaskForConversation, readLastTurnFromTranscript, isWaitingForUserOrQuestion } = require('./stop-guard.cjs');
 
 const WRITE_TOOL_RE = /(?:^|[_/.:-])(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|apply_patch)$/i;
+const UPDATE_STEPS_TOOL_RE = /(?:^|[_/.:-])update_steps$/i;
+const TERMINAL_STEP_STATUSES = new Set(['done', 'skipped', 'failed', 'completed', 'cancelled']);
+const EXPLICIT_USER_HANDOFF_RE = /(?:(?:请|立即|马上|现在|直接)\s*(?:运行|执行)\s*(?:pwsh[^\n]{0,60})?Mode\.ps1["'\s]+handoff\b|(?:现在|立即|马上)\s*(?:直接|手动)?\s*(?:帮我|给我)?\s*(?:换窗|切换窗口|开(?:个)?新窗(?:口)?|接力换窗)|(?:帮我|请)\s*(?:现在|立即|马上|直接|手动)\s*(?:换窗|切换窗口|开(?:个)?新窗(?:口)?|接力换窗))/i;
+const NON_IMMEDIATE_OR_NEGATED_HANDOFF_RE = /(?:(?:不要|别|禁止|严禁|不准|不得|不能|不考虑|不应该|不该|为什么|为何|怎么会|为何会)[^\n，。！？;；]{0,24}(?:Mode\.ps1["'\s]+handoff|\bhandoff\b|换窗|切换窗口|开(?:个)?新窗|接力换窗)|(?:修|修复|排查|核查|检查|分析|定位|测试|验证|讨论|研究|优化|重构|修改)[^\n，。！？;；]{0,20}(?:Mode\.ps1["'\s]+handoff|\bhandoff\b|换窗|切换窗口|开(?:个)?新窗|接力换窗)|(?:做完|完成|结束|收口|跑完|通过)(?:之)?后[^\n，。！？;；]{0,16}(?:再|才|方)?[^\n，。！？;；]{0,16}(?:Mode\.ps1["'\s]+handoff|\bhandoff\b|换窗|切换窗口|开(?:个)?新窗|接力换窗))/i;
 const DOC_EXT_RE = /\.(?:md|markdown|txt|rst)$/i;
 const LEVEL_RANK = Object.freeze({ green: 0, yellow: 1, red: 2 });
 const MAX_CONVERSATION_STATES = 40;
+
+function parseUpdateStepsArg(rawSteps) {
+  if (Array.isArray(rawSteps)) return rawSteps;
+  if (typeof rawSteps !== 'string') return null;
+  let cur = rawSteps.trim();
+  if (!cur) return null;
+  for (let depth = 0; depth < 2; depth += 1) {
+    try {
+      const parsed = JSON.parse(cur);
+      if (Array.isArray(parsed)) return parsed;
+      if (typeof parsed === 'string' && parsed.trim()) {
+        cur = parsed.trim();
+        continue;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function summarizeStepsSnapshot(stepsArray, updatedInCurrentTurn = false) {
+  if (!Array.isArray(stepsArray) || stepsArray.length === 0) return null;
+  let total = 0;
+  let doneCount = 0;
+  let inProgressCount = 0;
+  let pendingCount = 0;
+  const incompleteTitles = [];
+
+  for (const item of stepsArray) {
+    if (!item || typeof item !== 'object') continue;
+    total += 1;
+    const status = String(item.status || '').trim().toLowerCase();
+    const title = String(item.title || '').trim();
+    if (TERMINAL_STEP_STATUSES.has(status)) {
+      doneCount += 1;
+    } else {
+      if (status === 'in_progress') inProgressCount += 1;
+      else pendingCount += 1;
+      if (title && incompleteTitles.length < 4) incompleteTitles.push(title);
+    }
+  }
+
+  if (total === 0) return null;
+  const incompleteCount = total - doneCount;
+  return {
+    total,
+    done_count: doneCount,
+    in_progress_count: inProgressCount,
+    pending_count: pendingCount,
+    incomplete_count: incompleteCount,
+    all_completed: incompleteCount === 0,
+    updated_in_current_turn: Boolean(updatedInCurrentTurn),
+    incomplete_titles: incompleteTitles
+  };
+}
+
+function extractStepsFromToolCall(tc) {
+  let container = tc?.args ?? tc?.arguments;
+  if (typeof container === 'string' && container.trim()) {
+    try { container = JSON.parse(container); } catch { container = null; }
+  }
+  if (!container || typeof container !== 'object') return null;
+  return parseUpdateStepsArg(container.steps);
+}
+
+function stripSystemInjectedBlocks(rawContent) {
+  let text = String(rawContent || '');
+  if (!text.trim()) return '';
+  text = text.split(/The following is a <SYSTEM_MESSAGE> not actually sent by the user/i)[0];
+  if (/^\s*<SYSTEM_MESSAGE>/i.test(text)) {
+    text = text.replace(/^\s*<SYSTEM_MESSAGE>[\s\S]*<\/SYSTEM_MESSAGE>/i, '');
+  }
+  text = text.replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, '');
+  return text;
+}
+
+function isSystemInjectedUserInput(rawContent) {
+  const raw = String(rawContent || '');
+  if (!raw.trim() || !/<SYSTEM_MESSAGE>/i.test(raw)) return false;
+  const stripped = stripSystemInjectedBlocks(raw).trim();
+  return !stripped || !/<USER_REQUEST>[\s\S]*?<\/USER_REQUEST>/i.test(stripped);
+}
+
+function isExplicitUserHandoffRequest(rawUserContent) {
+  const raw = String(rawUserContent || '');
+  if (!raw.trim() || isSystemInjectedUserInput(raw)) return false;
+  const cleaned = stripSystemInjectedBlocks(raw)
+    .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/gi, '')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '');
+  const tagMatches = [...cleaned.matchAll(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/gi)];
+  if (/<SYSTEM_MESSAGE>/i.test(raw) && tagMatches.length === 0) return false;
+  const body = (tagMatches.length ? tagMatches[tagMatches.length - 1][1] : cleaned).trim();
+  if (!body) return false;
+  if (/整理包含\s*6\s*个必需章节的结构化交接单[\s\S]*无损换入清爽新窗/.test(body)) return true;
+  if (NON_IMMEDIATE_OR_NEGATED_HANDOFF_RE.test(body)) return false;
+  return EXPLICIT_USER_HANDOFF_RE.test(body);
+}
 
 function defaultContextGuardStatePath(policyPath, scope) {
   if (policyPath) return path.join(path.dirname(policyPath), 'context-guard-state.json');
@@ -195,6 +299,41 @@ function isConversationAutoHandoffSnoozed(stateFile, convId) {
   return Boolean(state.snoozed_conversations?.[convId]?.snoozed);
 }
 
+function isConversationAutoHandoffEnabled(cfg, stateFile, convId) {
+  const convPref = stateFile && convId
+    ? getConversationHandoffPrefs(stateFile, convId)
+    : { has_override: false, auto_handoff_override: false, auto_handoff: false };
+  if (convPref.auto_handoff_override) {
+    return Boolean(convPref.auto_handoff);
+  }
+  if (cfg?.stop_auto_handoff !== true) {
+    return false;
+  }
+  if (stateFile && convId && isConversationAutoHandoffSnoozed(stateFile, convId)) {
+    return false;
+  }
+  return true;
+}
+
+function markConversationHandedOff(stateFile, fromConvId, info = {}, nowMs = Date.now()) {
+  if (!stateFile || !fromConvId) return false;
+  withGuardLock(stateFile, () => {
+    const state = loadContextGuardState(stateFile);
+    const prev = state.conversations?.[fromConvId] || {};
+    state.conversations[fromConvId] = {
+      ...prev,
+      handed_off_to: info.toConversationId || prev.handed_off_to || null,
+      handed_off_at: new Date(nowMs).toISOString(),
+      should_archive_old: info.shouldArchiveOld !== false,
+      old_archived: Boolean(info.oldArchived),
+      stop_auto_handoff_count: Math.max(1, prev.stop_auto_handoff_count || 0),
+      updated_at: new Date(nowMs).toISOString()
+    };
+    persistContextGuardState(stateFile, state, nowMs);
+  });
+  return true;
+}
+
 function inspectConversationContext(transcriptPath, options = {}) {
   if (!transcriptPath || typeof transcriptPath !== 'string' || !fs.existsSync(transcriptPath)) {
     return { available: false, reason: 'transcript_not_found' };
@@ -218,6 +357,9 @@ function inspectConversationContext(transcriptPath, options = {}) {
   let firstPlannerModel = null;
   let modelAfterLastUser = null;
   let sawUserInput = false;
+  let lastUserContent = '';
+  let latestStepsArray = null;
+  let stepsUpdatedSinceLastUser = false;
 
   for (const line of lines) {
     if (!line || !line.trim()) continue;
@@ -229,6 +371,10 @@ function inspectConversationContext(transcriptPath, options = {}) {
       userTurns += 1;
       sawUserInput = true;
       modelAfterLastUser = null;
+      if (row.source !== 'SYSTEM' && !isSystemInjectedUserInput(row.content)) {
+        stepsUpdatedSinceLastUser = false;
+        if (typeof row.content === 'string') lastUserContent = row.content;
+      }
       continue;
     }
 
@@ -252,6 +398,15 @@ function inspectConversationContext(transcriptPath, options = {}) {
       }
       if (Array.isArray(row.tool_calls) && row.tool_calls.length > 0) {
         toolCallPlanners += 1;
+        for (const tc of row.tool_calls) {
+          if (UPDATE_STEPS_TOOL_RE.test(String(tc?.name || ''))) {
+            const parsedSteps = extractStepsFromToolCall(tc);
+            if (parsedSteps !== null) {
+              latestStepsArray = parsedSteps;
+              stepsUpdatedSinceLastUser = true;
+            }
+          }
+        }
       }
       const hasTokenFields = Number.isSafeInteger(row.input_tokens) || Number.isSafeInteger(row.cache_read_tokens);
       if (hasTokenFields) {
@@ -278,7 +433,9 @@ function inspectConversationContext(transcriptPath, options = {}) {
     tool_rounds: toolRounds,
     checkpoint_count: checkpointCount,
     primary_model: modelAfterLastUser || firstPlannerModel || latestModel || null,
-    latest_model: latestModel
+    latest_model: latestModel,
+    active_steps: summarizeStepsSnapshot(latestStepsArray, stepsUpdatedSinceLastUser),
+    last_user_content: lastUserContent
   };
 }
 
@@ -300,26 +457,50 @@ function classifyContextLevel(metrics, cfg) {
   return { level: 'green', reasons: [] };
 }
 
-function formatContextNotice(level, metrics, reasons) {
-  const tokStr = `${Math.round((metrics.latest_context_tokens || 0) / 1000)}k`;
+function formatContextNotice(level, metrics, reasons, options = {}) {
+  const tokStr = `${Math.round((metrics?.latest_context_tokens || 0) / 1000)}k`;
+  const peakStr = `${Math.round((metrics?.max_context_tokens || 0) / 1000)}k`;
   const reasonStr = reasons.join('，');
-  if (level === 'red') {
-    return `[上下文水位红灯] 当前会话已进入高退化区（${reasonStr}，峰值 ${Math.round((metrics.max_context_tokens || 0) / 1000)}k tokens）。请尽快完成当前最小收口并执行换窗接力：运行 pwsh -NoProfile -File scripts/Mode.ps1 handoff（将继承主模型并自动归档旧窗）；若刚完成重要代码改动，请先走零历史独立审查。`;
+  const autoHandoffEnabled = Boolean(options.autoHandoffEnabled);
+  const convId = String(options.convId || '').trim();
+  const convFlag = convId ? ` --conversation "${convId}"` : '';
+  const steps = metrics?.active_steps;
+  const hasIncompleteSteps = Boolean(steps && !steps.all_completed);
+  const modeScript = String(options.modeScript || path.resolve(__dirname, '..', 'scripts', 'Mode.ps1')).replace(/\\/g, '/');
+
+  if (!autoHandoffEnabled) {
+    if (level === 'red') {
+      return `[上下文水位红灯] 当前会话上下文已达红灯水位（${reasonStr}，峰值 ${peakStr} tokens；当前自动换窗已关闭）。请将后续文件检索、代码修改与测试长循环下沉给子代理执行以控制主窗上下文增长；未经用户明确要求，禁止自行运行 Mode.ps1 handoff 开新窗口。`;
+    }
+    return `[上下文水位黄灯] 当前窗口上下文已偏重（${reasonStr}，当前约 ${tokStr} tokens；当前自动换窗已关闭）。建议将后续文件检索与长循环任务下沉给子代理执行，保持主窗口精简。`;
   }
-  return `[上下文水位黄灯] 当前窗口上下文已偏重（${reasonStr}，当前约 ${tokStr} tokens）。建议后续文件检索与长循环下沉给子代理或 codex_run，并在当前子任务自然收口后运行 Mode.ps1 handoff 换入干净新窗。`;
+
+  if (hasIncompleteSteps) {
+    const prog = `${steps.done_count}/${steps.total}`;
+    if (level === 'red') {
+      return `[上下文水位红灯] 当前会话已达红灯水位（${reasonStr}，峰值 ${peakStr} tokens），但当前步骤清单尚未全部完成（已完成 ${prog} 步）。严禁在步骤中途开新窗口！请将剩余步骤的具体检索、实现与验证下沉给子代理在本窗全部做完（${steps.total}/${steps.total}）后，再运行 pwsh -NoProfile -File "${modeScript}" handoff${convFlag} 换入干净新窗并自动归档旧窗。`;
+    }
+    return `[上下文水位黄灯] 当前窗口上下文已偏重（${reasonStr}，当前约 ${tokStr} tokens），当前步骤进度 ${prog}。请将后续步骤的检索与执行下沉给子代理，必须等全部步骤（${steps.total}/${steps.total}）做完后再考虑换窗接力。`;
+  }
+
+  if (level === 'red') {
+    return `[上下文水位红灯] 当前会话已进入高退化区（${reasonStr}，峰值 ${peakStr} tokens；本窗已开启自动换窗）。请先确保当前任务完整收口（禁止在多步计划未全部完成时中途切窗；若刚完成重要代码改动请先走零历史独立审查），随后运行 pwsh -NoProfile -File "${modeScript}" handoff${convFlag} 换入干净新窗（将继承主模型并自动归档旧窗）。`;
+  }
+  return `[上下文水位黄灯] 当前窗口上下文已偏重（${reasonStr}，当前约 ${tokStr} tokens）。建议后续文件检索与长循环下沉给子代理执行；若有分步计划须待全部步骤做完后，再在自然收口点运行 Mode.ps1 handoff${convFlag} 换入干净新窗（旧窗自动归档）。`;
 }
 
 function evaluateContextGuard(payload, scope, projectPolicy, options = {}) {
   const convId = payload?.conversationId || options.conversationId || '';
   const stateFile = options.contextGuardStateFile || defaultContextGuardStatePath(options.policyPath, scope);
   const cfg = resolveEffectiveContextConfig(projectPolicy?.context_guard, stateFile, convId);
+  const autoHandoffEnabled = isConversationAutoHandoffEnabled(cfg, stateFile, convId);
   if (cfg.enabled === false || cfg.mode === 'off') {
-    return { level: 'green', should_notify: false, notice: null, metrics: { available: false, reason: 'disabled' } };
+    return { level: 'green', auto_handoff_enabled: autoHandoffEnabled, should_notify: false, notice: null, metrics: { available: false, reason: 'disabled' } };
   }
 
   const metrics = inspectConversationContext(payload?.transcriptPath || options.transcriptPath, options);
   if (!metrics.available) {
-    return { level: 'green', should_notify: false, notice: null, metrics };
+    return { level: 'green', auto_handoff_enabled: autoHandoffEnabled, should_notify: false, notice: null, metrics };
   }
 
   const { level, reasons } = classifyContextLevel(metrics, cfg);
@@ -350,8 +531,10 @@ function evaluateContextGuard(payload, scope, projectPolicy, options = {}) {
     shouldNotify = LEVEL_RANK[level] > 0;
   }
 
-  const notice = shouldNotify ? formatContextNotice(level, metrics, reasons) : null;
-  return { level, reasons, should_notify: shouldNotify, notice, metrics };
+  const notice = shouldNotify
+    ? formatContextNotice(level, metrics, reasons, { autoHandoffEnabled, convId })
+    : null;
+  return { level, reasons, auto_handoff_enabled: autoHandoffEnabled, should_notify: shouldNotify, notice, metrics };
 }
 
 function extractWriteTargetPath(args = {}) {
@@ -383,8 +566,8 @@ function checkContextStrictWriteBlock(payload, scope, projectPolicy, options = {
   }
 
   const transcriptPath = payload?.transcriptPath || options.transcriptPath;
-  if (level !== 'red' && transcriptPath) {
-    const metrics = inspectConversationContext(transcriptPath, options);
+  const metrics = transcriptPath ? inspectConversationContext(transcriptPath, options) : null;
+  if (level !== 'red' && metrics?.available) {
     const classified = classifyContextLevel(metrics, cfg);
     if (classified.level === 'red') {
       level = 'red';
@@ -394,11 +577,27 @@ function checkContextStrictWriteBlock(payload, scope, projectPolicy, options = {
 
   if (level !== 'red') return { blocked: false };
 
+  const autoHandoffEnabled = isConversationAutoHandoffEnabled(cfg, stateFile, convId);
+  const steps = metrics?.active_steps;
+  const hasIncompleteSteps = Boolean(steps && !steps.all_completed);
   const modeScript = path.resolve(__dirname, '..', 'scripts', 'Mode.ps1').replace(/\\/g, '/');
+
+  if (!autoHandoffEnabled || hasIncompleteSteps) {
+    const stepHint = hasIncompleteSteps
+      ? `当前步骤清单尚未全部完成（${steps.done_count}/${steps.total}），禁止在步骤中途开新窗口；`
+      : '当前自动换窗已关闭；';
+    return {
+      blocked: true,
+      kind: 'context_red',
+      reason: `[AGY_CONTEXT_RED] 当前主窗口上下文已达红灯阈值（${detail || '高退化区'}），strict 模式已暂停主窗口直接修改源码。${stepHint}请将源码修改与测试任务下沉给子代理（invoke_subagent）完成。`
+    };
+  }
+
+  const convFlag = convId ? ` --conversation "${convId}"` : '';
   return {
     blocked: true,
     kind: 'context_red',
-    reason: `[AGY_CONTEXT_RED] 当前主窗口上下文已达红灯阈值（${detail || '高退化区'}），strict 模式已暂停直接修改源码。请先运行 pwsh -NoProfile -File "${modeScript}" handoff 换入干净新窗（自动继承模型并归档旧窗），或将编码实施交由 codex_run 执行。`
+    reason: `[AGY_CONTEXT_RED] 当前主窗口上下文已达红灯阈值（${detail || '高退化区'}），strict 模式已暂停主窗口直接修改源码。请将源码修改下沉给子代理（invoke_subagent）完成，或在当前全部步骤完成后运行 pwsh -NoProfile -File "${modeScript}" handoff${convFlag} 换入干净新窗（自动继承模型并归档旧窗）。`
   };
 }
 
@@ -418,7 +617,7 @@ function evaluateContextStopAutoHandoff(payload, scopes, projectPolicy, options 
     ? getConversationHandoffPrefs(stateFile, convId)
     : { has_override: false, auto_handoff_override: false, auto_handoff: false, archive_old: false };
   const hasExplicitAutoOverride = Boolean(convPref.auto_handoff_override);
-  const autoEnabled = hasExplicitAutoOverride ? convPref.auto_handoff : (cfg.stop_auto_handoff === true);
+  const autoEnabled = isConversationAutoHandoffEnabled(cfg, stateFile, convId);
   if (!autoEnabled) {
     return {};
   }
@@ -441,14 +640,14 @@ function evaluateContextStopAutoHandoff(payload, scopes, projectPolicy, options 
     return {};
   }
 
-  // Respect legacy per-conversation snooze when using global stop_auto_handoff=true without explicit per-conv auto_handoff pref.
-  if (!hasExplicitAutoOverride && stateFile && convId && isConversationAutoHandoffSnoozed(stateFile, convId)) {
-    return {};
-  }
-
   const transcriptPath = payload?.transcriptPath || options.transcriptPath;
   const metrics = inspectConversationContext(transcriptPath, options);
   if (!metrics.available) return {};
+
+  // Strict step completeness gate: never auto-handoff while update_steps still has pending/in_progress steps.
+  if (metrics.active_steps && !metrics.active_steps.all_completed) {
+    return {};
+  }
 
   const { level, reasons } = classifyContextLevel(metrics, cfg);
   if (level !== 'red') return {};
@@ -461,13 +660,13 @@ function evaluateContextStopAutoHandoff(payload, scopes, projectPolicy, options 
     }
   }
 
-  // Pull back at most once per conversation in a red-light cycle to avoid loops.
+  // Pull back at most once per conversation in a red-light cycle (and never if already handed off).
   if (stateFile && convId) {
     let allowed = true;
     withGuardLock(stateFile, () => {
       const state = loadContextGuardState(stateFile);
       const prev = state.conversations[convId] || {};
-      if ((prev.stop_auto_handoff_count || 0) >= 1) {
+      if (prev.handed_off_to || (prev.stop_auto_handoff_count || 0) >= 1) {
         allowed = false;
         return;
       }
@@ -488,9 +687,10 @@ function evaluateContextStopAutoHandoff(payload, scopes, projectPolicy, options 
   const reasonText = reasons.join('，') || `${Math.round((metrics.latest_context_tokens || 0) / 1000)}k tokens`;
   const archiveNote = '（换窗后将自动归档隐藏旧窗）';
   const modeScript = path.resolve(__dirname, '..', 'scripts', 'Mode.ps1').replace(/\\/g, '/');
+  const convFlag = convId ? ` --conversation "${convId}"` : '';
   return {
     decision: 'continue',
-    reason: `[BRIDGE_AUTO_HANDOFF] 本窗口已开启红灯自动换窗，且当前上下文已达红灯（${reasonText}）${archiveNote}。请立即将当前进展整理为包含 6 个必需章节的结构化交接单（原样保留上一棒仍有效的用户硬约束与踩坑记录，并用文字还原关键截图要点），然后运行 pwsh -NoProfile -File "${modeScript}" handoff --content-file "<交接单路径>" 自动开启清爽新窗。`
+    reason: `[BRIDGE_AUTO_HANDOFF] 本窗口已开启红灯自动换窗，当前步骤均已完成且上下文已达红灯（${reasonText}）${archiveNote}。请立即将当前进展整理为包含 6 个必需章节的结构化交接单（原样保留上一棒仍有效的用户硬约束与踩坑记录，并用文字还原关键截图要点），然后运行 pwsh -NoProfile -File "${modeScript}" handoff${convFlag} --content-file "<交接单路径>" 自动开启清爽新窗并归档旧窗。`
   };
 }
 
@@ -503,8 +703,14 @@ module.exports = {
   inheritConversationHandoffPrefs,
   setConversationAutoHandoffSnooze,
   isConversationAutoHandoffSnoozed,
+  isConversationAutoHandoffEnabled,
+  markConversationHandedOff,
+  parseUpdateStepsArg,
+  summarizeStepsSnapshot,
+  isExplicitUserHandoffRequest,
   inspectConversationContext,
   classifyContextLevel,
+  formatContextNotice,
   evaluateContextGuard,
   checkContextStrictWriteBlock,
   evaluateContextStopAutoHandoff

@@ -7,7 +7,15 @@ const crypto = require('node:crypto');
 const { DEFAULT_HANDOFF } = require('./param-catalog.cjs');
 const { saveAtomic, activeCodexTasks } = require('./routing-policy.cjs');
 const { withGuardLock } = require('./agy-guard.cjs');
-const { inspectConversationContext, defaultContextGuardStatePath, getConversationHandoffPrefs, inheritConversationHandoffPrefs } = require('./context-guard.cjs');
+const {
+  inspectConversationContext,
+  defaultContextGuardStatePath,
+  loadContextGuardState,
+  getConversationHandoffPrefs,
+  inheritConversationHandoffPrefs,
+  markConversationHandedOff,
+  isExplicitUserHandoffRequest
+} = require('./context-guard.cjs');
 const {
   runGit,
   inspectLinkedWorktrees,
@@ -178,8 +186,76 @@ function validateHandoffContent(markdownText) {
   };
 }
 
+function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function discoverLocalLsCredentials({ lsAddress, csrfToken, env = process.env, appDataDir = null } = {}) {
+  if (lsAddress !== undefined || csrfToken !== undefined) {
+    return {
+      lsAddress: lsAddress !== undefined ? lsAddress : (env?.ANTIGRAVITY_LS_ADDRESS ?? null),
+      csrfToken: csrfToken !== undefined ? csrfToken : (env?.ANTIGRAVITY_CSRF_TOKEN ?? null),
+      source: 'explicit'
+    };
+  }
+  const envAddr = String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const envCsrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  if (envAddr === 'test.invalid') {
+    return { lsAddress: null, csrfToken: null, source: 'disabled' };
+  }
+  if (envAddr && envCsrf) {
+    return { lsAddress: envAddr, csrfToken: envCsrf, source: 'env' };
+  }
+  const envAppData = String(env?.ANTIGRAVITY_APP_DATA_DIR || '').trim();
+  const isNodeTestRuntime = Boolean(env?.NODE_TEST_CONTEXT || process.env.NODE_TEST_CONTEXT || process.execArgv?.includes('--test'));
+  if (!appDataDir && isNodeTestRuntime) {
+    return { lsAddress: null, csrfToken: null, source: 'test_isolated' };
+  }
+  const resolvedAppData = appDataDir || envAppData || path.join(os.homedir(), '.gemini', 'antigravity');
+  const daemonDir = path.join(resolvedAppData, 'daemon');
+  if (!fs.existsSync(daemonDir)) {
+    return { lsAddress: null, csrfToken: null, source: 'none' };
+  }
+  try {
+    const files = fs.readdirSync(daemonDir)
+      .filter(f => /^hub_.*\.json$/i.test(f))
+      .map(f => {
+        const full = path.join(daemonDir, f);
+        return { full, mtimeMs: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const f of files) {
+      try {
+        const doc = JSON.parse(fs.readFileSync(f.full, 'utf8'));
+        const tok = String(doc?.csrfToken || doc?.csrf_token || '').trim();
+        const httpPort = Number(doc?.httpPort || doc?.port) || 0;
+        const pid = Number(doc?.pid) || 0;
+        if (!tok || !httpPort || !isPidAlive(pid)) continue;
+        return { lsAddress: `127.0.0.1:${httpPort}`, csrfToken: tok, source: 'daemon_hub' };
+      } catch {}
+    }
+  } catch {}
+  return { lsAddress: null, csrfToken: null, source: 'none' };
+}
+
+function unwrapConversation(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return (raw.conversation && typeof raw.conversation === 'object') ? raw.conversation : raw;
+}
+
 async function callConversationApi({ lsAddress, csrfToken, method, body, fetchImpl = fetch }) {
-  const res = await fetchImpl(`http://${lsAddress}/product.v1.ConversationService/${method}`, {
+  const rawAddr = String(lsAddress || '').trim();
+  const baseUrl = /^https?:\/\//i.test(rawAddr)
+    ? rawAddr.replace(/\/+$/, '')
+    : `http://${rawAddr}`;
+  const res = await fetchImpl(`${baseUrl}/product.v1.ConversationService/${method}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -198,6 +274,77 @@ async function callConversationApi({ lsAddress, csrfToken, method, body, fetchIm
     throw err;
   }
   return json || {};
+}
+
+async function archiveSourceConversation({
+  lsAddress,
+  csrfToken,
+  conversationId,
+  existingTags = null,
+  shouldArchive = true,
+  fetchImpl = fetch,
+  retryDelaysMs = [80, 220]
+}) {
+  if (!lsAddress || !csrfToken || !conversationId) {
+    return { ok: false, archived: false, tagged: false, error: 'missing_ls_or_conversation' };
+  }
+  let resolvedTags = Array.isArray(existingTags) ? existingTags : null;
+  if (resolvedTags === null) {
+    try {
+      const got = unwrapConversation(await callConversationApi({
+        lsAddress,
+        csrfToken,
+        method: 'GetConversation',
+        body: { conversationId },
+        fetchImpl
+      }));
+      const curTags = Array.isArray(got?.annotations?.tags) ? got.annotations.tags : [];
+      if (shouldArchive && got?.annotations?.archived === true && curTags.includes('handed-off')) {
+        return { ok: true, archived: true, tagged: true, error: null };
+      }
+      resolvedTags = curTags;
+    } catch {
+      resolvedTags = [];
+    }
+  }
+  const nextTags = [...new Set([...(resolvedTags || []), 'handed-off'])];
+  const annotations = {
+    tags: nextTags,
+    ...(shouldArchive ? { archived: true } : {})
+  };
+
+  const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : [];
+  let lastError = null;
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    try {
+      const updated = unwrapConversation(await callConversationApi({
+        lsAddress,
+        csrfToken,
+        method: 'UpdateConversation',
+        body: { conversationId, annotations },
+        fetchImpl
+      }));
+      if (
+        shouldArchive &&
+        (updated?.id || updated?.annotations) &&
+        updated?.annotations?.archived !== true
+      ) {
+        throw new Error('UpdateConversation did not persist archived=true');
+      }
+      return { ok: true, archived: Boolean(shouldArchive), tagged: true, error: null };
+    } catch (error) {
+      lastError = error;
+      if (attempt < delays.length && delays[attempt] > 0) {
+        await new Promise(r => setTimeout(r, delays[attempt]));
+      }
+    }
+  }
+  return {
+    ok: false,
+    archived: false,
+    tagged: false,
+    error: lastError?.message || 'archive_failed'
+  };
 }
 
 function readTaskConversationId(scope, jobId) {
@@ -220,9 +367,20 @@ function readTaskConversationId(scope, jobId) {
   return null;
 }
 
-async function checkActiveTasksBeforeHandoff({ scopes = [], conversationId = '', lsAddress = null, csrfToken = null, fetchImpl = fetch, nowMs = Date.now() }) {
+async function checkActiveTasksBeforeHandoff({
+  scopes = [],
+  conversationId = '',
+  ignoreSubagentIds = null,
+  lsAddress = null,
+  csrfToken = null,
+  fetchImpl = fetch,
+  nowMs = Date.now()
+}) {
   const activeCodex = [];
   const seenCodexIds = new Set();
+  const ignoredSubs = ignoreSubagentIds instanceof Set
+    ? ignoreSubagentIds
+    : new Set(Array.isArray(ignoreSubagentIds) ? ignoreSubagentIds : []);
 
   for (const scope of scopes) {
     const active = activeCodexTasks(scope, nowMs);
@@ -250,6 +408,7 @@ async function checkActiveTasksBeforeHandoff({ scopes = [], conversationId = '',
       });
       const list = Array.isArray(reply.conversations) ? reply.conversations : [];
       for (const conv of list) {
+        if (conv?.id && ignoredSubs.has(conv.id)) continue;
         const rs = conv?.state?.runState || '';
         if (rs === 'RUN_STATE_RUNNING' || rs === 'RUN_STATE_CANCELLING') {
           activeSubagents.push({
@@ -389,28 +548,143 @@ async function executeHandoff(options = {}) {
     return { ok: false, invalid_content: true, missing: validation.missing, reason: validation.reason };
   }
 
-  const lsAddress = options.lsAddress !== undefined ? options.lsAddress : (process.env.ANTIGRAVITY_LS_ADDRESS ?? null);
-  const csrfToken = options.csrfToken !== undefined ? options.csrfToken : (process.env.ANTIGRAVITY_CSRF_TOKEN ?? null);
-  const fromConversationId = options.conversationId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? '';
-  const projectId = options.projectId ?? process.env.ANTIGRAVITY_PROJECT_ID ?? null;
+  const envObj = options.env || process.env;
+  const lsCreds = discoverLocalLsCredentials({
+    lsAddress: options.lsAddress,
+    csrfToken: options.csrfToken,
+    env: envObj,
+    appDataDir: options.appDataDir || null
+  });
+  const lsAddress = lsCreds.lsAddress;
+  const csrfToken = lsCreds.csrfToken;
+  let fromConversationId = options.conversationId ?? envObj.ANTIGRAVITY_CONVERSATION_ID ?? '';
+  const projectId = options.projectId ?? envObj.ANTIGRAVITY_PROJECT_ID ?? null;
 
-  if (handoffCfg.block_on_active_tasks !== false && !options.force) {
-    const activeCheck = await checkActiveTasksBeforeHandoff({
-      scopes,
-      conversationId: fromConversationId,
-      lsAddress: options.dryRun ? null : lsAddress,
-      csrfToken: options.dryRun ? null : csrfToken,
-      fetchImpl,
-      nowMs
-    });
-    if (activeCheck.blocked) {
+  let sourceConv = null;
+  const callerSubagentIds = new Set();
+  if (!options.dryRun && lsAddress && csrfToken) {
+    if (!fromConversationId) {
+      try {
+        const listed = await callConversationApi({
+          lsAddress,
+          csrfToken,
+          method: 'ListConversations',
+          body: { pageSize: 50, includeArchived: false },
+          fetchImpl
+        });
+        const allConvs = Array.isArray(listed?.conversations) ? listed.conversations : [];
+        const runningRoots = allConvs.filter(c =>
+          c?.id &&
+          !c?.metadata?.parentConversationId &&
+          c?.annotations?.archived !== true &&
+          c?.state?.runState === 'RUN_STATE_RUNNING' &&
+          (!projectId || !c?.metadata?.projectId || c.metadata.projectId === projectId)
+        );
+        const exactProject = projectId
+          ? runningRoots.filter(c => c?.metadata?.projectId === projectId)
+          : [];
+        const candidates = exactProject.length === 1 ? exactProject : (exactProject.length === 0 && runningRoots.length === 1 ? runningRoots : []);
+        if (candidates.length === 1) {
+          fromConversationId = candidates[0].id;
+        }
+      } catch {}
+    }
+
+    if (fromConversationId) {
+      try {
+        sourceConv = unwrapConversation(await callConversationApi({
+          lsAddress,
+          csrfToken,
+          method: 'GetConversation',
+          body: { conversationId: fromConversationId },
+          fetchImpl
+        }));
+        // Always resolve any subagent conversation ID hop-by-hop up to the root interactive parent conversation
+        // so every intermediate subagent ID is recorded in callerSubagentIds and the root window is checked & archived.
+        for (let depth = 0; depth < 8 && sourceConv?.metadata?.parentConversationId; depth += 1) {
+          const childConvId = fromConversationId;
+          const parentConvId = String(sourceConv.metadata.parentConversationId || '').trim();
+          const rootConvId = String(sourceConv.metadata.rootConversationId || '').trim();
+          const nextHopId = parentConvId || rootConvId;
+          if (!nextHopId || nextHopId === childConvId) break;
+          callerSubagentIds.add(childConvId);
+          fromConversationId = nextHopId;
+          sourceConv = null;
+          try {
+            sourceConv = unwrapConversation(await callConversationApi({
+              lsAddress,
+              csrfToken,
+              method: 'GetConversation',
+              body: { conversationId: fromConversationId },
+              fetchImpl
+            }));
+          } catch {
+            if (rootConvId && rootConvId !== fromConversationId) {
+              callerSubagentIds.add(fromConversationId);
+              fromConversationId = rootConvId;
+            }
+            sourceConv = null;
+            break;
+          }
+        }
+      } catch {}
+    }
+  }
+
+  if (!options.dryRun && lsAddress && csrfToken && !fromConversationId && !options.force) {
+    return {
+      ok: false,
+      blocked: true,
+      missing_conversation_id: true,
+      reason: '未能自动唯一定位当前来源会话 ID；为防止绕过步骤完整性门禁及漏归档旧窗口，请显式传入 --conversation "<当前会话 Conversation ID>" 后重试。'
+    };
+  }
+
+  const defaultAppData = options.appDataDir
+    || String(envObj.ANTIGRAVITY_APP_DATA_DIR || '').trim()
+    || path.join(os.homedir(), '.gemini', 'antigravity');
+  const transcriptPath = options.transcriptPath || (
+    fromConversationId
+      ? path.join(options.brainDir || path.join(defaultAppData, 'brain'), fromConversationId, '.system_generated', 'logs', 'transcript.jsonl')
+      : null
+  );
+  const ctxMetrics = inspectConversationContext(transcriptPath);
+
+  if (!options.force) {
+    if (
+      ctxMetrics?.active_steps &&
+      !ctxMetrics.active_steps.all_completed &&
+      !isExplicitUserHandoffRequest(ctxMetrics.last_user_content)
+    ) {
+      const st = ctxMetrics.active_steps;
+      const pendingHint = st.incomplete_titles?.length ? `（待完成：${st.incomplete_titles.join('、')}）` : '';
       return {
         ok: false,
         blocked: true,
-        reason: activeCheck.summary,
-        active_codex: activeCheck.active_codex,
-        active_subagents: activeCheck.active_subagents
+        incomplete_steps: st,
+        reason: `当前步骤清单尚未全部完成（已完成 ${st.done_count}/${st.total} 步${pendingHint}），禁止在步骤中途开启新窗口。请先将剩余步骤下沉给子代理在本窗全部做完并将 update_steps 更新为 done 后，再执行 handoff（若用户本人明确要求立即换窗可加 --force）。`
       };
+    }
+
+    if (handoffCfg.block_on_active_tasks !== false) {
+      const activeCheck = await checkActiveTasksBeforeHandoff({
+        scopes,
+        conversationId: fromConversationId,
+        ignoreSubagentIds: callerSubagentIds,
+        lsAddress: options.dryRun ? null : lsAddress,
+        csrfToken: options.dryRun ? null : csrfToken,
+        fetchImpl,
+        nowMs
+      });
+      if (activeCheck.blocked) {
+        return {
+          ok: false,
+          blocked: true,
+          reason: activeCheck.summary,
+          active_codex: activeCheck.active_codex,
+          active_subagents: activeCheck.active_subagents
+        };
+      }
     }
   }
 
@@ -418,6 +692,11 @@ async function executeHandoff(options = {}) {
   fs.mkdirSync(handoffDir, { recursive: true });
   const indexFile = path.join(handoffDir, 'handoff-index.jsonl');
   const contentHash = crypto.createHash('sha256').update(rawBody.trim(), 'utf8').digest('hex').slice(0, 16);
+  const contextGuardStateFile = options.contextGuardStateFile || defaultContextGuardStatePath(options.policyPath, primaryScope);
+  // Whenever a relay window is opened, always archive the old conversation unless explicitly disabled via archiveOld: false (--no-archive-old).
+  const shouldArchiveOld = options.archiveOld !== undefined
+    ? Boolean(options.archiveOld)
+    : true;
 
   // Idempotency check within 120s for identical handoff request unless --force is passed
   if (!options.force && !options.dryRun) {
@@ -430,38 +709,50 @@ async function executeHandoff(options = {}) {
       (nowMs - Date.parse(item.created_at)) < 120000
     );
     if (duplicate) {
+      let dupArchived = Boolean(duplicate.old_archived);
+      if (!dupArchived && shouldArchiveOld && lsAddress && csrfToken && fromConversationId) {
+        const retryArch = await archiveSourceConversation({
+          lsAddress,
+          csrfToken,
+          conversationId: fromConversationId,
+          existingTags: Array.isArray(sourceConv?.annotations?.tags) ? sourceConv.annotations.tags : null,
+          shouldArchive: true,
+          fetchImpl,
+          retryDelaysMs: options.archiveRetryDelaysMs
+        });
+        if (retryArch.archived) {
+          dupArchived = true;
+          withGuardLock(indexFile, () => {
+            const items = readHandoffIndex(indexFile);
+            const target = items.find(it => it.handoff_id === duplicate.handoff_id);
+            if (target) {
+              target.old_archived = true;
+              writeHandoffIndex(indexFile, items);
+            }
+          });
+          if (contextGuardStateFile) {
+            markConversationHandedOff(contextGuardStateFile, fromConversationId, {
+              toConversationId: duplicate.to_conversation_id,
+              shouldArchiveOld: true,
+              oldArchived: true
+            }, nowMs);
+          }
+        }
+      }
       return {
         ok: true,
         reused: true,
         mode: 'reused_recent',
         handoff_id: duplicate.handoff_id,
         to_conversation_id: duplicate.to_conversation_id,
+        old_archived: dupArchived,
         next_title: duplicate.next_title,
         handoff_file: duplicate.file_path
       };
     }
   }
 
-  const transcriptPath = options.transcriptPath || (
-    fromConversationId
-      ? path.join(options.brainDir || path.join(os.homedir(), '.gemini', 'antigravity', 'brain'), fromConversationId, '.system_generated', 'logs', 'transcript.jsonl')
-      : null
-  );
-  const ctxMetrics = inspectConversationContext(transcriptPath);
   const gitSnapshot = options.gitSnapshot || collectGitSnapshot(projectRoot);
-
-  let sourceConv = null;
-  if (!options.dryRun && lsAddress && csrfToken && fromConversationId) {
-    try {
-      sourceConv = await callConversationApi({
-        lsAddress,
-        csrfToken,
-        method: 'GetConversation',
-        body: { conversationId: fromConversationId },
-        fetchImpl
-      });
-    } catch {}
-  }
 
   const currentTitle = options.title || sourceConv?.annotations?.title || '';
   const fallbackSummary = sourceConv?.state?.summary || '';
@@ -517,6 +808,7 @@ async function executeHandoff(options = {}) {
     next_title: nextTitle,
     from_conversation_id: fromConversationId || null,
     to_conversation_id: null,
+    old_archived: false,
     model: resolvedModel,
     content_hash: contentHash,
     created_at: new Date(nowMs).toISOString(),
@@ -530,31 +822,25 @@ async function executeHandoff(options = {}) {
     file_path: handoffFile
   };
 
-  const contextGuardStateFile = options.contextGuardStateFile || defaultContextGuardStatePath(options.policyPath, primaryScope);
-  const fromPrefs = contextGuardStateFile && fromConversationId
-    ? getConversationHandoffPrefs(contextGuardStateFile, fromConversationId)
-    : { has_override: false, auto_handoff: false, archive_old: false };
-  const shouldArchiveOld = options.archiveOld !== undefined
-    ? Boolean(options.archiveOld)
-    : (handoffCfg.archive_old_conversation !== false || Boolean(fromPrefs.auto_handoff));
   let inheritedPrefs = null;
-
   let mode = 'offline_fallback';
   let toConversationId = null;
   let oldArchived = false;
   let apiError = null;
+  let archiveError = null;
 
   if (options.dryRun) {
     mode = 'dry_run';
   } else if (lsAddress && csrfToken) {
     try {
+      const effectiveProjectId = projectId || sourceConv?.metadata?.projectId || null;
       const createBody = {
         title: nextTitle,
         model: resolvedModel,
         tags: ['handoff-relay'],
         prompt: [{ text: readyPrompt }]
       };
-      if (projectId) createBody.projectId = projectId;
+      if (effectiveProjectId) createBody.projectId = effectiveProjectId;
       const created = await callConversationApi({
         lsAddress,
         csrfToken,
@@ -566,30 +852,38 @@ async function executeHandoff(options = {}) {
       indexRecord.to_conversation_id = toConversationId;
       mode = 'created';
 
-      // Propagate per-conversation non-default prefs (auto_handoff / archive_old) into the new relay window
+      // Propagate per-conversation non-default prefs into the new relay window
       if (contextGuardStateFile && fromConversationId && toConversationId) {
         try {
           inheritedPrefs = inheritConversationHandoffPrefs(contextGuardStateFile, fromConversationId, toConversationId, nowMs);
         } catch {}
       }
 
-      if (fromConversationId) {
-        try {
-          const existingTags = Array.isArray(sourceConv?.annotations?.tags) ? sourceConv.annotations.tags : [];
-          const nextTags = [...new Set([...existingTags, 'handed-off'])];
-          const annotations = { tags: nextTags };
-          if (shouldArchiveOld) {
-            annotations.archived = true;
-            oldArchived = true;
-          }
-          await callConversationApi({
-            lsAddress,
-            csrfToken,
-            method: 'UpdateConversation',
-            body: { conversationId: fromConversationId, annotations },
-            fetchImpl
-          });
-        } catch {}
+      if (fromConversationId && toConversationId) {
+        const existingTags = Array.isArray(sourceConv?.annotations?.tags) ? sourceConv.annotations.tags : null;
+        const archRes = await archiveSourceConversation({
+          lsAddress,
+          csrfToken,
+          conversationId: fromConversationId,
+          existingTags,
+          shouldArchive: shouldArchiveOld,
+          fetchImpl,
+          retryDelaysMs: options.archiveRetryDelaysMs
+        });
+        oldArchived = archRes.archived;
+        indexRecord.old_archived = oldArchived;
+        if (!archRes.ok) {
+          archiveError = archRes.error;
+        }
+        if (contextGuardStateFile) {
+          try {
+            markConversationHandedOff(contextGuardStateFile, fromConversationId, {
+              toConversationId,
+              shouldArchiveOld,
+              oldArchived
+            }, nowMs);
+          } catch {}
+        }
       }
     } catch (error) {
       apiError = error.message;
@@ -648,8 +942,52 @@ async function executeHandoff(options = {}) {
     latest_file: latestFile,
     index_file: indexFile,
     ready_prompt: readyPrompt,
-    ...(apiError ? { api_error: apiError } : {})
+    ...(apiError ? { api_error: apiError } : {}),
+    ...(archiveError ? { archive_error: archiveError } : {})
   };
+}
+
+async function reconcilePendingHandoffArchives(options = {}) {
+  const stateFile = options.stateFile || defaultContextGuardStatePath(options.policyPath, options.scope);
+  if (!stateFile || !fs.existsSync(stateFile)) return { checked: 0, archived: 0 };
+  const state = loadContextGuardState(stateFile);
+  const pending = Object.entries(state.conversations || {}).filter(([, entry]) =>
+    Boolean(entry?.handed_off_to && entry.should_archive_old !== false && entry.old_archived !== true)
+  );
+  if (!pending.length) return { checked: 0, archived: 0 };
+
+  const creds = discoverLocalLsCredentials({
+    lsAddress: options.lsAddress,
+    csrfToken: options.csrfToken,
+    env: options.env || process.env,
+    appDataDir: options.appDataDir || null
+  });
+  if (!creds.lsAddress || !creds.csrfToken) {
+    return { checked: pending.length, archived: 0, skipped: 'no_ls' };
+  }
+
+  const nowMs = options.nowMs ?? Date.now();
+  let archivedCount = 0;
+  for (const [convId, entry] of pending) {
+    const res = await archiveSourceConversation({
+      lsAddress: creds.lsAddress,
+      csrfToken: creds.csrfToken,
+      conversationId: convId,
+      existingTags: null,
+      shouldArchive: true,
+      fetchImpl: options.fetchImpl || fetch,
+      retryDelaysMs: options.retryDelaysMs || [50]
+    });
+    if (res.archived) {
+      archivedCount += 1;
+      markConversationHandedOff(stateFile, convId, {
+        toConversationId: entry.handed_off_to,
+        shouldArchiveOld: true,
+        oldArchived: true
+      }, nowMs);
+    }
+  }
+  return { checked: pending.length, archived: archivedCount };
 }
 
 function tokenizeQuery(query) {
@@ -870,6 +1208,9 @@ module.exports = {
   maybeAutoMaintainProjectHandoffs,
   maintainHandoffStorage,
   checkActiveTasksBeforeHandoff,
+  discoverLocalLsCredentials,
+  archiveSourceConversation,
+  reconcilePendingHandoffArchives,
   executeHandoff,
   recallHistory,
   readHandoffIndex

@@ -21,6 +21,8 @@ const {
   maintainHandoffProjectDir,
   maybeAutoMaintainProjectHandoffs,
   maintainHandoffStorage,
+  discoverLocalLsCredentials,
+  reconcilePendingHandoffArchives,
   readHandoffIndex
 } = require('../src/handoff.cjs');
 
@@ -726,4 +728,421 @@ test('collectGitSnapshot preserves first character of first modified file in git
   const snap = collectGitSnapshot(repo);
   assert.equal(snap.available, true);
   assert.deepEqual(snap.touched_files, ['.agents/rules/rule.md', 'config/app.json']);
+});
+
+test('executeHandoff blocks mid-step (1/6 update_steps), allows once 6/6 completed, and honors explicit user handoff prompt or force=true', async t => {
+  const { project, data, storageDir, brainDir } = makeFixture(t);
+  const oldTranscript = path.join(brainDir, CONV_OLD, '.system_generated', 'logs', 'transcript.jsonl');
+
+  const steps1Of6 = JSON.stringify([
+    { status: 'done', title: '梳理旧模块' },
+    { status: 'in_progress', title: '实现新接口' },
+    { status: 'pending', title: '迁移调用方' },
+    { status: 'pending', title: '补齐单测' },
+    { status: 'pending', title: '回归校验' },
+    { status: 'pending', title: '清理旧文件' }
+  ]);
+  fs.writeFileSync(oldTranscript, [
+    JSON.stringify({ type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>按计划执行 6 步重构</USER_REQUEST>' }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      model: 'planner-expert-high',
+      tool_calls: [{ name: 'default_api:update_steps', args: { steps: steps1Of6 } }]
+    })
+  ].join('\n') + '\n', 'utf8');
+
+  // 1) Blocked at 1/6 steps
+  const blockedRes = await executeHandoff({
+    projectRoot: project,
+    scope: { project, data },
+    scopes: [{ project, data }],
+    storageDir,
+    brainDir,
+    conversationId: CONV_OLD,
+    lsAddress: null,
+    csrfToken: null,
+    content: VALID_BODY,
+    gitSnapshot: { available: false },
+    skipMaintenance: true,
+    nowMs: BASE_NOW
+  });
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.blocked, true);
+  assert.equal(blockedRes.incomplete_steps.done_count, 1);
+  assert.equal(blockedRes.incomplete_steps.total, 6);
+  assert.match(blockedRes.reason, /1\/6/);
+
+  // 2) Explicit user handoff command in latest <USER_REQUEST> bypasses incomplete-steps block
+  fs.writeFileSync(oldTranscript, [
+    JSON.stringify({ type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>按计划执行 6 步重构</USER_REQUEST>' }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      tool_calls: [{ name: 'update_steps', args: { steps: steps1Of6 } }]
+    }),
+    JSON.stringify({ type: 'USER_INPUT', step_index: 3, content: '<USER_REQUEST>现在直接换窗接力</USER_REQUEST>' })
+  ].join('\n') + '\n', 'utf8');
+
+  const userExplicitDry = await executeHandoff({
+    projectRoot: project,
+    scope: { project, data },
+    scopes: [{ project, data }],
+    storageDir,
+    brainDir,
+    conversationId: CONV_OLD,
+    lsAddress: null,
+    csrfToken: null,
+    content: VALID_BODY,
+    gitSnapshot: { available: false },
+    dryRun: true,
+    nowMs: BASE_NOW + 1000
+  });
+  assert.equal(userExplicitDry.ok, true);
+
+  // 3) Force=true also bypasses incomplete-steps block on normal prompt
+  fs.writeFileSync(oldTranscript, [
+    JSON.stringify({ type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>继续执行，不要现在换窗</USER_REQUEST>' }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      tool_calls: [{ name: 'update_steps', args: { steps: steps1Of6 } }]
+    })
+  ].join('\n') + '\n', 'utf8');
+
+  const negatedBlocked = await executeHandoff({
+    projectRoot: project,
+    scope: { project, data },
+    scopes: [{ project, data }],
+    storageDir,
+    brainDir,
+    conversationId: CONV_OLD,
+    lsAddress: null,
+    csrfToken: null,
+    content: VALID_BODY,
+    gitSnapshot: { available: false },
+    dryRun: true,
+    nowMs: BASE_NOW + 2000
+  });
+  assert.equal(negatedBlocked.ok, false);
+  assert.equal(negatedBlocked.blocked, true);
+
+  const forcedDry = await executeHandoff({
+    projectRoot: project,
+    scope: { project, data },
+    scopes: [{ project, data }],
+    storageDir,
+    brainDir,
+    conversationId: CONV_OLD,
+    lsAddress: null,
+    csrfToken: null,
+    content: VALID_BODY,
+    gitSnapshot: { available: false },
+    force: true,
+    dryRun: true,
+    nowMs: BASE_NOW + 3000
+  });
+  assert.equal(forcedDry.ok, true);
+
+  // 4) Once all 6/6 steps are done/skipped, normal executeHandoff succeeds without force
+  const steps6Of6 = JSON.stringify([
+    { status: 'done', title: '梳理旧模块' },
+    { status: 'done', title: '实现新接口' },
+    { status: 'done', title: '迁移调用方' },
+    { status: 'done', title: '补齐单测' },
+    { status: 'done', title: '回归校验' },
+    { status: 'skipped', title: '清理旧文件' }
+  ]);
+  fs.writeFileSync(oldTranscript, [
+    JSON.stringify({ type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>按计划执行 6 步重构</USER_REQUEST>' }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      tool_calls: [{ name: 'update_steps', args: { steps: steps6Of6 } }]
+    })
+  ].join('\n') + '\n', 'utf8');
+
+  const doneRes = await executeHandoff({
+    projectRoot: project,
+    scope: { project, data },
+    scopes: [{ project, data }],
+    storageDir,
+    brainDir,
+    conversationId: CONV_OLD,
+    lsAddress: null,
+    csrfToken: null,
+    content: VALID_BODY,
+    gitSnapshot: { available: false },
+    skipMaintenance: true,
+    nowMs: BASE_NOW + 4000
+  });
+  assert.equal(doneRes.ok, true);
+});
+
+test('executeHandoff archives old window reliably (ignoring stale archive_old_conversation=false, retrying transient failures, resolving subagent root) and reconcilePendingHandoffArchives repairs failures', async t => {
+  const { root, project, data, storageDir, brainDir } = makeFixture(t);
+  const stateFile = path.join(data, 'context-guard-state.json');
+  const SUBAGENT_ID = '55555555-5555-5555-5555-555555555555';
+
+  // Verify daemon hub_*.json credential discovery fallback when env vars are absent
+  const fakeAppData = path.join(root, 'appdata');
+  fs.mkdirSync(path.join(fakeAppData, 'daemon'), { recursive: true });
+  fs.writeFileSync(path.join(fakeAppData, 'daemon', 'hub_dead.json'), JSON.stringify({
+    pid: 99999999,
+    httpPort: 51111,
+    csrfToken: 'dead-token'
+  }), 'utf8');
+  fs.writeFileSync(path.join(fakeAppData, 'daemon', 'hub_live.json'), JSON.stringify({
+    pid: process.pid,
+    httpPort: 53888,
+    csrfToken: 'live-hub-token'
+  }), 'utf8');
+
+  const discovered = discoverLocalLsCredentials({ env: {}, appDataDir: fakeAppData });
+  assert.equal(discovered.source, 'daemon_hub');
+  assert.equal(discovered.lsAddress, '127.0.0.1:53888');
+  assert.equal(discovered.csrfToken, 'live-hub-token');
+
+  // Case 1: Subagent env ID resolves up to root CONV_OLD, inherits projectId from sourceConv.metadata,
+  // archives old window even when projectPolicy.handoff.archive_old_conversation is false, and retries transient UpdateConversation failure!
+  let updateAttempts = 0;
+  const calls = [];
+
+  const mockFetchRetrySuccess = async (url, init) => {
+    const method = String(url).split('/').pop();
+    const body = JSON.parse(init.body);
+    calls.push({ method, body });
+    if (method === 'GetConversation') {
+      if (body.conversationId === SUBAGENT_ID) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            id: SUBAGENT_ID,
+            metadata: { parentConversationId: CONV_OLD, rootConversationId: CONV_OLD, projectId: 'proj-meta' },
+            annotations: { title: 'Subagent Worker' },
+            state: { runState: 'RUN_STATE_RUNNING' }
+          })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          id: CONV_OLD,
+          metadata: { projectId: 'proj-from-root' },
+          annotations: { title: '主任务窗口', tags: ['existing-tag'] },
+          state: { runState: 'RUN_STATE_IDLE' }
+        })
+      };
+    }
+    if (method === 'ListConversations') {
+      // Live LS includes the invoking subagent itself as RUN_STATE_RUNNING under root parent; must not self-deadlock!
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          conversations: [{ id: SUBAGENT_ID, state: { runState: 'RUN_STATE_RUNNING' }, annotations: { title: 'Subagent Worker' } }]
+        })
+      };
+    }
+    if (method === 'CreateConversation') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ conversation: { id: CONV_NEW, annotations: { title: body.title } } })
+      };
+    }
+    if (method === 'UpdateConversation') {
+      updateAttempts += 1;
+      if (updateAttempts === 1) {
+        // Simulate proto3 omitting archived:true (default false omitted) despite HTTP 200 -> must detect & retry!
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ id: body.conversationId, annotations: { tags: body.annotations.tags } })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ id: body.conversationId, annotations: body.annotations })
+      };
+    }
+    throw new Error('Unexpected method: ' + method);
+  };
+
+  const res1 = await executeHandoff({
+    projectRoot: project,
+    scope: { project, data },
+    scopes: [{ project, data }],
+    storageDir,
+    brainDir,
+    // Even if subagent explicitly passes its own SUBAGENT_ID as --conversation, root traversal must still resolve CONV_OLD!
+    conversationId: SUBAGENT_ID,
+    contextGuardStateFile: stateFile,
+    projectPolicy: { handoff: { archive_old_conversation: false } },
+    env: {},
+    appDataDir: fakeAppData,
+    fetchImpl: mockFetchRetrySuccess,
+    archiveRetryDelaysMs: [5, 10],
+    content: VALID_BODY,
+    gitSnapshot: { available: false },
+    skipMaintenance: true,
+    nowMs: BASE_NOW
+  });
+
+  assert.equal(res1.ok, true);
+  assert.equal(res1.from_conversation_id, CONV_OLD, 'Subagent handoff must resolve and archive root parent conversation');
+  assert.equal(res1.to_conversation_id, CONV_NEW);
+  assert.equal(res1.old_archived, true);
+  assert.equal(updateAttempts, 2);
+  const createCall = calls.find(c => c.method === 'CreateConversation');
+  assert.equal(createCall.body.projectId, 'proj-from-root');
+  const lastUpdate = calls.filter(c => c.method === 'UpdateConversation').pop();
+  assert.equal(lastUpdate.body.conversationId, CONV_OLD);
+  assert.equal(lastUpdate.body.annotations.archived, true);
+  assert.deepEqual(lastUpdate.body.annotations.tags, ['existing-tag', 'handed-off']);
+
+  // Case 2: Persistent UpdateConversation failure reports old_archived=false + archive_error, then reconcilePendingHandoffArchives repairs it!
+  const CONV_FAIL = '66666666-6666-6666-6666-666666666666';
+  const CONV_NEXT2 = '77777777-7777-7777-7777-777777777777';
+  fs.mkdirSync(path.join(brainDir, CONV_FAIL, '.system_generated', 'logs'), { recursive: true });
+  let allowArchiveNow = false;
+  const mockFetchFailThenRecover = async (url, init) => {
+    const method = String(url).split('/').pop();
+    const body = JSON.parse(init.body);
+    if (method === 'GetConversation') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ id: body.conversationId, annotations: { title: '待补偿窗口', tags: [] } })
+      };
+    }
+    if (method === 'ListConversations') {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ conversations: [] }) };
+    }
+    if (method === 'CreateConversation') {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ conversation: { id: CONV_NEXT2 } }) };
+    }
+    if (method === 'UpdateConversation') {
+      if (!allowArchiveNow) {
+        return { ok: false, status: 500, text: async () => 'LS busy' };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ id: body.conversationId, annotations: body.annotations }) };
+    }
+    throw new Error('Unexpected method: ' + method);
+  };
+
+  const resFail = await executeHandoff({
+    projectRoot: project,
+    scope: { project, data },
+    scopes: [{ project, data }],
+    storageDir,
+    brainDir,
+    conversationId: CONV_FAIL,
+    contextGuardStateFile: stateFile,
+    lsAddress: '127.0.0.1:53888',
+    csrfToken: 'live-hub-token',
+    fetchImpl: mockFetchFailThenRecover,
+    archiveRetryDelaysMs: [1],
+    content: VALID_BODY,
+    gitSnapshot: { available: false },
+    skipMaintenance: true,
+    nowMs: BASE_NOW + 5000
+  });
+  assert.equal(resFail.ok, true);
+  assert.equal(resFail.to_conversation_id, CONV_NEXT2);
+  assert.equal(resFail.old_archived, false);
+  assert.match(resFail.archive_error, /UpdateConversation failed/);
+
+  // Now LS recovers; background reconcilePendingHandoffArchives repairs CONV_FAIL
+  allowArchiveNow = true;
+  const reconciled = await reconcilePendingHandoffArchives({
+    stateFile,
+    lsAddress: '127.0.0.1:53888',
+    csrfToken: 'live-hub-token',
+    fetchImpl: mockFetchFailThenRecover,
+    retryDelaysMs: [1],
+    nowMs: BASE_NOW + 10000
+  });
+  assert.equal(reconciled.checked, 1);
+  assert.equal(reconciled.archived, 1);
+
+  const reconciledAgain = await reconcilePendingHandoffArchives({
+    stateFile,
+    lsAddress: '127.0.0.1:53888',
+    csrfToken: 'live-hub-token',
+    fetchImpl: mockFetchFailThenRecover,
+    nowMs: BASE_NOW + 11000
+  });
+  assert.equal(reconciledAgain.checked, 0);
+  assert.equal(reconciledAgain.archived, 0);
+
+  // Case 3: Explicit archiveOld: false (--no-archive-old) skips archived=true while tagging handed-off
+  const CONV_NOARCH = '88888888-8888-8888-8888-888888888888';
+  let noArchPayload = null;
+  const resNoArch = await executeHandoff({
+    projectRoot: project,
+    scope: { project, data },
+    scopes: [{ project, data }],
+    storageDir,
+    brainDir,
+    conversationId: CONV_NOARCH,
+    contextGuardStateFile: stateFile,
+    archiveOld: false,
+    lsAddress: '127.0.0.1:53888',
+    csrfToken: 'live-hub-token',
+    fetchImpl: async (url, init) => {
+      const method = String(url).split('/').pop();
+      const body = JSON.parse(init.body);
+      if (method === 'UpdateConversation') noArchPayload = body;
+      return mockFetchFailThenRecover(url, init);
+    },
+    content: VALID_BODY,
+    gitSnapshot: { available: false },
+    skipMaintenance: true,
+    nowMs: BASE_NOW + 15000
+  });
+  assert.equal(resNoArch.ok, true);
+  assert.equal(resNoArch.old_archived, false);
+  assert.equal(Object.hasOwn(noArchPayload.annotations, 'archived'), false);
+  assert.ok(noArchPayload.annotations.tags.includes('handed-off'));
+
+  // Case 4: Online without conversationId (even with archiveOld: false) and ambiguous or foreign-project running roots must block
+  const resMissingId = await executeHandoff({
+    projectRoot: project,
+    scope: { project, data },
+    scopes: [{ project, data }],
+    storageDir,
+    brainDir,
+    conversationId: '',
+    projectId: 'proj-target',
+    archiveOld: false,
+    env: {},
+    lsAddress: '127.0.0.1:53888',
+    csrfToken: 'live-hub-token',
+    fetchImpl: async url => {
+      const method = String(url).split('/').pop();
+      if (method === 'ListConversations') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            conversations: [
+              { id: CONV_OLD, metadata: { projectId: 'proj-other' }, state: { runState: 'RUN_STATE_RUNNING' } }
+            ]
+          })
+        };
+      }
+      throw new Error('Must not CreateConversation when source conversationId belongs to another project: ' + method);
+    },
+    content: VALID_BODY,
+    gitSnapshot: { available: false },
+    skipMaintenance: true,
+    nowMs: BASE_NOW + 20000
+  });
+  assert.equal(resMissingId.ok, false);
+  assert.equal(resMissingId.blocked, true);
+  assert.equal(resMissingId.missing_conversation_id, true);
 });

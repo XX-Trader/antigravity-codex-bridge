@@ -64,7 +64,7 @@ function usage() {
     '  cooldown --engine codex|agy --minutes N [--reason TEXT]',
     '  clear-cooldown --engine codex|agy',
     '  global-guard --enabled true|false [--policy POLICY_JSON]',
-    '  handoff [--project ABS_PATH] (--content TEXT | --content-file UTF8_FILE) [--title TEXT] [--model MODEL] [--conversation UUID] [--storage-dir DIR] [--force] [--dry-run]',
+    '  handoff [--project ABS_PATH] (--content TEXT | --content-file UTF8_FILE) [--title TEXT] [--model MODEL] [--conversation UUID] [--storage-dir DIR] [--archive-old | --no-archive-old] [--force] [--dry-run]',
     '  recall --query TEXT [--project ABS_PATH] [--limit N] [--deep] [--conversation UUID] [--storage-dir DIR]',
     '  review-diff [--project ABS_PATH] [--goal TEXT] [--test-summary TEXT] [--conversation UUID] [--storage-dir DIR] [--mark-reviewed]',
     '  params [list|get|set|reset|export] [--group GROUP] [--key KEY] [--value VAL] [--all] [--out PATH] [--policy POLICY_JSON]'
@@ -75,7 +75,7 @@ function parseArgs(argv) {
   const command = argv[0] && !argv[0].startsWith('--') ? argv[0] : 'status';
   const rest = argv[0] && !argv[0].startsWith('--') ? argv.slice(1) : argv;
   const opts = { command };
-  const flags = new Set(['--refresh', '--clear', '--clear-snapshot', '--remove', '--force', '--apply', '--handoffs-only', '--clean-merged-worktrees', '--all', '--deep', '--dry-run', '--mark-reviewed', '--help', '-h']);
+  const flags = new Set(['--refresh', '--clear', '--clear-snapshot', '--remove', '--force', '--apply', '--handoffs-only', '--clean-merged-worktrees', '--all', '--deep', '--dry-run', '--mark-reviewed', '--archive-old', '--no-archive-old', '--help', '-h']);
   let startIdx = 0;
   if (command === 'params' && rest[0] && !rest[0].startsWith('--')) {
     opts.action = rest[0];
@@ -771,6 +771,7 @@ async function run(argv) {
       conversationId: opts.conversation,
       projectId: opts['project-id'],
       storageDir: opts['storage-dir'],
+      archiveOld: opts['no-archive-old'] === true ? false : (opts['archive-old'] === true ? true : undefined),
       force: opts.force === true,
       dryRun: opts['dry-run'] === true
     });

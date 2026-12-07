@@ -699,6 +699,16 @@ function startQuotaSyncLoop(broker, options = {}) {
       const report = await broker.quota({ background: true });
       try { notifyAgyHealthIfNeeded(broker, report, options); } catch {}
       try { notifyAgyQuotaUsageIfNeeded(broker, report, options); } catch {}
+      try {
+        const { defaultPolicyPath } = require('./routing-policy.cjs');
+        const { reconcilePendingHandoffArchives } = require('./handoff.cjs');
+        const policyPath = options.policyPath || defaultPolicyPath(broker?.settings || null);
+        await reconcilePendingHandoffArchives({
+          policyPath,
+          scope: broker?.settings || null,
+          nowMs: options.nowMs ?? Date.now()
+        });
+      } catch {}
       if (options.enableAutoPrune === true) {
         try {
           const { defaultPolicyPath, loadRoutingPolicy, runScheduledBridgeMaintenanceIfDue } = require('./routing-policy.cjs');

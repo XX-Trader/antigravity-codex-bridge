@@ -315,6 +315,7 @@ function contextHook(payload, projects, options = {}) {
     reason: route.reason,
     updated_at: rawPolicy.updated_at || null,
     context_level: ctxGuard.level,
+    auto_handoff_enabled: Boolean(ctxGuard.auto_handoff_enabled),
     diff_review_enabled: diffReviewGuidance.enabled,
     pending_review_subagents: subagentCleanupReminder.key || null,
     pool_linear_ok: Object.fromEntries(Object.entries(route.agy_model_pools || {}).map(([k, v]) => [k, Boolean(v?.linear_quota_available)])),

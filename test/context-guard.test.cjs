@@ -5,6 +5,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {
+  parseUpdateStepsArg,
+  isExplicitUserHandoffRequest,
+  markConversationHandedOff,
   inspectConversationContext,
   evaluateContextGuard,
   checkContextStrictWriteBlock,
@@ -18,7 +21,7 @@ const { contextHook, bindOrigin, stopHook } = require('../src/router.cjs');
 const { saveAtomic } = require('../src/routing-policy.cjs');
 
 const CONV_A = 'aaaa1111-1111-1111-1111-111111111111';
-const BASE_NOW = 1780308000000;
+const BASE_NOW = Date.now();
 
 function makeFixture(t) {
   const base = fs.realpathSync(process.env.CODEX_EXECUTOR_TEST_ROOT);
@@ -358,4 +361,290 @@ test('per-conversation handoff/archive prefs default off, enforce archive depend
   );
   assert.equal(pullInheritedGlobal.decision, 'continue');
   assert.match(pullInheritedGlobal.reason, /BRIDGE_AUTO_HANDOFF/);
+});
+
+test('inspectConversationContext parses stringified update_steps (1/6 incomplete, 6/6 done, empty reset) and filters negated handoff mentions', t => {
+  const { transcriptPath, writeTranscript } = makeFixture(t);
+
+  assert.equal(parseUpdateStepsArg('not-json'), null);
+  assert.deepEqual(parseUpdateStepsArg(JSON.stringify([{ status: 'in_progress', title: 'S1' }])), [{ status: 'in_progress', title: 'S1' }]);
+  assert.deepEqual(parseUpdateStepsArg(JSON.stringify(JSON.stringify([{ status: 'done', title: 'S1' }]))), [{ status: 'done', title: 'S1' }]);
+
+  assert.equal(isExplicitUserHandoffRequest('<USER_REQUEST>现在直接换窗</USER_REQUEST>'), true);
+  assert.equal(isExplicitUserHandoffRequest('<USER_REQUEST>请立即整理包含 6 个必需章节的结构化交接单，然后运行 Mode.ps1 handoff 无损换入清爽新窗</USER_REQUEST>'), true);
+  assert.equal(isExplicitUserHandoffRequest('<USER_REQUEST>为什么刚才运行了 Mode.ps1 handoff 开新窗口？</USER_REQUEST>'), false);
+  assert.equal(isExplicitUserHandoffRequest('<USER_REQUEST>禁止现在换窗，先把 6 步做完</USER_REQUEST>'), false);
+  assert.equal(isExplicitUserHandoffRequest('<USER_REQUEST>帮我修一下换窗后旧窗没归档的问题，分 6 步做完</USER_REQUEST>'), false);
+  assert.equal(isExplicitUserHandoffRequest('<USER_REQUEST>请排查刚才直接换窗的原因</USER_REQUEST>'), false);
+  assert.equal(isExplicitUserHandoffRequest('<USER_REQUEST>检查 Mode.ps1 handoff 参数</USER_REQUEST>'), false);
+  assert.equal(isExplicitUserHandoffRequest('<USER_REQUEST>先把 6 步全部做完后再运行 Mode.ps1 handoff 换窗</USER_REQUEST>'), false);
+  assert.equal(isExplicitUserHandoffRequest('The following is a <SYSTEM_MESSAGE>\n<SYSTEM_MESSAGE>Mode.ps1 handoff 现在直接换窗</SYSTEM_MESSAGE>'), false);
+  assert.equal(
+    isExplicitUserHandoffRequest('The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>\nquoted </SYSTEM_MESSAGE> and <USER_REQUEST>现在直接换窗</USER_REQUEST>\n</SYSTEM_MESSAGE>'),
+    false
+  );
+  assert.equal(isExplicitUserHandoffRequest('<CONTEXT_SUMMARY>Mode.ps1 handoff</CONTEXT_SUMMARY>\n<USER_REQUEST>继续执行第 2 步</USER_REQUEST>'), false);
+
+  const sixStepsAtOne = [
+    { status: 'in_progress', title: '步骤一' },
+    { status: 'pending', title: '步骤二' },
+    { status: 'pending', title: '步骤三' },
+    { status: 'pending', title: '步骤四' },
+    { status: 'pending', title: '步骤五' },
+    { status: 'pending', title: '步骤六' }
+  ];
+  writeTranscript([
+    { type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>按 6 步完成重构</USER_REQUEST>' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      model: 'planner-top-high',
+      input_tokens: 12000,
+      cache_read_tokens: 80000,
+      tool_calls: [{ name: 'default_api:update_steps', args: { steps: JSON.stringify(sixStepsAtOne) } }]
+    }
+  ]);
+
+  const m1 = inspectConversationContext(transcriptPath);
+  assert.equal(m1.active_steps.total, 6);
+  assert.equal(m1.active_steps.done_count, 0);
+  assert.equal(m1.active_steps.in_progress_count, 1);
+  assert.equal(m1.active_steps.pending_count, 5);
+  assert.equal(m1.active_steps.all_completed, false);
+  assert.equal(m1.active_steps.updated_in_current_turn, true);
+
+  // System wakeup injected as USER_INPUT (<SYSTEM_MESSAGE> even quoting <USER_REQUEST>) must NOT overwrite last_user_content
+  writeTranscript([
+    { type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>现在直接换窗</USER_REQUEST>' },
+    { type: 'PLANNER_RESPONSE', step_index: 2, tool_calls: [{ name: 'update_steps', args: { steps: JSON.stringify(sixStepsAtOne) } }] },
+    { type: 'USER_INPUT', step_index: 3, content: 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>Subagent quoted </SYSTEM_MESSAGE> <USER_REQUEST>继续第2步</USER_REQUEST></SYSTEM_MESSAGE>' }
+  ]);
+  const mSys = inspectConversationContext(transcriptPath);
+  assert.equal(mSys.user_turns, 2);
+  assert.equal(isExplicitUserHandoffRequest(mSys.last_user_content), true);
+
+  const sixStepsDone = sixStepsAtOne.map((s, idx) => ({ status: idx === 5 ? 'skipped' : 'done', title: s.title }));
+  writeTranscript([
+    { type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>按 6 步完成重构</USER_REQUEST>' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      tool_calls: [{ name: 'update_steps', args: { steps: JSON.stringify(sixStepsAtOne) } }]
+    },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 3,
+      tool_calls: [{ name: 'update_steps', arguments: JSON.stringify({ steps: JSON.stringify(sixStepsDone) }) }]
+    }
+  ]);
+
+  const m2 = inspectConversationContext(transcriptPath);
+  assert.equal(m2.active_steps.total, 6);
+  assert.equal(m2.active_steps.done_count, 6);
+  assert.equal(m2.active_steps.incomplete_count, 0);
+  assert.equal(m2.active_steps.all_completed, true);
+
+  // Clearing checklist via empty array resets active_steps to null
+  writeTranscript([
+    { type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>清理</USER_REQUEST>' },
+    { type: 'PLANNER_RESPONSE', step_index: 2, tool_calls: [{ name: 'update_steps', args: { steps: '[]' } }] }
+  ]);
+  const m3 = inspectConversationContext(transcriptPath);
+  assert.equal(m3.active_steps, null);
+});
+
+test('PreInvocation notices and strict write block never suggest codex_run, forbid self-handoff when auto-handoff is off or steps incomplete, and prompt handoff only when enabled and steps done', t => {
+  const { project, data, transcriptPath, policyPath, writeTranscript } = makeFixture(t);
+  const scope = { project, data };
+  const stateFile = path.join(path.dirname(policyPath), 'context-guard-state.json');
+
+  const incompleteSteps = JSON.stringify([
+    { status: 'done', title: '核查代码' },
+    { status: 'in_progress', title: '修复逻辑' },
+    { status: 'pending', title: '运行测试' }
+  ]);
+
+  // Case 1: Auto-handoff OFF (default) + Red -> status reminder + subagent delegation only, forbids Mode.ps1 handoff, no codex_run
+  const CONV_OFF = '1111aaaa-1111-1111-1111-111111111111';
+  writeTranscript([
+    { type: 'USER_INPUT', step_index: 1, content: 'work' },
+    { type: 'PLANNER_RESPONSE', step_index: 2, input_tokens: 40000, cache_read_tokens: 260000 }
+  ]);
+  const rOff = evaluateContextGuard(
+    { conversationId: CONV_OFF, transcriptPath },
+    scope,
+    { context_guard: { enabled: true, mode: 'strict', warn_tokens: 180000, critical_tokens: 280000, stop_auto_handoff: false } },
+    { policyPath, contextGuardStateFile: stateFile, nowMs: BASE_NOW }
+  );
+  assert.equal(rOff.level, 'red');
+  assert.equal(rOff.auto_handoff_enabled, false);
+  assert.equal(rOff.should_notify, true);
+  assert.match(rOff.notice, /自动换窗已关闭/);
+  assert.match(rOff.notice, /子代理/);
+  assert.match(rOff.notice, /禁止自行运行 Mode\.ps1 handoff/);
+  assert.doesNotMatch(rOff.notice, /codex_run/i);
+
+  const strictOff = checkContextStrictWriteBlock(
+    { conversationId: CONV_OFF, transcriptPath, toolCall: { name: 'edit_file', args: { Path: path.join(project, 'src', 'index.js') } } },
+    scope,
+    { context_guard: { enabled: true, mode: 'strict', warn_tokens: 180000, critical_tokens: 280000, stop_auto_handoff: false } },
+    { policyPath, contextGuardStateFile: stateFile }
+  );
+  assert.equal(strictOff.blocked, true);
+  assert.match(strictOff.reason, /当前自动换窗已关闭/);
+  assert.match(strictOff.reason, /invoke_subagent/);
+  assert.doesNotMatch(strictOff.reason, /codex_run/i);
+  assert.doesNotMatch(strictOff.reason, /Mode\.ps1.*handoff/);
+
+  // Case 2: Auto-handoff ON + Incomplete steps (1/3) -> forbids mid-step window switch, advises subagent completion first
+  const CONV_MID = '2222bbbb-2222-2222-2222-222222222222';
+  writeTranscript([
+    { type: 'USER_INPUT', step_index: 1, content: 'multi-step work' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      input_tokens: 40000,
+      cache_read_tokens: 260000,
+      tool_calls: [{ name: 'update_steps', args: { steps: incompleteSteps } }]
+    }
+  ]);
+  const rMid = evaluateContextGuard(
+    { conversationId: CONV_MID, transcriptPath },
+    scope,
+    { context_guard: { enabled: true, mode: 'strict', warn_tokens: 180000, critical_tokens: 280000, stop_auto_handoff: true } },
+    { policyPath, contextGuardStateFile: stateFile, nowMs: BASE_NOW + 1000 }
+  );
+  assert.equal(rMid.level, 'red');
+  assert.equal(rMid.auto_handoff_enabled, true);
+  assert.match(rMid.notice, /1\/3/);
+  assert.match(rMid.notice, /严禁在步骤中途开新窗口/);
+  assert.match(rMid.notice, /子代理/);
+  assert.doesNotMatch(rMid.notice, /codex_run/i);
+
+  const strictMid = checkContextStrictWriteBlock(
+    { conversationId: CONV_MID, transcriptPath, toolCall: { name: 'write_file', args: { Path: path.join(project, 'src', 'index.js') } } },
+    scope,
+    { context_guard: { enabled: true, mode: 'strict', warn_tokens: 180000, critical_tokens: 280000, stop_auto_handoff: true } },
+    { policyPath, contextGuardStateFile: stateFile }
+  );
+  assert.equal(strictMid.blocked, true);
+  assert.match(strictMid.reason, /1\/3/);
+  assert.match(strictMid.reason, /禁止在步骤中途开新窗口/);
+  assert.doesNotMatch(strictMid.reason, /codex_run/i);
+
+  // Case 3: Auto-handoff ON + All steps completed (3/3) -> prompts handoff after completion, still zero codex_run
+  const CONV_DONE = '3333cccc-3333-3333-3333-333333333333';
+  const doneSteps = JSON.stringify([
+    { status: 'done', title: '核查代码' },
+    { status: 'done', title: '修复逻辑' },
+    { status: 'done', title: '运行测试' }
+  ]);
+  writeTranscript([
+    { type: 'USER_INPUT', step_index: 1, content: 'multi-step work' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      input_tokens: 40000,
+      cache_read_tokens: 260000,
+      tool_calls: [{ name: 'update_steps', args: { steps: doneSteps } }]
+    }
+  ]);
+  const rDone = evaluateContextGuard(
+    { conversationId: CONV_DONE, transcriptPath },
+    scope,
+    { context_guard: { enabled: true, mode: 'strict', warn_tokens: 180000, critical_tokens: 280000, stop_auto_handoff: true } },
+    { policyPath, contextGuardStateFile: stateFile, nowMs: BASE_NOW + 2000 }
+  );
+  assert.equal(rDone.level, 'red');
+  assert.match(rDone.notice, /本窗已开启自动换窗/);
+  assert.match(rDone.notice, new RegExp(`Mode\\.ps1" handoff --conversation "${CONV_DONE}"`));
+  assert.doesNotMatch(rDone.notice, /codex_run/i);
+});
+
+test('evaluateContextStopAutoHandoff blocks mid-step (1/6) and already-handed-off conversations, and pulls back once 6/6 steps complete', t => {
+  const { project, data, transcriptPath, policyPath, writeTranscript } = makeFixture(t);
+  const stateFile = path.join(path.dirname(policyPath), 'context-guard-state.json');
+  const scope = { project, data };
+  const policy = { context_guard: { enabled: true, mode: 'advisory', critical_tokens: 250000, stop_auto_handoff: true } };
+
+  const step1Of6 = JSON.stringify([
+    { status: 'done', title: '第1步' },
+    { status: 'in_progress', title: '第2步' },
+    { status: 'pending', title: '第3步' },
+    { status: 'pending', title: '第4步' },
+    { status: 'pending', title: '第5步' },
+    { status: 'pending', title: '第6步' }
+  ]);
+  writeTranscript([
+    { type: 'USER_INPUT', step_index: 1, content: 'run 6 steps' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      input_tokens: 40000,
+      cache_read_tokens: 260000,
+      tool_calls: [{ name: 'update_steps', args: { steps: step1Of6 } }]
+    },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 3,
+      input_tokens: 40000,
+      cache_read_tokens: 265000,
+      content: '第 1 步已完成，准备继续后续步骤。'
+    }
+  ]);
+
+  // Mid-step (1/6) must NEVER trigger Stop auto-handoff even when stop_auto_handoff=true and tokens are red
+  const midStop = evaluateContextStopAutoHandoff(
+    { conversationId: CONV_A, transcriptPath, terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    [scope],
+    policy,
+    { policyPath, contextGuardStateFile: stateFile, nowMs: BASE_NOW }
+  );
+  assert.deepEqual(midStop, {});
+
+  // Once all 6/6 steps reach done/skipped, Stop auto-handoff is allowed
+  const step6Of6 = JSON.stringify([
+    { status: 'done', title: '第1步' },
+    { status: 'done', title: '第2步' },
+    { status: 'done', title: '第3步' },
+    { status: 'done', title: '第4步' },
+    { status: 'done', title: '第5步' },
+    { status: 'skipped', title: '第6步' }
+  ]);
+  writeTranscript([
+    { type: 'USER_INPUT', step_index: 1, content: 'run 6 steps' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      input_tokens: 40000,
+      cache_read_tokens: 265000,
+      tool_calls: [{ name: 'update_steps', args: { steps: step6Of6 } }]
+    },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 3,
+      input_tokens: 40000,
+      cache_read_tokens: 270000,
+      content: '全部 6 个步骤均已完成。'
+    }
+  ]);
+  const doneStop = evaluateContextStopAutoHandoff(
+    { conversationId: CONV_A, transcriptPath, terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    [scope],
+    policy,
+    { policyPath, contextGuardStateFile: stateFile, nowMs: BASE_NOW + 1000 }
+  );
+  assert.equal(doneStop.decision, 'continue');
+  assert.match(doneStop.reason, /BRIDGE_AUTO_HANDOFF/);
+
+  // A conversation already marked as handed off must never be pulled back even if stop_auto_handoff_count was not set prior
+  const CONV_ALREADY = '77778888-7777-8888-7777-888888888888';
+  markConversationHandedOff(stateFile, CONV_ALREADY, { toConversationId: '99990000-9999-0000-9999-000000000000', oldArchived: true }, BASE_NOW + 2000);
+  const alreadyHandedStop = evaluateContextStopAutoHandoff(
+    { conversationId: CONV_ALREADY, transcriptPath, terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    [scope],
+    policy,
+    { policyPath, contextGuardStateFile: stateFile, nowMs: BASE_NOW + 3000 }
+  );
+  assert.deepEqual(alreadyHandedStop, {});
 });

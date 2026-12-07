@@ -640,8 +640,9 @@ export async function updateContextSettingsAsync(patch = {}, { homeDir = homedir
   };
 }
 
-export function buildHandoffPromptText(modeScript) {
-  return `当前会话上下文已偏重，请立即整理包含 6 个必需章节的结构化交接单（要求：① 原样继承上一棒仍有效的用户硬约束与踩坑记录，不得省略；② 若本窗包含关键截图或界面位置决策，用文字还原清楚；③ 若本任务建有独立 worktree 或 .tmp 临时文件，请在交接单中保留待清理清单以便最终收口合并后安全清理），然后运行 pwsh -NoProfile -File "${modeScript}" handoff --content-file "<交接单路径>" 无损换入清爽新窗并自动归档旧窗。`;
+export function buildHandoffPromptText(modeScript, conversationId = '') {
+  const convFlag = conversationId ? ` --conversation "${conversationId}"` : '';
+  return `当前会话上下文已偏重，请立即整理包含 6 个必需章节的结构化交接单（要求：① 原样继承上一棒仍有效的用户硬约束与踩坑记录，不得省略；② 若本窗包含关键截图或界面位置决策，用文字还原清楚；③ 若本任务建有独立 worktree 或 .tmp 临时文件，请在交接单中保留待清理清单以便最终收口合并后安全清理），然后运行 pwsh -NoProfile -File "${modeScript}" handoff${convFlag} --content-file "<交接单路径>" --archive-old 无损换入清爽新窗并自动归档旧窗。`;
 }
 
 export function buildManualReviewPromptText(modeScript) {
@@ -743,10 +744,10 @@ export function buildContextSnapshot({
     breakdown: breakdown || null,
     recent_conversations: recent,
     commands: {
-      handoff: `pwsh -NoProfile -File "${modeScript}" handoff --content-file "<handoff.md>"`,
+      handoff: `pwsh -NoProfile -File "${modeScript}" handoff${effectiveId ? ` --conversation "${effectiveId}"` : ''} --content-file "<handoff.md>"`,
       recall: `pwsh -NoProfile -File "${modeScript}" recall --query "<关键词>" --deep`,
       review: `pwsh -NoProfile -File "${modeScript}" review-diff`,
-      handoff_prompt: buildHandoffPromptText(modeScript),
+      handoff_prompt: buildHandoffPromptText(modeScript, effectiveId || ''),
       review_prompt: buildManualReviewPromptText(modeScript)
     },
     generated_at: new Date(nowMs).toISOString()
