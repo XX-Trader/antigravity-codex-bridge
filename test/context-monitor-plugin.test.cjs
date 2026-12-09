@@ -849,3 +849,86 @@ test('context-monitor incremental transcript parser, non-blocking breakdown, lit
   assert.match(overlaySrc2, /manualActionInFlight/);
   assert.match(overlaySrc2, /isVisibleScopeRoot/);
 });
+
+test('discoverLiveCdpPorts uses full 3s->6s->12s->24s->30s backoff measured after timeout, handles browserWsPath mismatch, coalesces syncOnce, and guards stop() race', async t => {
+  const { root } = makeFixture(t);
+  const cdpUrl = pathToFileURL(path.resolve(__dirname, '..', 'plugins', 'context-monitor', 'sidecars', 'context_monitor', 'cdp-bridge.mjs')).href;
+  const cdp = await import(cdpUrl);
+
+  const portFile = path.join(root, 'DevToolsActivePort');
+  fs.writeFileSync(portFile, '58529\n/devtools/browser/test-startup-uuid\n', 'utf8');
+
+  let clock = Date.now();
+  let calls = 0;
+  let mode = 'timeout';
+  const bridge = cdp.createCdpOverlayBridge({
+    portCandidates: [portFile],
+    now: () => clock,
+    fetchLocalJsonImpl: async (port, urlPath) => {
+      calls += 1;
+      assert.equal(port, 58529);
+      if (urlPath === '/json/list') return [];
+      assert.equal(urlPath, '/json/version');
+      if (mode === 'timeout') {
+        clock += 1500; // simulate 1500ms timeout elapsed BEFORE backoff starts
+        throw new Error('TIMEOUT');
+      }
+      if (mode === 'mismatch') {
+        return { webSocketDebuggerUrl: 'ws://127.0.0.1:58529/devtools/browser/other-uuid' };
+      }
+      return { webSocketDebuggerUrl: 'ws://127.0.0.1:58529/devtools/browser/test-startup-uuid' };
+    }
+  });
+
+  // 1) Full exponential backoff ladder: 3s -> 6s -> 12s -> 24s -> 30s (post-timeout clock)
+  for (const expectedDelay of [3000, 6000, 12000, 24000, 30000]) {
+    const beforeCalls = calls;
+    assert.deepEqual(await bridge.discoverLiveCdpPorts(), []);
+    assert.equal(calls, beforeCalls + 1);
+    clock += expectedDelay - 1;
+    assert.deepEqual(await bridge.discoverLiveCdpPorts(), []);
+    assert.equal(calls, beforeCalls + 1, `must stay in ${expectedDelay}ms backoff`);
+    clock += 1;
+  }
+
+  // 2) Recovers automatically without DevToolsActivePort file changing
+  mode = 'ok';
+  assert.deepEqual(await bridge.discoverLiveCdpPorts(), [58529]);
+
+  // 3) browserWsPath mismatch backs off 30s then recovers
+  mode = 'mismatch';
+  const mismatchStart = calls;
+  assert.deepEqual(await bridge.discoverLiveCdpPorts(), []);
+  assert.equal(calls, mismatchStart + 1);
+  clock += 29999;
+  assert.deepEqual(await bridge.discoverLiveCdpPorts(), []);
+  assert.equal(calls, mismatchStart + 1);
+  mode = 'ok';
+  clock += 1;
+  assert.deepEqual(await bridge.discoverLiveCdpPorts(), [58529]);
+
+  // 4) Single-flight syncOnce coalescing & stop() during inflight syncOnce does not leak server
+  let releaseProbe;
+  let versionProbes = 0;
+  let listProbes = 0;
+  const raceBridge = cdp.createCdpOverlayBridge({
+    portCandidates: [portFile],
+    fetchLocalJsonImpl: async (_port, urlPath) => {
+      if (urlPath === '/json/version') {
+        versionProbes += 1;
+        await new Promise(resolve => { releaseProbe = resolve; });
+        return { webSocketDebuggerUrl: 'ws://127.0.0.1:58529/devtools/browser/test-startup-uuid' };
+      }
+      listProbes += 1;
+      return [];
+    }
+  });
+  const p1 = raceBridge.syncOnce();
+  const p2 = raceBridge.syncOnce();
+  assert.equal(p1, p2, 'concurrent syncOnce calls must share one inflight promise');
+  await raceBridge.stop();
+  releaseProbe();
+  await p1;
+  assert.equal(versionProbes, 1);
+  assert.equal(listProbes, 0, 'stopped bridge must abort before ensureBridgeServer /json/list');
+});

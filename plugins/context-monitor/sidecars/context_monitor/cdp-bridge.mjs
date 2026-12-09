@@ -403,12 +403,20 @@ export function createBridgeHttpHandler({
   };
 }
 
-export function createCdpOverlayBridge({ getContext, getHistory, updateSettings, pollIntervalMs = 1500 } = {}) {
+export function createCdpOverlayBridge({
+  getContext,
+  getHistory,
+  updateSettings,
+  pollIntervalMs = 1500,
+  portCandidates = null,
+  fetchLocalJsonImpl = fetchLocalJson,
+  now = () => Date.now()
+} = {}) {
   let bridgeServer = null;
   let bridgePort = 0;
   let bridgeToken = crypto.randomBytes(32).toString('hex');
   let pollTimer = null;
-  let syncing = false;
+  let syncPromise = null;
   let stopped = false;
   const staleFileCache = new Map();
   const injectedTargets = new Set();
@@ -649,6 +657,7 @@ export function createCdpOverlayBridge({ getContext, getHistory, updateSettings,
   }
 
   async function ensureBridgeServer() {
+    if (stopped) return null;
     if (bridgeServer && bridgePort > 0) return { port: bridgePort, token: bridgeToken };
     return new Promise((resolve, reject) => {
       const handler = createBridgeHttpHandler({
@@ -663,6 +672,10 @@ export function createCdpOverlayBridge({ getContext, getHistory, updateSettings,
 
       srv.once('error', reject);
       srv.listen(0, '127.0.0.1', () => {
+        if (stopped) {
+          srv.close(() => resolve(null));
+          return;
+        }
         const addr = srv.address();
         bridgeServer = srv;
         bridgePort = typeof addr === 'object' && addr ? addr.port : 0;
@@ -672,9 +685,12 @@ export function createCdpOverlayBridge({ getContext, getHistory, updateSettings,
   }
 
   async function discoverLiveCdpPorts() {
-    const candidates = resolveDevToolsPortCandidates();
+    const candidates = typeof portCandidates === 'function'
+      ? portCandidates()
+      : (Array.isArray(portCandidates) ? portCandidates : resolveDevToolsPortCandidates());
     const livePorts = [];
     for (const filePath of candidates) {
+      if (stopped) break;
       if (!existsSync(filePath)) {
         staleFileCache.delete(filePath);
         continue;
@@ -690,90 +706,105 @@ export function createCdpOverlayBridge({ getContext, getHistory, updateSettings,
       const desc = parseDevToolsActivePort(raw);
       if (!desc) continue;
       const sig = `${st.mtimeMs}:${st.size}:${desc.port}`;
-      if (staleFileCache.get(filePath) === sig) continue;
+      const cached = staleFileCache.get(filePath);
+      const checkNow = now();
+      if (cached && cached.sig === sig && checkNow < cached.nextRetryAt) continue;
 
       try {
-        const ver = await fetchLocalJson(desc.port, '/json/version', 800);
+        const ver = await fetchLocalJsonImpl(desc.port, '/json/version', 1500);
+        if (stopped) break;
         const wsUrl = String(ver?.webSocketDebuggerUrl || '');
         if (desc.browserWsPath && wsUrl && !wsUrl.endsWith(desc.browserWsPath)) {
-          staleFileCache.set(filePath, sig);
+          staleFileCache.set(filePath, { sig, failures: 1, nextRetryAt: now() + 30000 });
           continue;
         }
         staleFileCache.delete(filePath);
         if (!livePorts.includes(desc.port)) livePorts.push(desc.port);
       } catch {
-        staleFileCache.set(filePath, sig);
+        const failures = (cached && cached.sig === sig ? cached.failures : 0) + 1;
+        const backoffMs = Math.min(30000, 3000 * (2 ** Math.min(failures - 1, 4)));
+        staleFileCache.set(filePath, { sig, failures, nextRetryAt: now() + backoffMs });
       }
     }
     return livePorts;
   }
 
-  async function syncOnce() {
-    if (syncing || stopped) return;
-    syncing = true;
-    try {
-      const livePorts = await discoverLiveCdpPorts();
-      if (!livePorts.length) return;
+  function syncOnce() {
+    if (stopped) return Promise.resolve();
+    if (syncPromise) return syncPromise;
+    syncPromise = (async () => {
+      try {
+        const livePorts = await discoverLiveCdpPorts();
+        if (stopped || !livePorts.length) return;
 
-      const { port, token } = await ensureBridgeServer();
-      let overlaySrc = null;
-      const activeTargetUrls = new Set();
-      const activeTargetIds = new Set();
+        const serverInfo = await ensureBridgeServer();
+        if (stopped || !serverInfo) return;
+        const { port, token } = serverInfo;
+        let overlaySrc = null;
+        const activeTargetUrls = new Set();
+        const activeTargetIds = new Set();
 
-      for (const cdpPort of livePorts) {
-        let targets = [];
-        try {
-          const list = await fetchLocalJson(cdpPort, '/json/list', 1000);
-          if (Array.isArray(list)) targets = list.filter(isMainChatTarget);
-        } catch {
-          continue;
+        for (const cdpPort of livePorts) {
+          if (stopped) return;
+          let targets = [];
+          try {
+            const list = await fetchLocalJsonImpl(cdpPort, '/json/list', 1500);
+            if (stopped) return;
+            if (Array.isArray(list)) targets = list.filter(isMainChatTarget);
+          } catch {
+            continue;
+          }
+
+          await Promise.allSettled(targets.map(async target => {
+            if (stopped) return;
+            const wsUrl = target.webSocketDebuggerUrl;
+            const targetId = String(target.id || wsUrl);
+            activeTargetUrls.add(wsUrl);
+            activeTargetIds.add(targetId);
+            targetRegistry.set(targetId, { wsUrl, url: String(target.url || ''), title: String(target.title || '') });
+            try {
+              const state = await cdpEvaluate(
+                wsUrl,
+                `(() => {
+                  const ov = window.__agContextMonitorOverlay;
+                  if (!ov || ov.version !== ${JSON.stringify(OVERLAY_VERSION)}) return { needInject: true };
+                  ov.updateBridge?.(${port}, ${JSON.stringify(token)}, ${JSON.stringify(targetId)});
+                  return { needInject: !ov.isAlive?.() };
+                })()`,
+                2500
+              );
+              if (stopped) return;
+              if (state?.needInject) {
+                if (!overlaySrc) overlaySrc = readOverlaySource();
+                const cfgJson = JSON.stringify({ port, token, version: OVERLAY_VERSION, targetId });
+                const expr = `(() => {
+                  window.__agContextMonitorBridgeConfig = ${cfgJson};
+                  ${overlaySrc}
+                  return Boolean(window.__agContextMonitorOverlay?.isAlive?.());
+                })()`;
+                const ok = await cdpEvaluate(wsUrl, expr, 5000);
+                if (!stopped && ok) injectedTargets.add(wsUrl);
+              } else {
+                injectedTargets.add(wsUrl);
+              }
+            } catch {
+              injectedTargets.delete(wsUrl);
+            }
+          }));
         }
 
-        await Promise.allSettled(targets.map(async target => {
-          const wsUrl = target.webSocketDebuggerUrl;
-          const targetId = String(target.id || wsUrl);
-          activeTargetUrls.add(wsUrl);
-          activeTargetIds.add(targetId);
-          targetRegistry.set(targetId, { wsUrl, url: String(target.url || ''), title: String(target.title || '') });
-          try {
-            const state = await cdpEvaluate(
-              wsUrl,
-              `(() => {
-                const ov = window.__agContextMonitorOverlay;
-                if (!ov || ov.version !== ${JSON.stringify(OVERLAY_VERSION)}) return { needInject: true };
-                ov.updateBridge?.(${port}, ${JSON.stringify(token)}, ${JSON.stringify(targetId)});
-                return { needInject: !ov.isAlive?.() };
-              })()`,
-              2500
-            );
-            if (state?.needInject) {
-              if (!overlaySrc) overlaySrc = readOverlaySource();
-              const cfgJson = JSON.stringify({ port, token, version: OVERLAY_VERSION, targetId });
-              const expr = `(() => {
-                window.__agContextMonitorBridgeConfig = ${cfgJson};
-                ${overlaySrc}
-                return Boolean(window.__agContextMonitorOverlay?.isAlive?.());
-              })()`;
-              const ok = await cdpEvaluate(wsUrl, expr, 5000);
-              if (ok) injectedTargets.add(wsUrl);
-            } else {
-              injectedTargets.add(wsUrl);
-            }
-          } catch {
-            injectedTargets.delete(wsUrl);
-          }
-        }));
+        if (stopped) return;
+        for (const knownUrl of Array.from(injectedTargets)) {
+          if (!activeTargetUrls.has(knownUrl)) injectedTargets.delete(knownUrl);
+        }
+        for (const knownId of Array.from(targetRegistry.keys())) {
+          if (!activeTargetIds.has(knownId)) targetRegistry.delete(knownId);
+        }
+      } finally {
+        syncPromise = null;
       }
-
-      for (const knownUrl of Array.from(injectedTargets)) {
-        if (!activeTargetUrls.has(knownUrl)) injectedTargets.delete(knownUrl);
-      }
-      for (const knownId of Array.from(targetRegistry.keys())) {
-        if (!activeTargetIds.has(knownId)) targetRegistry.delete(knownId);
-      }
-    } finally {
-      syncing = false;
-    }
+    })();
+    return syncPromise;
   }
 
   function start() {
@@ -804,5 +835,5 @@ export function createCdpOverlayBridge({ getContext, getHistory, updateSettings,
     }
   }
 
-  return { start, stop, syncOnce, submitChat };
+  return { start, stop, syncOnce, submitChat, discoverLiveCdpPorts };
 }
