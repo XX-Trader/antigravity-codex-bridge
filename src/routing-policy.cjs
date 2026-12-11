@@ -578,10 +578,10 @@ function takeQuotaRefreshClaim(cachePath, staleMs = 30000, nowMs = Date.now()) {
   return null;
 }
 
-function saveAtomic(file, value) {
+function saveAtomic(file, value, { compact = false } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(tmp, `${compact ? JSON.stringify(value) : JSON.stringify(value, null, 2)}\n`, 'utf8');
   for (let attempt = 0; ; attempt++) {
     try { fs.renameSync(tmp, file); return; }
     catch (error) {
@@ -3966,6 +3966,82 @@ function pruneProjectTmpRoots({
   };
 }
 
+function pruneOrphanedJobCaches(dataRoot, liveSet, { apply = false, nowMs = Date.now() } = {}) {
+  const jobsDir = path.join(dataRoot, 'jobs');
+  let prunedIndexEntries = 0;
+  let prunedSettledCacheEntries = 0;
+
+  const indexFile = path.join(dataRoot, 'jobs-index.json');
+  if (fs.existsSync(indexFile)) {
+    try {
+      const doc = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
+      if (doc && doc.jobs && typeof doc.jobs === 'object' && !Array.isArray(doc.jobs)) {
+        const orphanIds = Object.keys(doc.jobs).filter(id => !liveSet.has(id) && !fs.existsSync(path.join(jobsDir, id)));
+        if (orphanIds.length > 0) {
+          if (!apply) {
+            prunedIndexEntries = orphanIds.length;
+          } else {
+            let release = null;
+            try {
+              const { takeFileClaim } = require('./server.cjs');
+              release = takeFileClaim(path.join(dataRoot, 'jobs-index.compact.claim'));
+            } catch {}
+            if (release) {
+              try {
+                const latest = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
+                if (latest && latest.jobs && typeof latest.jobs === 'object' && !Array.isArray(latest.jobs)) {
+                  let removed = 0;
+                  for (const id of Object.keys(latest.jobs)) {
+                    if (!liveSet.has(id) && !fs.existsSync(path.join(jobsDir, id))) {
+                      delete latest.jobs[id];
+                      removed += 1;
+                    }
+                  }
+                  if (removed > 0) {
+                    latest.updated_at = new Date(nowMs).toISOString();
+                    saveAtomic(indexFile, latest, { compact: true });
+                    prunedIndexEntries = removed;
+                  }
+                }
+              } finally {
+                try { release(); } catch {}
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+
+  const settledFile = path.join(dataRoot, 'settled-watch-cache.json');
+  if (fs.existsSync(settledFile)) {
+    try {
+      const doc = JSON.parse(fs.readFileSync(settledFile, 'utf8'));
+      if (doc && doc.entries && typeof doc.entries === 'object' && !Array.isArray(doc.entries)) {
+        let removed = 0;
+        for (const id of Object.keys(doc.entries)) {
+          if (!liveSet.has(id) && !fs.existsSync(path.join(jobsDir, id))) {
+            delete doc.entries[id];
+            removed += 1;
+          }
+        }
+        if (removed > 0) {
+          prunedSettledCacheEntries = removed;
+          if (apply) {
+            doc.updated_at = new Date(nowMs).toISOString();
+            saveAtomic(settledFile, doc, { compact: true });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  return {
+    pruned_index_entries: prunedIndexEntries,
+    pruned_settled_cache_entries: prunedSettledCacheEntries
+  };
+}
+
 function pruneBridgeRuntimeCache(options = {}) {
   const nowMs = options.nowMs ?? Date.now();
   const apply = options.apply === true;
@@ -3982,6 +4058,8 @@ function pruneBridgeRuntimeCache(options = {}) {
   let eligibleJobs = 0;
   let skippedActiveOrRecent = 0;
   let skippedAlreadyPruned = 0;
+  let prunedIndexEntries = 0;
+  let prunedSettledCacheEntries = 0;
   let candidateFiles = 0;
   let freedBytes = 0;
   const byCategory = {
@@ -4192,6 +4270,11 @@ function pruneBridgeRuntimeCache(options = {}) {
         if (apply && dataLock.acquired && stateDirty) {
           savePruneStateBounded(pruneStatePath, pruneEntries, nowMs);
         }
+        if (!apply || dataLock.acquired) {
+          const cacheCleanup = pruneOrphanedJobCaches(dataRoot, liveSet, { apply, nowMs });
+          prunedIndexEntries += cacheCleanup.pruned_index_entries;
+          prunedSettledCacheEntries += cacheCleanup.pruned_settled_cache_entries;
+        }
       } finally {
         dataLock.release();
       }
@@ -4351,6 +4434,8 @@ function pruneBridgeRuntimeCache(options = {}) {
     eligible_jobs: eligibleJobs,
     skipped_active_or_recent: skippedActiveOrRecent,
     skipped_already_pruned: skippedAlreadyPruned,
+    pruned_index_entries: prunedIndexEntries,
+    pruned_settled_cache_entries: prunedSettledCacheEntries,
     candidate_files: candidateFiles,
     freed_bytes: freedBytes,
     freed_mb: round2(freedBytes / 1048576),

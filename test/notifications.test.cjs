@@ -934,3 +934,245 @@ test('startQuotaSyncLoop decouples maintenance from quota lock and applies failu
   await loop.tick();
   assert.equal(maintCalls, 2, 'maintenance must retry once failure cooldown expires');
 });
+
+test('settled-watch-cache skips re-reading unchanged settled jobs on restart, catches offline changes, and prunes deleted job entries', async t => {
+  const { createBootstrapScheduler } = require('../src/notifier.cjs');
+  const f = fixture(t);
+  const chat = '33333333-3333-4333-8333-333333333333';
+  const nowMs = Date.now();
+  const settledId = 'c00000000000000000000001';
+  const modifiedId = 'c00000000000000000000002';
+  const deletedId = 'c00000000000000000000003';
+  const runningId = 'c00000000000000000000004';
+
+  for (const id of [settledId, modifiedId, deletedId]) {
+    const jPath = f.broker.jobPath(id);
+    fs.mkdirSync(path.dirname(jPath), { recursive: true });
+    const job = {
+      job_id: id, topic_id: id, status: 'completed', notification_schema: 2,
+      conversation_id: chat,
+      created_at: new Date(nowMs - 48 * 3600 * 1000).toISOString(),
+      ended_at: new Date(nowMs - 47 * 3600 * 1000).toISOString(),
+      cwd: f.project, settings: f.broker.settings
+    };
+    save(jPath, job);
+    const evt = publishNotification(jPath, job, 'terminal', 'terminal', 'done');
+    save(evt.file.replace(/\.json$/, '.delivery.json'), { state: 'accepted', event_id: evt.event_id });
+  }
+  const runPath = f.broker.jobPath(runningId);
+  fs.mkdirSync(path.dirname(runPath), { recursive: true });
+  save(runPath, {
+    job_id: runningId, topic_id: runningId, status: 'running', notification_schema: 2,
+    worker_pid: process.pid,
+    conversation_id: chat,
+    created_at: new Date(nowMs - 30 * 3600 * 1000).toISOString(),
+    cwd: f.project, settings: f.broker.settings
+  });
+
+  // First boot populates settled-watch-cache.json with the 3 settled jobs only (never the >24h running job)
+  const w1 = watch(f.broker, async () => ({ exit_code: 0 }), { reconcileMs: 60000 });
+  w1.close();
+  const dataDir = f.broker.settings.data;
+  const cacheFile = path.join(dataDir, 'settled-watch-cache.json');
+  assert.equal(fs.existsSync(cacheFile), true, 'settled-watch-cache.json must be persisted');
+  const cache1 = read(cacheFile);
+  assert.ok(cache1.entries[settledId], 'settled job must be cached');
+  assert.ok(cache1.entries[modifiedId], 'second settled job must be cached');
+  assert.ok(cache1.entries[deletedId], 'third settled job must be cached');
+  assert.equal(cache1.entries[runningId], undefined, 'non-terminal >24h running job must never be cached as settled');
+
+  // Offline changes while sidecar is stopped:
+  // 1) Delete deletedId directory
+  fs.rmSync(path.dirname(f.broker.jobPath(deletedId)), { recursive: true, force: true });
+  // 2) Add a brand-new diagnostic notification file to modifiedId (touching notifications/ mtime)
+  const modJob = f.broker.get(modifiedId);
+  publishNotification(f.broker.jobPath(modifiedId), modJob, 'diag-check', 'parallel_check', 'offline check');
+
+  // Second boot with spy on broker.get: settledId MUST be skipped via cache signature hit (0 reads of job.json)!
+  const getCalls = new Map();
+  const origGet = f.broker.get.bind(f.broker);
+  f.broker.get = id => {
+    getCalls.set(id, (getCalls.get(id) || 0) + 1);
+    return origGet(id);
+  };
+  const sent = [];
+  const w2 = watch(f.broker, async (recipient, message) => { sent.push({ recipient, message }); return { exit_code: 0 }; }, {
+    reconcileMs: 60000,
+    bootstrapScheduler: createBootstrapScheduler({ budgetMs: 40, yieldMs: 5 })
+  });
+  t.after(() => w2.close());
+
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && sent.length === 0) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(getCalls.get(settledId) || 0, 0, 'unchanged cached settled job must not call broker.get on restart');
+  assert.equal(sent.length, 1, 'offline notification added to previously settled job must still be detected and delivered');
+  assert.match(sent[0].message, new RegExp(modifiedId));
+
+  w2.reconcile();
+  const cache2 = read(cacheFile);
+  assert.equal(cache2.entries[deletedId], undefined, 'deleted job directory must be evicted from settled-watch-cache.json');
+  assert.ok(cache2.entries[settledId], 'unchanged settled job stays cached');
+  assert.equal(cache2.entries[runningId], undefined, 'running job stays uncached');
+});
+
+test('pruneBridgeRuntimeCache cleans orphan entries from jobs-index.json, prune-state.json, and settled-watch-cache.json', t => {
+  const { pruneBridgeRuntimeCache } = require('../src/routing-policy.cjs');
+  const f = fixture(t);
+  const nowMs = Date.now();
+  const liveId = 'd00000000000000000000001';
+  const ghostId = 'd00000000000000000000002';
+
+  const livePath = f.broker.jobPath(liveId);
+  fs.mkdirSync(path.dirname(livePath), { recursive: true });
+  save(livePath, {
+    job_id: liveId, topic_id: liveId, status: 'completed',
+    created_at: new Date(nowMs - 3600 * 1000).toISOString(),
+    ended_at: new Date(nowMs - 1800 * 1000).toISOString(),
+    cwd: f.project, settings: f.broker.settings
+  });
+  const dataDir = f.broker.settings.data;
+  save(path.join(dataDir, 'jobs-index.json'), {
+    schema: 1,
+    updated_at: new Date(nowMs).toISOString(),
+    jobs: {
+      [liveId]: { job_id: liveId, status: 'completed' },
+      [ghostId]: { job_id: ghostId, status: 'completed' }
+    }
+  });
+  save(path.join(dataDir, 'prune-state.json'), {
+    schema: 1,
+    entries: {
+      [liveId]: { dm: 1, jm: 1, js: 1, je: 0, nm: 0, ne: 0, bm: 0, be: 0, d: 7, p: nowMs },
+      [ghostId]: { dm: 1, jm: 1, js: 1, je: 0, nm: 0, ne: 0, bm: 0, be: 0, d: 7, p: nowMs }
+    }
+  });
+  save(path.join(dataDir, 'settled-watch-cache.json'), {
+    schema: 1,
+    updated_at: new Date(nowMs).toISOString(),
+    entries: {
+      [liveId]: { jm: 1, js: 1, nm: 0, ne: 0, dm: 1, de: 1 },
+      [ghostId]: { jm: 1, js: 1, nm: 0, ne: 0, dm: 1, de: 1 }
+    }
+  });
+
+  // Dry-run reports orphan counts without mutating files
+  const dry = pruneBridgeRuntimeCache({
+    dataRoots: [dataDir],
+    includeHandoffs: false,
+    includeProbeLogs: false,
+    includeProjectTmp: false,
+    apply: false,
+    nowMs
+  });
+  assert.equal(dry.pruned_index_entries, 1);
+  assert.equal(dry.pruned_settled_cache_entries, 1);
+  assert.ok(read(path.join(dataDir, 'jobs-index.json')).jobs[ghostId], 'dry-run must not mutate jobs-index.json');
+  assert.ok(read(path.join(dataDir, 'settled-watch-cache.json')).entries[ghostId], 'dry-run must not mutate settled-watch-cache.json');
+
+  // Apply removes ghostId from all 3 caches while preserving liveId
+  const applied = pruneBridgeRuntimeCache({
+    dataRoots: [dataDir],
+    includeHandoffs: false,
+    includeProbeLogs: false,
+    includeProjectTmp: false,
+    apply: true,
+    nowMs
+  });
+  assert.equal(applied.pruned_index_entries, 1);
+  assert.equal(applied.pruned_settled_cache_entries, 1);
+  const idxAfter = read(path.join(dataDir, 'jobs-index.json'));
+  const pruneAfter = read(path.join(dataDir, 'prune-state.json'));
+  const settledAfter = read(path.join(dataDir, 'settled-watch-cache.json'));
+  assert.equal(idxAfter.jobs[ghostId], undefined, 'ghost job must be removed from jobs-index.json');
+  assert.ok(idxAfter.jobs[liveId], 'live job must remain in jobs-index.json');
+  assert.equal(pruneAfter.entries[ghostId], undefined, 'ghost job must be removed from prune-state.json');
+  assert.equal(settledAfter.entries[ghostId], undefined, 'ghost job must be removed from settled-watch-cache.json');
+  assert.ok(settledAfter.entries[liveId], 'live job must remain in settled-watch-cache.json');
+});
+
+test('shared createBootstrapScheduler handles >32 dirs across multiple watchers without dropping sibling when one closes re-entrantly', async t => {
+  const { createBootstrapScheduler } = require('../src/notifier.cjs');
+  const fA = fixture(t);
+  const fB = fixture(t);
+  const chat = '44444444-4444-4444-8444-444444444444';
+  const nowMs = Date.now();
+
+  // Seed 40 settled jobs in project A (>32 threshold -> async bootstrap)
+  for (let i = 0; i < 40; i++) {
+    const id = `e1${String(i).padStart(22, '0')}`;
+    const jp = fA.broker.jobPath(id);
+    fs.mkdirSync(path.dirname(jp), { recursive: true });
+    const job = {
+      job_id: id, topic_id: id, status: 'completed', notification_schema: 2,
+      conversation_id: chat, created_at: new Date(nowMs - 7200 * 1000).toISOString(),
+      ended_at: new Date(nowMs - 3600 * 1000).toISOString(),
+      cwd: fA.project, settings: fA.broker.settings
+    };
+    save(jp, job);
+    const evt = publishNotification(jp, job, 'terminal', 'terminal', 'done A');
+    save(evt.file.replace(/\.json$/, '.delivery.json'), { state: 'accepted', event_id: evt.event_id });
+  }
+
+  // Seed 39 settled jobs + 1 unsettled terminal job in project B (>32 threshold -> async bootstrap)
+  const pendingB = 'e2ffffffffffffffffffffff';
+  for (let i = 0; i < 39; i++) {
+    const id = `e2${String(i).padStart(22, '0')}`;
+    const jp = fB.broker.jobPath(id);
+    fs.mkdirSync(path.dirname(jp), { recursive: true });
+    const job = {
+      job_id: id, topic_id: id, status: 'completed', notification_schema: 2,
+      conversation_id: chat, created_at: new Date(nowMs - 7200 * 1000).toISOString(),
+      ended_at: new Date(nowMs - 3600 * 1000).toISOString(),
+      cwd: fB.project, settings: fB.broker.settings
+    };
+    save(jp, job);
+    const evt = publishNotification(jp, job, 'terminal', 'terminal', 'done B');
+    save(evt.file.replace(/\.json$/, '.delivery.json'), { state: 'accepted', event_id: evt.event_id });
+  }
+  {
+    const jp = fB.broker.jobPath(pendingB);
+    fs.mkdirSync(path.dirname(jp), { recursive: true });
+    const job = {
+      job_id: pendingB, topic_id: pendingB, status: 'completed', notification_schema: 2,
+      conversation_id: chat, created_at: new Date(nowMs - 1000).toISOString(),
+      ended_at: new Date(nowMs).toISOString(),
+      cwd: fB.project, settings: fB.broker.settings
+    };
+    save(jp, job);
+    publishNotification(jp, job, 'terminal', 'terminal', 'pending B');
+  }
+
+  const scheduler = createBootstrapScheduler({ budgetMs: 30, yieldMs: 5 });
+  let ownsACalls = 0;
+  const sentB = [];
+  const wA = watch(fA.broker, async () => ({ exit_code: 0 }), {
+    reconcileMs: 60000,
+    bootstrapBatchSize: 6,
+    bootstrapScheduler: scheduler,
+    owns: () => {
+      ownsACalls += 1;
+      // Lose ownership on the first bootstrap slice, triggering re-entrant close() -> scheduler.remove(bootstrapStep)
+      return ownsACalls <= 0;
+    }
+  });
+  const wB = watch(fB.broker, async (recipient, message) => { sentB.push({ recipient, message }); return { exit_code: 0 }; }, {
+    reconcileMs: 60000,
+    bootstrapBatchSize: 6,
+    bootstrapScheduler: scheduler
+  });
+  t.after(() => { wA.close(); wB.close(); });
+
+  const healthFileB = path.join(fB.broker.settings.data, 'notification-health.json');
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    const hB = fs.existsSync(healthFileB) ? read(healthFileB) : null;
+    if (hB && hB.pending_bootstrap === 0 && sentB.length === 1) break;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  const finalHB = read(healthFileB);
+  assert.equal(finalHB.pending_bootstrap, 0, 'sibling watcher B must finish bootstrapping even when watcher A closes re-entrantly');
+  assert.equal(sentB.length, 1, 'sibling watcher B must deliver its unsettled job');
+  assert.match(sentB[0].message, new RegExp(pendingB));
+});

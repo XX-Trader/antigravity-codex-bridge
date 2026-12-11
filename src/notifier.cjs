@@ -153,6 +153,7 @@ function createJobIndex(broker) {
       for (const [id, item] of Object.entries(jobsObj)) {
         if (!/^[a-f0-9]{24}$/.test(id) || entries.has(id) || !item || typeof item !== 'object') continue;
         entries.set(id, {
+          status: item.status || null,
           topic_id: item.topic_id || null,
           conversation_id: item.conversation_id || null,
           created_at: item.created_at || '',
@@ -175,6 +176,7 @@ function createJobIndex(broker) {
               const cur = entries.get(id);
               if (!cur || !cur.detailed) {
                 entries.set(id, {
+                  status: item.status || null,
                   topic_id: item.topic_id || null,
                   conversation_id: item.conversation_id || null,
                   created_at: item.created_at || '',
@@ -209,7 +211,7 @@ function createJobIndex(broker) {
     return entries;
   };
   const invalidate = id => { if (id) entries.delete(id); lastScanMs = 0; };
-  return { entries, sync, invalidate, loadOne, ensureDetailed };
+  return { entries, sync, invalidate, loadOne, ensureDetailed, hydrateSnapshot: hydrateFromBrokerIndex };
 }
 const checks = new Set(['notification_check', 'parallel_check', 'subagent_check']);
 const important = new Set(['terminal', 'execution_alert', 'notification_alert', 'monitoring_alert']);
@@ -531,17 +533,189 @@ function isJobSettledForWatch(broker, id) {
   });
 }
 
+const SETTLED_WATCH_CACHE_SCHEMA = 1;
+
+function readSettledSignature(broker, id) {
+  const jobFile = broker.jobPath(id);
+  const jobDir = path.dirname(jobFile);
+  const notifDir = path.join(jobDir, 'notifications');
+  try {
+    const ds = fs.statSync(jobDir);
+    const de = fs.readdirSync(jobDir).length;
+    const js = fs.statSync(jobFile);
+    let nm = 0;
+    let ne = 0;
+    try {
+      const ns = fs.statSync(notifDir);
+      const nextNm = Math.round(ns.mtimeMs * 1000);
+      const nextNe = fs.readdirSync(notifDir).length;
+      nm = nextNm;
+      ne = nextNe;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return null;
+      nm = 0;
+      ne = 0;
+    }
+    return {
+      jm: Math.round(js.mtimeMs * 1000),
+      js: js.size,
+      nm,
+      ne,
+      dm: Math.round(ds.mtimeMs * 1000),
+      de
+    };
+  } catch {
+    return null;
+  }
+}
+
+function settledSignatureMatches(cached, current) {
+  return Boolean(
+    cached && current
+    && cached.jm === current.jm
+    && cached.js === current.js
+    && cached.nm === current.nm
+    && cached.ne === current.ne
+    && cached.dm === current.dm
+    && cached.de === current.de
+  );
+}
+
+function loadSettledWatchCache(file) {
+  const map = new Map();
+  if (!file || !fs.existsSync(file)) return map;
+  try {
+    const doc = read(file);
+    if (doc?.schema !== SETTLED_WATCH_CACHE_SCHEMA || !doc.entries || typeof doc.entries !== 'object' || Array.isArray(doc.entries)) {
+      return map;
+    }
+    for (const [id, sig] of Object.entries(doc.entries)) {
+      if (!/^[a-f0-9]{24}$/.test(id) || !sig || typeof sig !== 'object') continue;
+      if (Number.isFinite(sig.jm) && Number.isFinite(sig.js) && Number.isFinite(sig.nm) && Number.isFinite(sig.ne) && Number.isFinite(sig.dm) && Number.isFinite(sig.de)) {
+        map.set(id, { jm: sig.jm, js: sig.js, nm: sig.nm, ne: sig.ne, dm: sig.dm, de: sig.de });
+      }
+    }
+  } catch {}
+  return map;
+}
+
+function createBootstrapScheduler(options = {}) {
+  const budgetMs = Math.max(5, Number(options.budgetMs) || 80);
+  const yieldMs = Math.max(0, options.yieldMs ?? 25);
+  const active = [];
+  let timer = null;
+  let cursor = 0;
+  let running = false;
+
+  const scheduleNext = () => {
+    if (running || timer || active.length === 0) return;
+    timer = setTimeout(runSlice, yieldMs);
+    timer.unref?.();
+  };
+
+  const runSlice = () => {
+    timer = null;
+    if (active.length === 0) return;
+    running = true;
+    try {
+      const deadline = Date.now() + budgetMs;
+      let steps = 0;
+      while (active.length > 0 && (steps === 0 || Date.now() < deadline)) {
+        if (cursor >= active.length) cursor = 0;
+        const fn = active[cursor];
+        let hasMore = false;
+        try { hasMore = Boolean(fn(deadline)); } catch { hasMore = false; }
+        steps += 1;
+        const idx = active.indexOf(fn);
+        if (idx === -1) {
+          if (cursor >= active.length) cursor = 0;
+        } else if (!hasMore) {
+          active.splice(idx, 1);
+          if (cursor > idx) cursor -= 1;
+          if (cursor >= active.length) cursor = 0;
+        } else {
+          cursor = (idx + 1) % active.length;
+        }
+      }
+    } finally {
+      running = false;
+    }
+    if (active.length > 0) scheduleNext();
+  };
+
+  return {
+    enqueue(fn) {
+      if (typeof fn !== 'function') return;
+      if (!active.includes(fn)) active.push(fn);
+      scheduleNext();
+    },
+    remove(fn) {
+      const idx = active.indexOf(fn);
+      if (idx !== -1) {
+        active.splice(idx, 1);
+        if (cursor > idx) cursor -= 1;
+        if (cursor >= active.length) cursor = 0;
+      }
+      if (active.length === 0 && timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    }
+  };
+}
+
 function watch(broker, send, options = {}) {
   const pendingByRecipient = new Map(), recipientByJob = new Map(), timers = new Map(), offsets = new Map(), known = new Set(), tracked = new Set(), schema2Jobs = new Set(), orphanedPublished = new Set();
   const bootstrapQueue = [];
-  let draining = false, drainScheduled = false, bootstrapTimer = null, reconcileTimer = null, closed = false, interval, watcher;
+  let draining = false, drainScheduled = false, reconcileTimer = null, closed = false, interval, watcher;
   const bootstrapBatchSize = Math.max(1, Number(options.bootstrapBatchSize) || 12);
+  const bootstrapScheduler = options.bootstrapScheduler || createBootstrapScheduler({
+    budgetMs: options.bootstrapBudgetMs,
+    yieldMs: options.bootstrapYieldMs
+  });
+  const dataRoot = path.dirname(broker.jobs);
+  const settledCacheFile = path.join(dataRoot, 'settled-watch-cache.json');
+  const settledCache = loadSettledWatchCache(settledCacheFile);
+  let settledCacheDirty = false;
+  const flushSettledCache = () => {
+    if (!settledCacheDirty || !fs.existsSync(dataRoot)) return;
+    try {
+      save(settledCacheFile, {
+        schema: SETTLED_WATCH_CACHE_SCHEMA,
+        updated_at: new Date().toISOString(),
+        entries: Object.fromEntries(settledCache)
+      }, { compact: true });
+      settledCacheDirty = false;
+    } catch {}
+  };
+  const markSettled = (id, sigBefore = null) => {
+    if (!sigBefore) {
+      tracked.delete(id);
+      return;
+    }
+    const sigAfter = readSettledSignature(broker, id);
+    if (!settledSignatureMatches(sigBefore, sigAfter)) {
+      // Directory mutated during settlement check; keep tracked for next reconcile so no event can be missed.
+      unmarkSettled(id);
+      tracked.add(id);
+      return;
+    }
+    tracked.delete(id);
+    const prev = settledCache.get(id);
+    if (!settledSignatureMatches(prev, sigAfter)) {
+      settledCache.set(id, sigAfter);
+      settledCacheDirty = true;
+    }
+  };
+  const unmarkSettled = id => {
+    if (settledCache.delete(id)) settledCacheDirty = true;
+  };
   const jobIndex = createJobIndex(broker);
   const deliverOptions = { ...options, jobIndex };
   // Delivery slots bound native API calls, not execution jobs. Serialize one
   // conversation while allowing other recipients past a slow or timed-out host.
   const inFlight = new Set(), deliveryConcurrency = 4;
-  const healthFile = path.join(path.dirname(broker.jobs), 'notification-health.json');
+  const healthFile = path.join(dataRoot, 'notification-health.json');
   const health = { pid: process.pid, generation: options.generation || null, interval_ms: options.reconcileMs ?? 15000, last_delivery_at: null, watch_error: null };
   const heartbeat = () => { if (fs.existsSync(path.dirname(healthFile))) save(healthFile, { ...health, checked_at: new Date().toISOString(), tracked_jobs: tracked.size, pending_bootstrap: bootstrapQueue.length, closed }); };
   const recipientOf = id => {
@@ -568,28 +742,43 @@ function watch(broker, send, options = {}) {
   };
   const inspectAndTrack = id => {
     if (closed) return;
+    const sigBefore = readSettledSignature(broker, id);
+    const cached = settledCache.get(id);
+    if (cached) {
+      if (settledSignatureMatches(cached, sigBefore)) {
+        tracked.delete(id);
+        return;
+      }
+      // Signature changed or disappeared: fall through to full inspection.
+      unmarkSettled(id);
+    }
     if (isJobSettledForWatch(broker, id)) {
-      tracked.delete(id);
+      markSettled(id, sigBefore);
       return;
     }
+    unmarkSettled(id);
     tracked.add(id);
     enqueue(id);
   };
+  const bootstrapStep = deadline => {
+    if (closed) return false;
+    if (options.owns && !options.owns()) { close(); return false; }
+    let processed = 0;
+    while (bootstrapQueue.length > 0 && processed < bootstrapBatchSize && (processed === 0 || Date.now() < deadline)) {
+      if (closed) return false;
+      const id = bootstrapQueue.shift();
+      inspectAndTrack(id);
+      processed += 1;
+    }
+    if (tracked.size > 0) void drain();
+    if (bootstrapQueue.length > 0) return true;
+    flushSettledCache();
+    heartbeat();
+    return false;
+  };
   const scheduleBootstrap = () => {
-    if (closed || bootstrapTimer || bootstrapQueue.length === 0) return;
-    bootstrapTimer = setImmediate(() => {
-      bootstrapTimer = null;
-      if (closed) return;
-      if (options.owns && !options.owns()) { close(); return; }
-      const batch = bootstrapQueue.splice(0, bootstrapBatchSize);
-      for (const id of batch) {
-        if (closed) return;
-        inspectAndTrack(id);
-      }
-      if (tracked.size > 0) void drain();
-      if (bootstrapQueue.length > 0) scheduleBootstrap();
-      else heartbeat();
-    });
+    if (closed || bootstrapQueue.length === 0) return;
+    bootstrapScheduler.enqueue(bootstrapStep);
   };
   const schedule = (id, delay = 300, urgent = false) => {
     if (closed) return;
@@ -635,17 +824,14 @@ function watch(broker, send, options = {}) {
     try {
       adaptLegacy(id);
       if (await deliver(broker, id, send, deliverOptions)) health.last_delivery_at = new Date().toISOString();
-      const job = broker.get(id), rows = notificationEvents(broker.jobPath(id));
+      const sigBefore = readSettledSignature(broker, id);
+      const job = broker.get(id);
       if (job.notification_schema === 2) schema2Jobs.add(id);
-      // Worker status is saved before its terminal outbox event. Do not retire
-      // that job in the gap, or a lost final callback will bypass reconciliation.
-      const finalizedNotice = job.notification_schema === 2 && rows.length === 0 && (fs.existsSync(path.join(path.dirname(broker.jobPath(id)), 'notice.json')) || !job.conversation_id);
-      const settled = terminal.has(job.status) && (finalizedNotice || (job.notification_schema !== 2 && rows.length === 0) || rows.some(e => e.kind === 'terminal')) && rows.every(e => {
-        const f = e.file.replace(/\.json$/, '.delivery.json'); return fs.existsSync(f) && SETTLED_DELIVERY_STATES.has(read(f).state);
-      });
-      if (settled) tracked.delete(id); else tracked.add(id);
+      if (isJobSettledForWatch(broker, id)) markSettled(id, sigBefore);
+      else { unmarkSettled(id); tracked.add(id); }
     }
     catch (error) {
+      unmarkSettled(id);
       tracked.add(id);
       process.stderr.write(`${id}: ${error.message}\n`);
       if (error.not_sent && error.retry_at) schedule(id, Math.max(0, Date.parse(error.retry_at) - Date.now()), true);
@@ -674,25 +860,67 @@ function watch(broker, send, options = {}) {
     try {
       if (!watcher) attachWatch();
       // Read directory names for discovery, not every historical receipt every fifteen seconds.
-      for (const id of fs.readdirSync(broker.jobs)) {
-        if (/^[a-f0-9]{24}$/.test(id) && !known.has(id)) {
+      const diskNames = fs.readdirSync(broker.jobs).filter(id => /^[a-f0-9]{24}$/.test(id));
+      const diskSet = new Set(diskNames);
+      for (const id of diskNames) {
+        if (!known.has(id)) {
           known.add(id);
-          if (!isJobSettledForWatch(broker, id)) tracked.add(id);
+          const sigBefore = readSettledSignature(broker, id);
+          if (isJobSettledForWatch(broker, id)) markSettled(id, sigBefore);
+          else { unmarkSettled(id); tracked.add(id); }
         }
+      }
+      // Clean up deleted job directories from in-memory state and persistent settled cache.
+      for (const id of Array.from(known)) {
+        if (!diskSet.has(id)) {
+          known.delete(id);
+          tracked.delete(id);
+          recipientByJob.delete(id);
+          schema2Jobs.delete(id);
+          orphanedPublished.delete(id);
+          jobIndex.invalidate(id);
+          unmarkSettled(id);
+        }
+      }
+      for (const id of Array.from(settledCache.keys())) {
+        if (!diskSet.has(id)) unmarkSettled(id);
       }
       const ids = new Set();
       for (const id of Array.from(tracked)) {
-        if (isJobSettledForWatch(broker, id)) {
+        if (!diskSet.has(id)) {
           tracked.delete(id);
+          continue;
+        }
+        const sigBefore = readSettledSignature(broker, id);
+        if (isJobSettledForWatch(broker, id)) {
+          markSettled(id, sigBefore);
         } else {
+          unmarkSettled(id);
           ids.add(id);
         }
       }
-      const alertFile = path.join(path.dirname(broker.jobs), 'notification-alerts.json');
-      if (fs.existsSync(alertFile)) for (const g of Object.values(read(alertFile).groups)) if (g.state === 'open') for (const id of g.jobs) ids.add(id);
+      const alertFile = path.join(dataRoot, 'notification-alerts.json');
+      if (fs.existsSync(alertFile)) {
+        for (const g of Object.values(read(alertFile).groups)) {
+          if (g.state === 'open') {
+            for (const id of g.jobs) {
+              ids.add(id);
+              if (diskSet.has(id)) unmarkSettled(id);
+            }
+          }
+        }
+      }
       const ledger = auditNotifications(broker, ids, options);
-      for (const g of Object.values(ledger.groups)) if (g.state === 'open') ids.add(g.alert_job_id);
-      for (const id of ids) { tracked.add(id); enqueue(id); }
+      for (const g of Object.values(ledger.groups)) {
+        if (g.state === 'open') {
+          ids.add(g.alert_job_id);
+          if (diskSet.has(g.alert_job_id)) unmarkSettled(g.alert_job_id);
+        }
+      }
+      for (const id of ids) {
+        if (diskSet.has(id)) { tracked.add(id); enqueue(id); }
+      }
+      flushSettledCache();
       heartbeat(); void drain();
     } catch (error) { health.watch_error = error.message; heartbeat(); process.stderr.write(`Local reconciliation: ${error.message}\n`); }
   };
@@ -708,6 +936,7 @@ function watch(broker, send, options = {}) {
       if (parts.length === 2 && parts[1] === 'job.json') { jobIndex.invalidate(parts[0]); recipientByJob.delete(parts[0]); }
       // Modern schema-2 jobs emit explicit outbox files under notifications/ and do not consume events.jsonl.
       if (parts.length === 2 && parts[1] === 'events.jsonl' && schema2Jobs.has(parts[0])) return;
+      unmarkSettled(parts[0]);
       known.add(parts[0]); tracked.add(parts[0]);
       let urgent = parts[1] === 'notice.json';
       if (parts[1] === 'notifications') { try { urgent = read(path.join(broker.jobs, String(name))).kind === 'terminal'; } catch {} }
@@ -731,13 +960,31 @@ function watch(broker, send, options = {}) {
   };
   attachWatch();
   // Subscribe before recovery scan, so completion during startup cannot be missed.
-  // For large job directories (>32 historical dirs), inspect in async chunks so heartbeat & live fs.watch stay responsive.
+  // Prioritize uncached/non-terminal jobs first and verify cached settled entries in time-budgeted slices.
   const initialNames = fs.readdirSync(broker.jobs).filter(name => /^[a-f0-9]{24}$/.test(name));
-  for (const name of initialNames) known.add(name);
-  if (initialNames.length <= 32) {
-    for (const name of initialNames) inspectAndTrack(name);
+  const initialSet = new Set(initialNames);
+  for (const id of Array.from(settledCache.keys())) {
+    if (!initialSet.has(id)) unmarkSettled(id);
+  }
+  // Hydrate lightweight index snapshot once (single sequential read, never reading per-job files) to prioritize non-terminal jobs first.
+  if (initialNames.length > 32) {
+    try { jobIndex.hydrateSnapshot(); } catch {}
+  }
+  const priorityNames = [];
+  const cachedNames = [];
+  for (const name of initialNames) {
+    known.add(name);
+    const meta = jobIndex.entries.get(name);
+    const nonTerminalHint = meta && meta.status && !terminal.has(meta.status);
+    if (!settledCache.has(name) || nonTerminalHint) priorityNames.push(name);
+    else cachedNames.push(name);
+  }
+  const orderedInitial = [...priorityNames, ...cachedNames];
+  if (orderedInitial.length <= 32) {
+    for (const name of orderedInitial) inspectAndTrack(name);
+    flushSettledCache();
   } else {
-    for (const name of initialNames) bootstrapQueue.push(name);
+    for (const name of orderedInitial) bootstrapQueue.push(name);
     scheduleBootstrap();
   }
   const close = () => {
@@ -746,11 +993,12 @@ function watch(broker, send, options = {}) {
     watcher?.close();
     watcher = null;
     clearInterval(interval);
-    if (bootstrapTimer) { clearImmediate(bootstrapTimer); bootstrapTimer = null; }
+    bootstrapScheduler.remove(bootstrapStep);
     bootstrapQueue.length = 0;
     if (reconcileTimer) { clearTimeout(reconcileTimer); reconcileTimer = null; }
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
+    flushSettledCache();
     heartbeat();
   };
   interval = setInterval(reconcile, health.interval_ms);
@@ -989,7 +1237,7 @@ function startQuotaSyncLoop(broker, options = {}) {
   timer.unref?.();
   return { close, tick };
 }
-module.exports = { originHook, contextHook, postToolHook, stopHook, deliver, watch, startQuotaSyncLoop, notifyAgyHealthIfNeeded, notifyAgyQuotaUsageIfNeeded, nativeSend, agentCall, recordedReceipt, createReceiptCache, createJobIndex, isJobSettledForWatch, claimHost, eventMessage, notificationPolicy, notificationHeading, auditNotifications };
+module.exports = { originHook, contextHook, postToolHook, stopHook, deliver, watch, startQuotaSyncLoop, notifyAgyHealthIfNeeded, notifyAgyQuotaUsageIfNeeded, nativeSend, agentCall, recordedReceipt, createReceiptCache, createJobIndex, createBootstrapScheduler, readSettledSignature, isJobSettledForWatch, claimHost, eventMessage, notificationPolicy, notificationHeading, auditNotifications };
 if (require.main === module) {
   if (process.argv[2] === '--run-scheduled-maintenance') {
     let input = '';
@@ -1042,7 +1290,8 @@ if (require.main === module) {
       const owner = claimHost(settings.data, generation);
       const eventDirectory = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ? path.resolve(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR, '../events') : null;
       const receiptCache = createReceiptCache();
-      const watchers = projects.map(p => watch(new Broker(p), (recipient, message) => nativeSend(executable, recipient, message), { generation, owns: owner.owns, reconcile: event => recordedReceipt(eventDirectory, event, receiptCache) }));
+      const bootstrapScheduler = createBootstrapScheduler({ budgetMs: 80, yieldMs: 25 });
+      const watchers = projects.map(p => watch(new Broker(p), (recipient, message) => nativeSend(executable, recipient, message), { generation, owns: owner.owns, bootstrapScheduler, reconcile: event => recordedReceipt(eventDirectory, event, receiptCache) }));
       const quotaSync = projects[0]
         ? startQuotaSyncLoop(new Broker(projects[0]), {
             owns: owner.owns,
