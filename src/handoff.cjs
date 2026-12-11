@@ -1187,6 +1187,169 @@ function recallHistory({
   };
 }
 
+function readLocalConversationLifecycleSnapshot(options = {}) {
+  const env = options.env || process.env;
+  if (!options.appDataDir && env.CODEX_EXECUTOR_TEST_ROOT) {
+    return { available: false, reason: 'test_isolated', activeIds: [], archivedIds: [] };
+  }
+  const baseDir = options.appDataDir
+    ? path.resolve(options.appDataDir)
+    : (env.ANTIGRAVITY_APP_DATA_DIR
+      ? path.resolve(env.ANTIGRAVITY_APP_DATA_DIR)
+      : path.join(os.homedir(), '.gemini', 'antigravity'));
+  const convDir = path.join(baseDir, 'conversations');
+  const annDir = path.join(baseDir, 'annotations');
+  if (!fs.existsSync(convDir) || !fs.existsSync(annDir)) {
+    return { available: false, reason: 'local_store_missing', activeIds: [], archivedIds: [] };
+  }
+  let convEntries;
+  let annEntries;
+  try {
+    convEntries = fs.readdirSync(convDir);
+    annEntries = fs.readdirSync(annDir);
+  } catch {
+    return { available: false, reason: 'local_store_unreadable', activeIds: [], archivedIds: [] };
+  }
+  const convIds = new Set();
+  for (const name of convEntries) {
+    const m = /^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\.db$/i.exec(name);
+    if (m) convIds.add(m[1].toLowerCase());
+  }
+  if (convIds.size === 0) {
+    return { available: false, reason: 'empty_local_conversations', activeIds: [], archivedIds: [] };
+  }
+  const archivedSet = new Set();
+  for (const name of annEntries) {
+    const m = /^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\.pbtxt$/i.exec(name);
+    if (!m) continue;
+    const id = m[1].toLowerCase();
+    if (!convIds.has(id)) continue;
+    try {
+      const txt = fs.readFileSync(path.join(annDir, name), 'utf8');
+      if (/\barchived\s*:\s*true\b/i.test(txt)) archivedSet.add(id);
+    } catch {
+      // Unreadable annotation fails conservative: leave conversation in activeIds so it is never deleted.
+    }
+  }
+  const activeIds = [];
+  for (const id of convIds) {
+    if (!archivedSet.has(id)) activeIds.push(id);
+  }
+  return {
+    available: true,
+    source: 'local_antigravity_store',
+    reason: null,
+    activeIds,
+    archivedIds: [...archivedSet],
+    total: convIds.size
+  };
+}
+
+async function fetchConversationLifecycleSnapshot(options = {}) {
+  if (!options.fetchImpl && options.preferApi !== true) {
+    const localSnap = readLocalConversationLifecycleSnapshot({
+      appDataDir: options.appDataDir || null,
+      env: options.env || process.env
+    });
+    if (localSnap.available) return localSnap;
+  }
+  const creds = discoverLocalLsCredentials({
+    lsAddress: options.lsAddress,
+    csrfToken: options.csrfToken,
+    env: options.env || process.env,
+    appDataDir: options.appDataDir || null
+  });
+  if (!creds.lsAddress || !creds.csrfToken) {
+    return { available: false, reason: 'no_ls', activeIds: [], archivedIds: [] };
+  }
+  const fetchImpl = options.fetchImpl || fetch;
+  const timeoutMs = Math.max(1000, Number(options.timeoutMs) || 30000);
+  const maxPages = Math.max(1, Number(options.maxPages) || 50);
+
+  const listAll = async includeArchived => {
+    const ids = new Set();
+    const seenTokens = new Set();
+    let pageToken = '';
+    for (let page = 0; page < maxPages; page += 1) {
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      timer?.unref?.();
+      let res;
+      let data;
+      try {
+        const body = { pageSize: 100, includeArchived };
+        if (pageToken) body.pageToken = pageToken;
+        res = await fetchImpl(`http://${creds.lsAddress}/product.v1.ConversationService/ListConversations`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-antigravity-csrf-token': creds.csrfToken
+          },
+          body: JSON.stringify(body),
+          ...(controller ? { signal: controller.signal } : {})
+        });
+        if (!res?.ok) return { ok: false, reason: `http_${res?.status || 'error'}` };
+        try { data = await res.json(); } catch (jsonErr) { return { ok: false, reason: jsonErr?.name === 'AbortError' ? 'timeout' : 'invalid_json' }; }
+      } catch (err) {
+        return { ok: false, reason: err?.name === 'AbortError' ? 'timeout' : (err?.message || 'fetch_failed') };
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        return { ok: false, reason: 'invalid_payload' };
+      }
+      if (data.conversations !== undefined && !Array.isArray(data.conversations)) {
+        return { ok: false, reason: 'invalid_conversations_field' };
+      }
+      const list = Array.isArray(data.conversations) ? data.conversations : [];
+      let pageValid = 0;
+      for (const c of list) {
+        const id = c?.id || c?.conversationId;
+        if (typeof id === 'string' && id.trim()) {
+          ids.add(id.trim());
+          pageValid += 1;
+        }
+      }
+      if (list.length > 0 && pageValid === 0) {
+        return { ok: false, reason: 'schema_drift_missing_ids' };
+      }
+      const nextToken = typeof data.nextPageToken === 'string' ? data.nextPageToken.trim() : '';
+      if (!nextToken) return { ok: true, ids };
+      if (nextToken === pageToken || seenTokens.has(nextToken)) {
+        return { ok: false, reason: 'pagination_loop' };
+      }
+      seenTokens.add(pageToken);
+      pageToken = nextToken;
+    }
+    return { ok: false, reason: 'pagination_truncated' };
+  };
+
+  // Fail closed: both active and all-including-archived lists MUST succeed completely and return non-empty evidence.
+  const activeRes = await listAll(false);
+  if (!activeRes.ok) {
+    return { available: false, reason: `active_${activeRes.reason}`, activeIds: [], archivedIds: [] };
+  }
+  const allRes = await listAll(true);
+  if (!allRes.ok) {
+    return { available: false, reason: `all_${allRes.reason}`, activeIds: [], archivedIds: [] };
+  }
+  if (allRes.ids.size === 0) {
+    return { available: false, reason: 'empty_conversation_list', activeIds: [], archivedIds: [] };
+  }
+  const archivedIds = [];
+  for (const id of allRes.ids) {
+    if (!activeRes.ids.has(id)) archivedIds.push(id);
+  }
+  return {
+    available: true,
+    reason: null,
+    activeIds: [...activeRes.ids],
+    archivedIds,
+    total: allRes.ids.size
+  };
+}
+
 module.exports = {
   REQUIRED_HANDOFF_SECTIONS,
   nextConversationTitle,
@@ -1209,6 +1372,8 @@ module.exports = {
   maintainHandoffStorage,
   checkActiveTasksBeforeHandoff,
   discoverLocalLsCredentials,
+  readLocalConversationLifecycleSnapshot,
+  fetchConversationLifecycleSnapshot,
   archiveSourceConversation,
   reconcilePendingHandoffArchives,
   executeHandoff,

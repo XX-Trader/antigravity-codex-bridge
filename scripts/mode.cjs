@@ -35,7 +35,7 @@ const {
   buildDefaultTemplate
 } = require('../src/routing-policy.cjs');
 const { defaultGuardStatePath, resetAgyGuard, readGuardQuotaCooldown } = require('../src/agy-guard.cjs');
-const { executeHandoff, recallHistory, cleanupConsumedEphemeralPromptFile, resolveHandoffDir } = require('../src/handoff.cjs');
+const { executeHandoff, recallHistory, cleanupConsumedEphemeralPromptFile, resolveHandoffDir, fetchConversationLifecycleSnapshot } = require('../src/handoff.cjs');
 const { buildReviewDiffPacket } = require('../src/diff-review-guard.cjs');
 
 function usage() {
@@ -46,7 +46,7 @@ function usage() {
     '  status [--refresh] [--project ABS_PATH] [--config MCP_JSON]',
     '  agy-login [--timeout-ms N] [--config MCP_JSON] [--policy POLICY_JSON]',
     '  probe-home [--path ABS_ASCII_DIR | --clear] [--policy POLICY_JSON]',
-    '  prune-cache [--older-than-days N] [--keep-probe-logs N] [--handoffs-only] [--storage-dir DIR] [--project ABS_PATH] [--tmp-root DIR] [--all] [--clean-merged-worktrees] [--apply] [--config MCP_JSON] [--policy POLICY_JSON]',
+    '  prune-cache [--older-than-days N] [--deleted-chat-days N] [--archived-chat-days N] [--no-delete-old-jobs] [--keep-probe-logs N] [--handoffs-only] [--storage-dir DIR] [--project ABS_PATH] [--tmp-root DIR] [--all] [--clean-merged-worktrees] [--apply] [--config MCP_JSON] [--policy POLICY_JSON]',
     '  set --mode auto|agy|codex [--project ABS_PATH] [--config MCP_JSON] [--policy POLICY_JSON]',
     '      (aliases: agy/AGY/Agy/antigravity -> agy; auto/hybrid/balanced -> auto)',
     '  reset-project --project ABS_PATH [--config MCP_JSON] [--policy POLICY_JSON]',
@@ -250,6 +250,19 @@ async function run(argv) {
     if (!Number.isFinite(olderThanDays) || olderThanDays < 0 || olderThanDays > 3650) {
       throw new Error('--older-than-days must be a number in 0..3650');
     }
+    const parseStrictIntRange = (flagName, raw, min, max, fallback) => {
+      if (raw === undefined) return fallback;
+      if (typeof raw === 'boolean' || String(raw).trim() === '') {
+        throw new Error(`--${flagName} must be an integer in ${min}..${max}`);
+      }
+      const n = Number(String(raw).trim());
+      if (!Number.isInteger(n) || n < min || n > max) {
+        throw new Error(`--${flagName} must be an integer in ${min}..${max}`);
+      }
+      return n;
+    };
+    const deletedChatDays = parseStrictIntRange('deleted-chat-days', opts['deleted-chat-days'], 0, 365, current.maintenance?.delete_deleted_chat_job_days ?? 3);
+    const archivedChatDays = parseStrictIntRange('archived-chat-days', opts['archived-chat-days'], 0, 365, current.maintenance?.delete_archived_chat_job_days ?? 14);
     const keepProbeLogs = opts['keep-probe-logs'] !== undefined ? Math.floor(Number(opts['keep-probe-logs'])) : defaultKeepLogs;
     if (!Number.isFinite(keepProbeLogs) || keepProbeLogs < 1 || keepProbeLogs > 500) {
       throw new Error('--keep-probe-logs must be an integer in 1..500');
@@ -302,6 +315,14 @@ async function run(argv) {
       projectTmpRoots = [path.resolve(opts['tmp-root'])];
     }
 
+    let conversationLifecycle = null;
+    if (opts['handoffs-only'] !== true && opts['no-delete-old-jobs'] !== true && (deletedChatDays > 0 || archivedChatDays > 0)) {
+      try {
+        conversationLifecycle = await fetchConversationLifecycleSnapshot();
+      } catch {
+        conversationLifecycle = { available: false, reason: 'fetch_error', activeIds: [], archivedIds: [] };
+      }
+    }
     const report = pruneBridgeRuntimeCache({
       dataRoots,
       projectRoots,
@@ -318,6 +339,9 @@ async function run(argv) {
       projectTmpSkippedReason,
       probeHomeDir: opts['probe-home'] ? path.resolve(opts['probe-home']) : undefined,
       olderThanDays,
+      deleteDeletedChatJobDays: opts['no-delete-old-jobs'] === true ? 0 : deletedChatDays,
+      deleteArchivedChatJobDays: opts['no-delete-old-jobs'] === true ? 0 : archivedChatDays,
+      conversationLifecycle,
       keepProbeLogs,
       apply: opts.apply === true
     });

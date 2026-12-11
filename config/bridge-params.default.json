@@ -72,6 +72,8 @@
   },
   "maintenance": {
     "prune_older_than_days": 7,
+    "delete_deleted_chat_job_days": 3,
+    "delete_archived_chat_job_days": 14,
     "keep_probe_logs": 10,
     "index_wal_compact_kb": 64,
     "auto_prune_enabled": true,

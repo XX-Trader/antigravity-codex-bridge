@@ -382,6 +382,12 @@ function parsePolicy(raw) {
     if (typeof raw.maintenance.prune_older_than_days === 'number' && Number.isFinite(raw.maintenance.prune_older_than_days) && raw.maintenance.prune_older_than_days >= 1 && raw.maintenance.prune_older_than_days <= 365) {
       mt.prune_older_than_days = raw.maintenance.prune_older_than_days;
     }
+    if (typeof raw.maintenance.delete_deleted_chat_job_days === 'number' && Number.isFinite(raw.maintenance.delete_deleted_chat_job_days) && raw.maintenance.delete_deleted_chat_job_days >= 0 && raw.maintenance.delete_deleted_chat_job_days <= 365) {
+      mt.delete_deleted_chat_job_days = Math.floor(raw.maintenance.delete_deleted_chat_job_days);
+    }
+    if (typeof raw.maintenance.delete_archived_chat_job_days === 'number' && Number.isFinite(raw.maintenance.delete_archived_chat_job_days) && raw.maintenance.delete_archived_chat_job_days >= 0 && raw.maintenance.delete_archived_chat_job_days <= 365) {
+      mt.delete_archived_chat_job_days = Math.floor(raw.maintenance.delete_archived_chat_job_days);
+    }
     if (typeof raw.maintenance.keep_probe_logs === 'number' && Number.isFinite(raw.maintenance.keep_probe_logs) && raw.maintenance.keep_probe_logs >= 1 && raw.maintenance.keep_probe_logs <= 100) {
       mt.keep_probe_logs = Math.floor(raw.maintenance.keep_probe_logs);
     }
@@ -3585,6 +3591,11 @@ function resolveSharedQuotaSnapshot(scope, projectPolicy, options = {}) {
 }
 
 const SAFE_PRUNE_TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'timed_out']);
+const CHAT_LIFECYCLE_DELETABLE_STATUSES = new Set([
+  'completed', 'failed', 'cancelled', 'timed_out',
+  'review_complete', 'review_revise', 'review_needs_evidence',
+  'needs_input', 'blocked', 'execution_blocked', 'orphaned'
+]);
 const DELIVERED_NOTICE_STATES = new Set(['accepted', 'sent', 'superseded', 'suppressed']);
 const PRUNE_STATE_MAX_ENTRIES = 5000;
 const PRUNE_STATE_RECHECK_MS = 30 * 24 * 3600 * 1000;
@@ -3966,17 +3977,109 @@ function pruneProjectTmpRoots({
   };
 }
 
-function pruneOrphanedJobCaches(dataRoot, liveSet, { apply = false, nowMs = Date.now() } = {}) {
+function measureDirStats(dirPath) {
+  let files = 0;
+  let bytes = 0;
+  const walk = current => {
+    let entries;
+    try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.isSymbolicLink()) continue;
+      const fp = path.join(current, e.name);
+      if (e.isDirectory()) {
+        walk(fp);
+      } else if (e.isFile()) {
+        files += 1;
+        try { bytes += fs.statSync(fp).size; } catch {}
+      }
+    }
+  };
+  walk(dirPath);
+  return { files, bytes };
+}
+
+function hasUnfinishedBackgroundDir(bgDir) {
+  if (!fs.existsSync(bgDir)) return false;
+  try {
+    for (const e of fs.readdirSync(bgDir, { withFileTypes: true })) {
+      if (e.isSymbolicLink()) continue;
+      if (e.isDirectory() && /^[a-f0-9]{24}$/.test(e.name)) {
+        if (!fs.existsSync(path.join(bgDir, e.name, 'status.json'))) return true;
+      }
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+function pruneOrphanedNotificationAlerts(dataRoot, liveSet, { apply = false, nowMs = Date.now(), plannedDeleteSet = null } = {}) {
+  const alertFile = path.join(dataRoot, 'notification-alerts.json');
+  const jobsDir = path.join(dataRoot, 'jobs');
+  if (!fs.existsSync(alertFile)) return { resolved_alert_groups: 0 };
+  const isGone = jid => {
+    if (typeof jid !== 'string' || !/^[a-f0-9]{24}$/.test(jid)) return false;
+    if (!apply && plannedDeleteSet?.has(jid)) return true;
+    return !liveSet.has(jid) && !fs.existsSync(path.join(jobsDir, jid));
+  };
+  const countOrResolve = doc => {
+    if (!doc || !doc.groups || typeof doc.groups !== 'object' || Array.isArray(doc.groups)) return 0;
+    let resolved = 0;
+    for (const group of Object.values(doc.groups)) {
+      if (!group || group.state !== 'open') continue;
+      const jobs = Array.isArray(group.jobs) ? group.jobs : [];
+      if (!jobs.length) continue;
+      if (!jobs.every(isGone)) continue;
+      resolved += 1;
+      if (apply) {
+        group.state = 'resolved';
+        group.resolved_at = new Date(nowMs).toISOString();
+        group.resolved_reason = 'jobs_pruned';
+      }
+    }
+    return resolved;
+  };
+  try {
+    const doc = JSON.parse(fs.readFileSync(alertFile, 'utf8'));
+    const previewResolved = countOrResolve(apply ? JSON.parse(JSON.stringify(doc)) : doc);
+    if (previewResolved === 0 || !apply) {
+      return { resolved_alert_groups: previewResolved };
+    }
+    let release = null;
+    try {
+      const { takeFileClaim } = require('./server.cjs');
+      release = takeFileClaim(`${alertFile}.claim`);
+    } catch {}
+    if (!release) return { resolved_alert_groups: 0 };
+    try {
+      const latest = JSON.parse(fs.readFileSync(alertFile, 'utf8'));
+      const resolved = countOrResolve(latest);
+      if (resolved > 0) saveAtomic(alertFile, latest);
+      return { resolved_alert_groups: resolved };
+    } finally {
+      try { release(); } catch {}
+    }
+  } catch {
+    return { resolved_alert_groups: 0 };
+  }
+}
+
+function pruneOrphanedJobCaches(dataRoot, liveSet, { apply = false, nowMs = Date.now(), plannedDeleteSet = null } = {}) {
   const jobsDir = path.join(dataRoot, 'jobs');
   let prunedIndexEntries = 0;
   let prunedSettledCacheEntries = 0;
+  const isGone = id => {
+    if (typeof id !== 'string' || !/^[a-f0-9]{24}$/.test(id)) return false;
+    if (!apply && plannedDeleteSet?.has(id)) return true;
+    return !liveSet.has(id) && !fs.existsSync(path.join(jobsDir, id));
+  };
 
   const indexFile = path.join(dataRoot, 'jobs-index.json');
   if (fs.existsSync(indexFile)) {
     try {
       const doc = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
       if (doc && doc.jobs && typeof doc.jobs === 'object' && !Array.isArray(doc.jobs)) {
-        const orphanIds = Object.keys(doc.jobs).filter(id => !liveSet.has(id) && !fs.existsSync(path.join(jobsDir, id)));
+        const orphanIds = Object.keys(doc.jobs).filter(isGone);
         if (orphanIds.length > 0) {
           if (!apply) {
             prunedIndexEntries = orphanIds.length;
@@ -4020,7 +4123,7 @@ function pruneOrphanedJobCaches(dataRoot, liveSet, { apply = false, nowMs = Date
       if (doc && doc.entries && typeof doc.entries === 'object' && !Array.isArray(doc.entries)) {
         let removed = 0;
         for (const id of Object.keys(doc.entries)) {
-          if (!liveSet.has(id) && !fs.existsSync(path.join(jobsDir, id))) {
+          if (isGone(id)) {
             delete doc.entries[id];
             removed += 1;
           }
@@ -4050,19 +4153,41 @@ function pruneBridgeRuntimeCache(options = {}) {
   const olderThanDays = typeof options.olderThanDays === 'number' && Number.isFinite(options.olderThanDays) && options.olderThanDays >= 0
     ? options.olderThanDays
     : 7;
+  const rawDeletedChatDays = options.deleteDeletedChatJobDays ?? options.policy?.maintenance?.delete_deleted_chat_job_days ?? DEFAULT_MAINTENANCE.delete_deleted_chat_job_days;
+  const deleteDeletedChatJobDays = typeof rawDeletedChatDays === 'number' && Number.isFinite(rawDeletedChatDays) && rawDeletedChatDays >= 0
+    ? Math.floor(rawDeletedChatDays)
+    : DEFAULT_MAINTENANCE.delete_deleted_chat_job_days;
+  const rawArchivedChatDays = options.deleteArchivedChatJobDays ?? options.policy?.maintenance?.delete_archived_chat_job_days ?? DEFAULT_MAINTENANCE.delete_archived_chat_job_days;
+  const deleteArchivedChatJobDays = typeof rawArchivedChatDays === 'number' && Number.isFinite(rawArchivedChatDays) && rawArchivedChatDays >= 0
+    ? Math.floor(rawArchivedChatDays)
+    : DEFAULT_MAINTENANCE.delete_archived_chat_job_days;
   const keepProbeLogs = Number.isInteger(options.keepProbeLogs) && options.keepProbeLogs >= 1 ? options.keepProbeLogs : 10;
   const cutoffMs = nowMs - olderThanDays * 24 * 3600 * 1000;
+  const deletedChatCutoffMs = deleteDeletedChatJobDays > 0 ? nowMs - deleteDeletedChatJobDays * 24 * 3600 * 1000 : null;
+  const archivedChatCutoffMs = deleteArchivedChatJobDays > 0 ? nowMs - deleteArchivedChatJobDays * 24 * 3600 * 1000 : null;
+  const lifecycle = options.conversationLifecycle && options.conversationLifecycle.available === true
+    ? options.conversationLifecycle
+    : null;
+  const lifecycleDeletionActive = Boolean(lifecycle && (deletedChatCutoffMs !== null || archivedChatCutoffMs !== null));
+  const activeChatSet = lifecycle ? new Set(Array.isArray(lifecycle.activeIds) ? lifecycle.activeIds : []) : null;
+  const archivedChatSet = lifecycle ? new Set(Array.isArray(lifecycle.archivedIds) ? lifecycle.archivedIds : []) : null;
   const dataRoots = [...new Set((options.dataRoots || []).filter(d => typeof d === 'string' && d.trim()).map(d => path.resolve(d)))];
 
   let scannedJobs = 0;
   let eligibleJobs = 0;
   let skippedActiveOrRecent = 0;
   let skippedAlreadyPruned = 0;
+  let deletedChatJobDirs = 0;
+  let archivedChatJobDirs = 0;
   let prunedIndexEntries = 0;
   let prunedSettledCacheEntries = 0;
+  let resolvedAlertGroups = 0;
   let candidateFiles = 0;
   let freedBytes = 0;
+  const lifecycleByRoot = [];
   const byCategory = {
+    deleted_chat_jobs: { files: 0, bytes: 0 },
+    archived_chat_jobs: { files: 0, bytes: 0 },
     events_jsonl: { files: 0, bytes: 0 },
     attempt_results: { files: 0, bytes: 0 },
     delivered_notifications: { files: 0, bytes: 0 },
@@ -4099,6 +4224,24 @@ function pruneBridgeRuntimeCache(options = {}) {
         const pruneStatePath = path.join(dataRoot, 'prune-state.json');
         const pruneEntries = loadPruneState(pruneStatePath);
         const liveSet = new Set(jobIds);
+        const plannedDeleteSet = new Set();
+        const indexMetaById = new Map();
+        if (lifecycleDeletionActive) {
+          const idxFile = path.join(dataRoot, 'jobs-index.json');
+          if (fs.existsSync(idxFile)) {
+            try {
+              const idxDoc = JSON.parse(fs.readFileSync(idxFile, 'utf8'));
+              if (idxDoc?.jobs && typeof idxDoc.jobs === 'object') {
+                for (const [jid, meta] of Object.entries(idxDoc.jobs)) {
+                  if (meta && typeof meta === 'object') indexMetaById.set(jid, meta);
+                }
+              }
+            } catch {}
+          }
+        }
+        let rootDeletedChat = 0;
+        let rootArchivedChat = 0;
+        let rootFreedBytes = 0;
         let stateDirty = false;
         for (const existingId of Object.keys(pruneEntries)) {
           if (!liveSet.has(existingId)) {
@@ -4130,7 +4273,7 @@ function pruneBridgeRuntimeCache(options = {}) {
             continue;
           }
           const cached = pruneEntries[id];
-          if (
+          const inPlaceCacheHit = Boolean(
             cached &&
             cached.dm === sigBefore.dm &&
             cached.jm === sigBefore.jm &&
@@ -4142,9 +4285,13 @@ function pruneBridgeRuntimeCache(options = {}) {
             cached.be === sigBefore.be &&
             typeof cached.d === 'number' && cached.d <= olderThanDays &&
             typeof cached.p === 'number' && nowMs >= cached.p && (nowMs - cached.p) < PRUNE_STATE_RECHECK_MS
-          ) {
-            skippedAlreadyPruned += 1;
-            continue;
+          );
+          if (inPlaceCacheHit) {
+            const idxCid = indexMetaById.get(id)?.conversation_id;
+            if (!lifecycleDeletionActive || (idxCid && activeChatSet.has(idxCid))) {
+              skippedAlreadyPruned += 1;
+              continue;
+            }
           }
 
           let job;
@@ -4155,6 +4302,71 @@ function pruneBridgeRuntimeCache(options = {}) {
             continue;
           }
           const refMs = Date.parse(job.ended_at || job.updated_at || '') || sigBefore.jm;
+
+          // Whole-directory expiration for terminal jobs belonging to deleted (>3d) or archived (>14d) chats.
+          // Active chat windows, non-terminal jobs (>24h safe), active leases, live workers/children, and unfinished background tasks are strictly protected.
+          if (lifecycleDeletionActive && (!apply || dataLock.acquired)) {
+            const cid = typeof job.conversation_id === 'string' && job.conversation_id.trim() ? job.conversation_id.trim() : null;
+            const isSymlink = (() => { try { return fs.lstatSync(jobDir).isSymbolicLink(); } catch { return true; } })();
+            if (
+              cid
+              && !isSymlink
+              && !activeChatSet.has(cid)
+              && CHAT_LIFECYCLE_DELETABLE_STATUSES.has(job.status)
+              && !job.background_wait
+              && !alivePid(job.worker_pid)
+              && !alivePid(job.child_pid)
+            ) {
+              const isArchivedChat = archivedChatSet.has(cid);
+              const deleteReason = isArchivedChat
+                ? (archivedChatCutoffMs !== null && refMs <= archivedChatCutoffMs ? 'archived_chat_jobs' : null)
+                : (deletedChatCutoffMs !== null && refMs <= deletedChatCutoffMs ? 'deleted_chat_jobs' : null);
+              if (deleteReason && !hasUnfinishedBackgroundDir(bgDir) && !fs.existsSync(path.join(activeDir, `${id}.json`))) {
+                const stats = measureDirStats(jobDir);
+                let deletedOk = !apply;
+                if (apply) {
+                  try {
+                    if (path.dirname(jobDir) === jobsDir && /^[a-f0-9]{24}$/.test(id)) {
+                      fs.rmSync(jobDir, { recursive: true, force: true });
+                      deletedOk = !fs.existsSync(jobDir);
+                    }
+                  } catch {
+                    deletedOk = false;
+                  }
+                }
+                if (deletedOk) {
+                  eligibleJobs += 1;
+                  candidateFiles += stats.files;
+                  freedBytes += stats.bytes;
+                  rootFreedBytes += stats.bytes;
+                  byCategory[deleteReason].files += stats.files;
+                  byCategory[deleteReason].bytes += stats.bytes;
+                  if (deleteReason === 'archived_chat_jobs') {
+                    archivedChatJobDirs += 1;
+                    rootArchivedChat += 1;
+                  } else {
+                    deletedChatJobDirs += 1;
+                    rootDeletedChat += 1;
+                  }
+                  if (apply) {
+                    liveSet.delete(id);
+                    if (pruneEntries[id]) {
+                      delete pruneEntries[id];
+                      stateDirty = true;
+                    }
+                  } else {
+                    plannedDeleteSet.add(id);
+                  }
+                  continue;
+                }
+              }
+            }
+          }
+
+          if (inPlaceCacheHit) {
+            skippedAlreadyPruned += 1;
+            continue;
+          }
           if (
             !SAFE_PRUNE_TERMINAL_STATUSES.has(job.status)
             || job.background_wait
@@ -4270,11 +4482,31 @@ function pruneBridgeRuntimeCache(options = {}) {
         if (apply && dataLock.acquired && stateDirty) {
           savePruneStateBounded(pruneStatePath, pruneEntries, nowMs);
         }
+        let rootPrunedIdx = 0;
+        let rootPrunedSettled = 0;
+        let rootResolvedAlerts = 0;
         if (!apply || dataLock.acquired) {
-          const cacheCleanup = pruneOrphanedJobCaches(dataRoot, liveSet, { apply, nowMs });
-          prunedIndexEntries += cacheCleanup.pruned_index_entries;
-          prunedSettledCacheEntries += cacheCleanup.pruned_settled_cache_entries;
+          const cacheCleanup = pruneOrphanedJobCaches(dataRoot, liveSet, { apply, nowMs, plannedDeleteSet });
+          rootPrunedIdx = cacheCleanup.pruned_index_entries;
+          rootPrunedSettled = cacheCleanup.pruned_settled_cache_entries;
+          prunedIndexEntries += rootPrunedIdx;
+          prunedSettledCacheEntries += rootPrunedSettled;
+          const alertCleanup = pruneOrphanedNotificationAlerts(dataRoot, liveSet, { apply, nowMs, plannedDeleteSet });
+          rootResolvedAlerts = alertCleanup.resolved_alert_groups;
+          resolvedAlertGroups += rootResolvedAlerts;
         }
+        lifecycleByRoot.push({
+          data_root: dataRoot,
+          name: path.basename(dataRoot),
+          scanned_jobs: jobIds.length,
+          deleted_chat_jobs: rootDeletedChat,
+          archived_chat_jobs: rootArchivedChat,
+          kept_jobs: jobIds.length - rootDeletedChat - rootArchivedChat,
+          pruned_index_entries: rootPrunedIdx,
+          pruned_settled_cache_entries: rootPrunedSettled,
+          resolved_alert_groups: rootResolvedAlerts,
+          freed_mb: round2(rootFreedBytes / 1048576)
+        });
       } finally {
         dataLock.release();
       }
@@ -4434,8 +4666,20 @@ function pruneBridgeRuntimeCache(options = {}) {
     eligible_jobs: eligibleJobs,
     skipped_active_or_recent: skippedActiveOrRecent,
     skipped_already_pruned: skippedAlreadyPruned,
+    deleted_chat_job_dirs: deletedChatJobDirs,
+    archived_chat_job_dirs: archivedChatJobDirs,
     pruned_index_entries: prunedIndexEntries,
     pruned_settled_cache_entries: prunedSettledCacheEntries,
+    resolved_alert_groups: resolvedAlertGroups,
+    lifecycle_job_cleanup: {
+      enabled: lifecycleDeletionActive,
+      reason: lifecycleDeletionActive ? null : (options.conversationLifecycle?.reason || (deletedChatCutoffMs === null && archivedChatCutoffMs === null ? 'disabled_by_policy' : 'conversation_lifecycle_unavailable')),
+      delete_deleted_chat_job_days: deleteDeletedChatJobDays,
+      delete_archived_chat_job_days: deleteArchivedChatJobDays,
+      active_chats: lifecycle ? activeChatSet.size : null,
+      archived_chats: lifecycle ? archivedChatSet.size : null,
+      by_root: lifecycleByRoot
+    },
     candidate_files: candidateFiles,
     freed_bytes: freedBytes,
     freed_mb: round2(freedBytes / 1048576),
@@ -4471,7 +4715,7 @@ function isScheduledBridgeMaintenanceDue({ dataRoots = [], policy = null, policy
   return { due: true, reason: 'due', state_file: stateFile };
 }
 
-function runScheduledBridgeMaintenanceIfDue({ dataRoots = [], policy = null, policyPath = null, nowMs = Date.now(), apply = true } = {}) {
+function runScheduledBridgeMaintenanceIfDue({ dataRoots = [], policy = null, policyPath = null, nowMs = Date.now(), apply = true, conversationLifecycle = null } = {}) {
   const effectivePolicy = policy || (policyPath ? loadRoutingPolicy(policyPath) : defaultPolicy());
   const mt = { ...DEFAULT_MAINTENANCE, ...(effectivePolicy?.maintenance || {}) };
   if (mt.auto_prune_enabled === false) {
@@ -4506,6 +4750,9 @@ function runScheduledBridgeMaintenanceIfDue({ dataRoots = [], policy = null, pol
       policy: effectivePolicy,
       policyPath,
       olderThanDays: mt.prune_older_than_days,
+      deleteDeletedChatJobDays: mt.delete_deleted_chat_job_days,
+      deleteArchivedChatJobDays: mt.delete_archived_chat_job_days,
+      conversationLifecycle,
       keepProbeLogs: mt.keep_probe_logs,
       apply,
       nowMs
@@ -4517,6 +4764,10 @@ function runScheduledBridgeMaintenanceIfDue({ dataRoots = [], policy = null, pol
           last_run_at: new Date(nowMs).toISOString(),
           candidate_files: report.candidate_files,
           freed_mb: report.freed_mb,
+          deleted_chat_job_dirs: report.deleted_chat_job_dirs || 0,
+          archived_chat_job_dirs: report.archived_chat_job_dirs || 0,
+          pruned_index_entries: report.pruned_index_entries || 0,
+          resolved_alert_groups: report.resolved_alert_groups || 0,
           handoffs: {
             archived: report.handoffs?.archived_files || 0,
             deleted_handoffs: report.handoffs?.deleted_archived_handoffs || 0,

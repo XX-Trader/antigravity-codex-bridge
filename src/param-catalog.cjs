@@ -133,6 +133,8 @@ const DEFAULT_AGY_PROBE = Object.freeze({
 
 const DEFAULT_MAINTENANCE = Object.freeze({
   prune_older_than_days: 7,
+  delete_deleted_chat_job_days: 3,
+  delete_archived_chat_job_days: 14,
   keep_probe_logs: 10,
   index_wal_compact_kb: 64,
   auto_prune_enabled: true,
@@ -247,6 +249,8 @@ const PARAM_CATALOG = Object.freeze([
 
   // 8. Maintenance & storage
   { key: 'maintenance.prune_older_than_days', group: 'maintenance', type: 'number', min: 1, max: 365, default: DEFAULT_MAINTENANCE.prune_older_than_days, unit: 'days', desc: 'prune-cache 默认清理多少天前的终态冗余日志（天）' },
+  { key: 'maintenance.delete_deleted_chat_job_days', group: 'maintenance', type: 'integer', min: 0, max: 365, default: DEFAULT_MAINTENANCE.delete_deleted_chat_job_days, unit: 'days', desc: '对应 Antigravity 聊天窗已彻底删除的终态任务目录保留天数（超过则整目录删除并联动清索引，0 表示不自动删目录）' },
+  { key: 'maintenance.delete_archived_chat_job_days', group: 'maintenance', type: 'integer', min: 0, max: 365, default: DEFAULT_MAINTENANCE.delete_archived_chat_job_days, unit: 'days', desc: '对应 Antigravity 聊天窗已归档的终态任务目录保留天数（超过则整目录删除并联动清索引，0 表示不自动删目录）' },
   { key: 'maintenance.keep_probe_logs', group: 'maintenance', type: 'integer', min: 1, max: 100, default: DEFAULT_MAINTENANCE.keep_probe_logs, unit: 'files', desc: '探针 CLI 日志轮转保留最新文件数' },
   { key: 'maintenance.index_wal_compact_kb', group: 'maintenance', type: 'integer', min: 8, max: 4096, default: DEFAULT_MAINTENANCE.index_wal_compact_kb, unit: 'KB', desc: '任务增量索引 WAL 触发压缩合并到快照的体积阈值（KB）' },
   { key: 'maintenance.auto_prune_enabled', group: 'maintenance', type: 'boolean', default: DEFAULT_MAINTENANCE.auto_prune_enabled, unit: '', desc: '宿主单例后台是否定期自动运行全项目安全自清理（桥接日志、超期交接单/审查包、已登记项目 .tmp）' },

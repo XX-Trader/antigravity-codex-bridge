@@ -448,51 +448,57 @@ async function deliver(broker, id, send, options = {}) {
 function auditNotifications(broker, ids, options = {}) {
   const now = options.now ?? Date.now(), threshold = options.alertAfterMs ?? 60000;
   const file = path.join(path.dirname(broker.jobs), 'notification-alerts.json');
-  const ledger = fs.existsSync(file) ? read(file) : { schema: 1, groups: {} }, issues = new Map(), touched = new Set();
-  for (const id of ids) {
-    let job; try { job = broker.get(id); } catch { continue; }
-    for (const event of notificationEvents(broker.jobPath(id))) {
-      // Alarms protect results and decisions, never routine progress or an alarm itself.
-      if (!['terminal', 'execution_alert'].includes(event.kind)) continue;
-      const dfile = event.file.replace(/\.json$/, '.delivery.json'), d = fs.existsSync(dfile) ? read(dfile) : { state: 'pending' };
-      const age = now - Date.parse(event.created_at);
-      const reason = d.state === 'uncertain' || (d.state === 'sending' && now - Date.parse(d.created_at) >= 90000) ? 'outcome_unknown' : d.state === 'not_sent' && d.attempts >= 4 ? 'retry_exhausted' : ['pending', 'not_sent'].includes(d.state) && age >= threshold ? 'delivery_overdue' : null;
-      if (!reason) continue;
-      const key = `${job.conversation_id}:notification_delivery`;
-      if (!issues.has(key)) issues.set(key, { reason: 'notification_delivery', reasons: new Set(), jobs: new Set(), job, events: [] });
-      const issue = issues.get(key); issue.jobs.add(id); issue.reasons.add(reason); issue.events.push(`${event.event_id}(state=${d.state},等待${Math.max(0, Math.floor(age / 1000))}秒,尝试${d.attempts || 0}次)`);
+  const release = takeClaim(`${file}.claim`);
+  if (!release) return fs.existsSync(file) ? read(file) : { schema: 1, groups: {} };
+  try {
+    const ledger = fs.existsSync(file) ? read(file) : { schema: 1, groups: {} }, issues = new Map(), touched = new Set();
+    for (const id of ids) {
+      let job; try { job = broker.get(id); } catch { continue; }
+      for (const event of notificationEvents(broker.jobPath(id))) {
+        // Alarms protect results and decisions, never routine progress or an alarm itself.
+        if (!['terminal', 'execution_alert'].includes(event.kind)) continue;
+        const dfile = event.file.replace(/\.json$/, '.delivery.json'), d = fs.existsSync(dfile) ? read(dfile) : { state: 'pending' };
+        const age = now - Date.parse(event.created_at);
+        const reason = d.state === 'uncertain' || (d.state === 'sending' && now - Date.parse(d.created_at) >= 90000) ? 'outcome_unknown' : d.state === 'not_sent' && d.attempts >= 4 ? 'retry_exhausted' : ['pending', 'not_sent'].includes(d.state) && age >= threshold ? 'delivery_overdue' : null;
+        if (!reason) continue;
+        const key = `${job.conversation_id}:notification_delivery`;
+        if (!issues.has(key)) issues.set(key, { reason: 'notification_delivery', reasons: new Set(), jobs: new Set(), job, events: [] });
+        const issue = issues.get(key); issue.jobs.add(id); issue.reasons.add(reason); issue.events.push(`${event.event_id}(state=${d.state},等待${Math.max(0, Math.floor(age / 1000))}秒,尝试${d.attempts || 0}次)`);
+      }
     }
-  }
-  let changed = false;
-  for (const [key, issue] of issues) {
-    touched.add(key); const previous = ledger.groups[key];
-    if (previous?.state === 'open') {
-      const jobs = [...new Set([...previous.jobs, ...issue.jobs])].sort();
-      if (JSON.stringify(jobs) !== JSON.stringify(previous.jobs)) { previous.jobs = jobs; changed = true; }
-      const reasons = [...new Set([...(previous.reasons || []), ...issue.reasons])].sort();
-      if (JSON.stringify(reasons) !== JSON.stringify(previous.reasons)) { previous.reasons = reasons; changed = true; }
-      continue; // One alert per root cause and originating chat, not per timer/job.
+    let changed = false;
+    for (const [key, issue] of issues) {
+      touched.add(key); const previous = ledger.groups[key];
+      if (previous?.state === 'open') {
+        const jobs = [...new Set([...previous.jobs, ...issue.jobs])].sort();
+        if (JSON.stringify(jobs) !== JSON.stringify(previous.jobs)) { previous.jobs = jobs; changed = true; }
+        const reasons = [...new Set([...(previous.reasons || []), ...issue.reasons])].sort();
+        if (JSON.stringify(reasons) !== JSON.stringify(previous.reasons)) { previous.reasons = reasons; changed = true; }
+        continue; // One alert per root cause and originating chat, not per timer/job.
+      }
+      const episode = (previous?.episode || 0) + 1, digest = crypto.createHash('sha256').update(key).digest('hex').slice(0, 16);
+      const labels = { delivery_overdue: '待投递超过60秒', retry_exhausted: '发送前失败且重试耗尽', outcome_unknown: '发送结果不确定' };
+      const event = publishNotification(broker.jobPath(issue.job.job_id), issue.job, `alert-${digest}-${episode}`, 'notification_alert', `通知异常：${[...issue.reasons].map(r => labels[r]).join('、')}；影响${issue.jobs.size}个任务 ${[...issue.jobs].slice(0, 3).join(', ')}；事件 ${issue.events.slice(0, 3).join(', ')}。原任务及已有结果已保留；不要重派任务。`);
+      ledger.groups[key] = { state: 'open', reason: issue.reason, reasons: [...issue.reasons].sort(), episode, opened_at: new Date(now).toISOString(), jobs: [...issue.jobs].sort(), alert_job_id: issue.job.job_id, alert_event: event.file };
+      changed = true;
     }
-    const episode = (previous?.episode || 0) + 1, digest = crypto.createHash('sha256').update(key).digest('hex').slice(0, 16);
-    const labels = { delivery_overdue: '待投递超过60秒', retry_exhausted: '发送前失败且重试耗尽', outcome_unknown: '发送结果不确定' };
-    const event = publishNotification(broker.jobPath(issue.job.job_id), issue.job, `alert-${digest}-${episode}`, 'notification_alert', `通知异常：${[...issue.reasons].map(r => labels[r]).join('、')}；影响${issue.jobs.size}个任务 ${[...issue.jobs].slice(0, 3).join(', ')}；事件 ${issue.events.slice(0, 3).join(', ')}。原任务及已有结果已保留；不要重派任务。`);
-    ledger.groups[key] = { state: 'open', reason: issue.reason, reasons: [...issue.reasons].sort(), episode, opened_at: new Date(now).toISOString(), jobs: [...issue.jobs].sort(), alert_job_id: issue.job.job_id, alert_event: event.file };
-    changed = true;
-  }
-  for (const [key, group] of Object.entries(ledger.groups)) {
-    if (group.state !== 'open' || touched.has(key)) continue;
-    // Only resolve groups whose complete affected set was inspected this pass.
-    if (!group.jobs.every(id => ids.has(id))) continue;
-    const dfile = group.alert_event.replace(/\.json$/, '.delivery.json'), delivery = fs.existsSync(dfile) ? read(dfile) : { state: 'pending' };
-    if (['sending', 'uncertain'].includes(delivery.state)) continue; // Unknown alert receipt also needs reconciliation.
-    group.state = 'resolved'; group.resolved_at = new Date(now).toISOString(); changed = true;
-    // The delayed original result is the recovery notification; keep health recovery local.
-    if (!['sent', 'accepted', 'superseded', 'suppressed'].includes(delivery.state)) {
-      save(dfile, { ...delivery, state: 'superseded', reason: 'Recovered before this alert was sent; no extra model wakeup.' });
+    for (const [key, group] of Object.entries(ledger.groups)) {
+      if (group.state !== 'open' || touched.has(key)) continue;
+      // Only resolve groups whose complete affected set was inspected this pass.
+      if (!group.jobs.every(id => ids.has(id))) continue;
+      const dfile = group.alert_event.replace(/\.json$/, '.delivery.json'), delivery = fs.existsSync(dfile) ? read(dfile) : { state: 'pending' };
+      if (['sending', 'uncertain'].includes(delivery.state)) continue; // Unknown alert receipt also needs reconciliation.
+      group.state = 'resolved'; group.resolved_at = new Date(now).toISOString(); changed = true;
+      // The delayed original result is the recovery notification; keep health recovery local.
+      if (!['sent', 'accepted', 'superseded', 'suppressed'].includes(delivery.state)) {
+        save(dfile, { ...delivery, state: 'superseded', reason: 'Recovered before this alert was sent; no extra model wakeup.' });
+      }
     }
+    if (changed) save(file, ledger);
+    return ledger;
+  } finally {
+    release();
   }
-  if (changed) save(file, ledger);
-  return ledger;
 }
 function isJobSettledForWatch(broker, id) {
   let job;
@@ -1243,16 +1249,23 @@ if (require.main === module) {
     let input = '';
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', data => { input += data; });
-    process.stdin.on('end', () => {
+    process.stdin.on('end', async () => {
       try {
         const { runScheduledBridgeMaintenanceIfDue } = require('./routing-policy.cjs');
+        const { fetchConversationLifecycleSnapshot } = require('./handoff.cjs');
         const payload = input.trim() ? JSON.parse(input) : {};
+        let conversationLifecycle = payload.conversationLifecycle ?? null;
+        if (!conversationLifecycle) {
+          try { conversationLifecycle = await fetchConversationLifecycleSnapshot(); }
+          catch { conversationLifecycle = { available: false, reason: 'fetch_error', activeIds: [], archivedIds: [] }; }
+        }
         runScheduledBridgeMaintenanceIfDue({
           dataRoots: Array.isArray(payload.dataRoots) ? payload.dataRoots : [],
           policy: payload.policy || null,
           policyPath: payload.policyPath || null,
           nowMs: Number.isFinite(payload.nowMs) ? payload.nowMs : Date.now(),
-          apply: payload.apply !== false
+          apply: payload.apply !== false,
+          conversationLifecycle
         });
       } catch (error) {
         process.stderr.write(`${error?.message || error}\n`);

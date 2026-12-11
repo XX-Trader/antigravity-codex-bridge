@@ -1176,3 +1176,210 @@ test('shared createBootstrapScheduler handles >32 dirs across multiple watchers 
   assert.equal(sentB.length, 1, 'sibling watcher B must deliver its unsettled job');
   assert.match(sentB[0].message, new RegExp(pendingB));
 });
+
+test('chat-lifecycle job dir deletion enforces active/non-terminal/fail-closed guards, cleans 3 caches, and resolves stale alerts', async t => {
+  const { pruneBridgeRuntimeCache } = require('../src/routing-policy.cjs');
+  const { fetchConversationLifecycleSnapshot } = require('../src/handoff.cjs');
+  const f = fixture(t);
+  const dataDir = f.broker.settings.data;
+  const nowMs = Date.now();
+  const dayMs = 24 * 3600 * 1000;
+
+  const activeChat = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const archivedChat = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const deletedChat = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+
+  const makeJob = (id, { status = 'completed', chat, ageDays, workerPid = null, childPid = null }) => {
+    const jp = f.broker.jobPath(id);
+    fs.mkdirSync(path.dirname(jp), { recursive: true });
+    save(jp, {
+      job_id: id,
+      topic_id: id,
+      status,
+      worker_pid: workerPid,
+      child_pid: childPid,
+      conversation_id: chat,
+      created_at: new Date(nowMs - (ageDays + 1) * dayMs).toISOString(),
+      ended_at: status === 'running' ? null : new Date(nowMs - ageDays * dayMs).toISOString(),
+      cwd: f.project,
+      settings: f.broker.settings
+    });
+    fs.writeFileSync(path.join(path.dirname(jp), 'result.txt'), 'ok', 'utf8');
+  };
+
+  const idActiveOld = 'f00000000000000000000001';     // active chat, 30d old -> MUST KEEP
+  const idRunningDel = 'f00000000000000000000002';    // deleted chat, 30d old, running -> MUST KEEP
+  const idDelRecent = 'f00000000000000000000003';     // deleted chat, 2d old (<3d) -> MUST KEEP
+  const idDelExpired = 'f00000000000000000000004';    // deleted chat, 5d old (>3d) -> DELETE
+  const idArchRecent = 'f00000000000000000000005';    // archived chat, 10d old (<14d) -> MUST KEEP
+  const idArchExpired = 'f00000000000000000000006';   // archived chat, 20d old (>14d, review_revise) -> DELETE
+  const idAliveChild = 'f00000000000000000000007';    // deleted chat, 20d old, failed with alive child_pid -> MUST KEEP
+
+  makeJob(idActiveOld, { chat: activeChat, ageDays: 30 });
+  makeJob(idRunningDel, { status: 'running', chat: deletedChat, ageDays: 30, workerPid: process.pid });
+  makeJob(idDelRecent, { chat: deletedChat, ageDays: 2 });
+  makeJob(idDelExpired, { chat: deletedChat, ageDays: 5 });
+  makeJob(idArchRecent, { chat: archivedChat, ageDays: 10 });
+  makeJob(idArchExpired, { status: 'review_revise', chat: archivedChat, ageDays: 20 });
+  makeJob(idAliveChild, { status: 'failed', chat: deletedChat, ageDays: 20, childPid: process.pid });
+
+  // Populate jobs-index.json, settled-watch-cache.json, and notification-alerts.json
+  const allIds = [idActiveOld, idRunningDel, idDelRecent, idDelExpired, idArchRecent, idArchExpired, idAliveChild];
+  save(path.join(dataDir, 'jobs-index.json'), {
+    schema: 1,
+    updated_at: new Date(nowMs).toISOString(),
+    jobs: Object.fromEntries(allIds.map(id => [id, { job_id: id, status: 'completed' }]))
+  });
+  save(path.join(dataDir, 'settled-watch-cache.json'), {
+    schema: 1,
+    updated_at: new Date(nowMs).toISOString(),
+    entries: Object.fromEntries(allIds.map(id => [id, { jm: 1, js: 1, nm: 0, ne: 0, dm: 1, de: 1 }]))
+  });
+  save(path.join(dataDir, 'notification-alerts.json'), {
+    schema: 1,
+    groups: {
+      [`${archivedChat}:notification_delivery`]: { state: 'open', jobs: [idArchExpired], opened_at: new Date(nowMs - 20 * dayMs).toISOString() },
+      [`${activeChat}:notification_delivery`]: { state: 'open', jobs: [idActiveOld], opened_at: new Date(nowMs - 1 * dayMs).toISOString() }
+    }
+  });
+
+  // 1) Fail-closed when conversationLifecycle is unavailable -> 0 dirs deleted
+  const failClosed = pruneBridgeRuntimeCache({
+    dataRoots: [dataDir],
+    includeHandoffs: false,
+    includeProbeLogs: false,
+    includeProjectTmp: false,
+    conversationLifecycle: { available: false, reason: 'no_ls', activeIds: [], archivedIds: [] },
+    apply: true,
+    nowMs
+  });
+  assert.equal(failClosed.deleted_chat_job_dirs, 0);
+  assert.equal(failClosed.archived_chat_job_dirs, 0);
+  assert.equal(failClosed.lifecycle_job_cleanup.enabled, false);
+  assert.equal(fs.existsSync(path.dirname(f.broker.jobPath(idDelExpired))), true);
+  assert.equal(fs.existsSync(path.dirname(f.broker.jobPath(idArchExpired))), true);
+
+  // 2) Dry-run with authoritative lifecycle reports exact counts without mutating disk
+  const lifecycle = { available: true, activeIds: [activeChat], archivedIds: [archivedChat] };
+  const dry = pruneBridgeRuntimeCache({
+    dataRoots: [dataDir],
+    includeHandoffs: false,
+    includeProbeLogs: false,
+    includeProjectTmp: false,
+    deleteDeletedChatJobDays: 3,
+    deleteArchivedChatJobDays: 14,
+    conversationLifecycle: lifecycle,
+    apply: false,
+    nowMs
+  });
+  assert.equal(dry.deleted_chat_job_dirs, 1);
+  assert.equal(dry.archived_chat_job_dirs, 1);
+  assert.equal(dry.pruned_index_entries, 2);
+  assert.equal(dry.pruned_settled_cache_entries, 2);
+  assert.equal(dry.resolved_alert_groups, 1);
+  assert.equal(fs.existsSync(path.dirname(f.broker.jobPath(idDelExpired))), true, 'dry-run must not delete job dir');
+
+  // 3) Apply deletes ONLY idDelExpired and idArchExpired, updates all caches, and resolves ONLY archived stale alert
+  const applied = pruneBridgeRuntimeCache({
+    dataRoots: [dataDir],
+    includeHandoffs: false,
+    includeProbeLogs: false,
+    includeProjectTmp: false,
+    deleteDeletedChatJobDays: 3,
+    deleteArchivedChatJobDays: 14,
+    conversationLifecycle: lifecycle,
+    apply: true,
+    nowMs
+  });
+  assert.equal(applied.deleted_chat_job_dirs, 1);
+  assert.equal(applied.archived_chat_job_dirs, 1);
+  assert.equal(applied.pruned_index_entries, 2);
+  assert.equal(applied.pruned_settled_cache_entries, 2);
+  assert.equal(applied.resolved_alert_groups, 1);
+
+  for (const kept of [idActiveOld, idRunningDel, idDelRecent, idArchRecent, idAliveChild]) {
+    assert.equal(fs.existsSync(path.dirname(f.broker.jobPath(kept))), true, `${kept} must be protected`);
+  }
+  for (const gone of [idDelExpired, idArchExpired]) {
+    assert.equal(fs.existsSync(path.dirname(f.broker.jobPath(gone))), false, `${gone} must be deleted`);
+  }
+  const idxAfter = read(path.join(dataDir, 'jobs-index.json'));
+  const settledAfter = read(path.join(dataDir, 'settled-watch-cache.json'));
+  const alertsAfter = read(path.join(dataDir, 'notification-alerts.json'));
+  assert.equal(idxAfter.jobs[idDelExpired], undefined);
+  assert.equal(idxAfter.jobs[idArchExpired], undefined);
+  assert.ok(idxAfter.jobs[idActiveOld]);
+  assert.equal(settledAfter.entries[idDelExpired], undefined);
+  assert.equal(settledAfter.entries[idArchExpired], undefined);
+  assert.equal(alertsAfter.groups[`${archivedChat}:notification_delivery`].state, 'resolved');
+  assert.equal(alertsAfter.groups[`${archivedChat}:notification_delivery`].resolved_reason, 'jobs_pruned');
+  assert.equal(alertsAfter.groups[`${activeChat}:notification_delivery`].state, 'open');
+
+  // 4) fetchConversationLifecycleSnapshot fails closed on HTTP error, empty list, schema drift, and pagination cycle
+  const errSnap = await fetchConversationLifecycleSnapshot({
+    lsAddress: '127.0.0.1:9999',
+    csrfToken: 'tok',
+    fetchImpl: async () => ({ ok: false, status: 500 })
+  });
+  assert.equal(errSnap.available, false);
+  const emptySnap = await fetchConversationLifecycleSnapshot({
+    lsAddress: '127.0.0.1:9999',
+    csrfToken: 'tok',
+    fetchImpl: async () => ({ ok: true, async json() { return { conversations: [] }; } })
+  });
+  assert.equal(emptySnap.available, false);
+  assert.equal(emptySnap.reason, 'empty_conversation_list');
+  const driftSnap = await fetchConversationLifecycleSnapshot({
+    lsAddress: '127.0.0.1:9999',
+    csrfToken: 'tok',
+    fetchImpl: async () => ({ ok: true, async json() { return { conversations: [{ unknownKey: 'x' }] }; } })
+  });
+  assert.equal(driftSnap.available, false);
+  let cycleCalls = 0;
+  const cycleSnap = await fetchConversationLifecycleSnapshot({
+    lsAddress: '127.0.0.1:9999',
+    csrfToken: 'tok',
+    fetchImpl: async () => {
+      cycleCalls += 1;
+      const nextPageToken = cycleCalls === 1 ? 'p1' : (cycleCalls === 2 ? 'p2' : 'p1');
+      return { ok: true, async json() { return { conversations: [{ id: activeChat }], nextPageToken }; } };
+    }
+  });
+  assert.equal(cycleSnap.available, false);
+  assert.equal(cycleSnap.reason, 'active_pagination_loop');
+  const okSnap = await fetchConversationLifecycleSnapshot({
+    lsAddress: '127.0.0.1:9999',
+    csrfToken: 'tok',
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      return {
+        ok: true,
+        async json() {
+          return body.includeArchived
+            ? { conversations: [{ id: activeChat }, { id: archivedChat }] }
+            : { conversations: [{ id: activeChat }] };
+        }
+      };
+    }
+  });
+  assert.equal(okSnap.available, true);
+  assert.deepEqual(okSnap.activeIds, [activeChat]);
+  assert.deepEqual(okSnap.archivedIds, [archivedChat]);
+
+  // 5) readLocalConversationLifecycleSnapshot reads conversations/*.db + annotations/*.pbtxt conservatively and fails closed when missing/empty
+  const { readLocalConversationLifecycleSnapshot } = require('../src/handoff.cjs');
+  const fakeAppData = path.join(f.root, 'fake-antigravity');
+  assert.equal(readLocalConversationLifecycleSnapshot({ appDataDir: fakeAppData }).available, false);
+  fs.mkdirSync(path.join(fakeAppData, 'conversations'), { recursive: true });
+  fs.mkdirSync(path.join(fakeAppData, 'annotations'), { recursive: true });
+  assert.equal(readLocalConversationLifecycleSnapshot({ appDataDir: fakeAppData }).reason, 'empty_local_conversations');
+  fs.writeFileSync(path.join(fakeAppData, 'conversations', `${activeChat}.db`), 'db');
+  fs.writeFileSync(path.join(fakeAppData, 'conversations', `${archivedChat}.db`), 'db');
+  fs.writeFileSync(path.join(fakeAppData, 'annotations', `${archivedChat}.pbtxt`), 'title:"old" archived:true\n', 'utf8');
+  fs.writeFileSync(path.join(fakeAppData, 'annotations', `${deletedChat}.pbtxt`), 'title:"gone" archived:true\n', 'utf8');
+  const localSnap = readLocalConversationLifecycleSnapshot({ appDataDir: fakeAppData });
+  assert.equal(localSnap.available, true);
+  assert.equal(localSnap.source, 'local_antigravity_store');
+  assert.deepEqual(localSnap.activeIds, [activeChat]);
+  assert.deepEqual(localSnap.archivedIds, [archivedChat]);
+});
