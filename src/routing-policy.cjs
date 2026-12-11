@@ -4361,6 +4361,31 @@ function pruneBridgeRuntimeCache(options = {}) {
   };
 }
 
+function isScheduledBridgeMaintenanceDue({ dataRoots = [], policy = null, policyPath = null, nowMs = Date.now() } = {}) {
+  const effectivePolicy = policy || (policyPath ? loadRoutingPolicy(policyPath) : defaultPolicy());
+  const mt = { ...DEFAULT_MAINTENANCE, ...(effectivePolicy?.maintenance || {}) };
+  if (mt.auto_prune_enabled === false) {
+    return { due: false, reason: 'disabled', state_file: null };
+  }
+  const rawInterval = Number(mt.auto_prune_interval_hours);
+  const intervalHours = Number.isFinite(rawInterval) && rawInterval >= 1
+    ? rawInterval
+    : DEFAULT_MAINTENANCE.auto_prune_interval_hours;
+  const stateFile = policyPath
+    ? path.join(path.dirname(path.resolve(policyPath)), 'auto-prune-state.json')
+    : (dataRoots[0] ? path.join(path.resolve(dataRoots[0]), 'auto-prune-state.json') : null);
+  if (stateFile && fs.existsSync(stateFile)) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      const lastMs = Date.parse(prev?.last_run_at || '');
+      if (Number.isFinite(lastMs) && nowMs >= lastMs && (nowMs - lastMs) < intervalHours * 3600 * 1000) {
+        return { due: false, reason: 'throttled', last_run_at: prev.last_run_at, state_file: stateFile };
+      }
+    } catch {}
+  }
+  return { due: true, reason: 'due', state_file: stateFile };
+}
+
 function runScheduledBridgeMaintenanceIfDue({ dataRoots = [], policy = null, policyPath = null, nowMs = Date.now(), apply = true } = {}) {
   const effectivePolicy = policy || (policyPath ? loadRoutingPolicy(policyPath) : defaultPolicy());
   const mt = { ...DEFAULT_MAINTENANCE, ...(effectivePolicy?.maintenance || {}) };
@@ -4453,6 +4478,7 @@ module.exports = {
   rotateAgyProbeLogs,
   pruneProjectTmpRoots,
   pruneBridgeRuntimeCache,
+  isScheduledBridgeMaintenanceDue,
   runScheduledBridgeMaintenanceIfDue,
   takeQuotaRefreshClaim,
   loadRoutingPolicy,

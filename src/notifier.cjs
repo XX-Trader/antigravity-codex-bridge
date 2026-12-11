@@ -126,6 +126,7 @@ function recordedReceipt(directory, event, cache = null) {
 function createJobIndex(broker) {
   const entries = new Map();
   let lastScanMs = 0;
+  let hydratedFromSnapshot = false;
   const loadOne = id => {
     try {
       const next = read(broker.jobPath(id));
@@ -135,14 +136,71 @@ function createJobIndex(broker) {
         created_at: next.created_at || '',
         refusal_job_id: next.plan_decision?.refusal_job_id || null,
         resume_blocked_ids: next.execution_followup?.intent === 'resume_after_resolution' && Array.isArray(next.execution_followup.blocked_job_ids)
-          ? next.execution_followup.blocked_job_ids : null
+          ? next.execution_followup.blocked_job_ids : null,
+        detailed: true
       });
     } catch { entries.delete(id); }
+  };
+  const hydrateFromBrokerIndex = () => {
+    if (hydratedFromSnapshot) return;
+    hydratedFromSnapshot = true;
+    const indexFile = broker?.indexFile;
+    if (!indexFile || !fs.existsSync(indexFile)) return;
+    try {
+      const snap = read(indexFile);
+      const jobsObj = snap?.jobs && typeof snap.jobs === 'object' ? snap.jobs : null;
+      if (!jobsObj) return;
+      for (const [id, item] of Object.entries(jobsObj)) {
+        if (!/^[a-f0-9]{24}$/.test(id) || entries.has(id) || !item || typeof item !== 'object') continue;
+        entries.set(id, {
+          topic_id: item.topic_id || null,
+          conversation_id: item.conversation_id || null,
+          created_at: item.created_at || '',
+          refusal_job_id: null,
+          resume_blocked_ids: null,
+          detailed: false
+        });
+      }
+      const replayWal = walFile => {
+        if (!walFile || !fs.existsSync(walFile)) return;
+        for (const line of fs.readFileSync(walFile, 'utf8').split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          try {
+            const rec = JSON.parse(line);
+            const id = rec?.job_id || rec?.id;
+            if (!id || !/^[a-f0-9]{24}$/.test(id)) continue;
+            if (rec.op === 'delete') { entries.delete(id); continue; }
+            const item = rec.entry || rec;
+            if (item && typeof item === 'object') {
+              const cur = entries.get(id);
+              if (!cur || !cur.detailed) {
+                entries.set(id, {
+                  topic_id: item.topic_id || null,
+                  conversation_id: item.conversation_id || null,
+                  created_at: item.created_at || '',
+                  refusal_job_id: null,
+                  resume_blocked_ids: null,
+                  detailed: false
+                });
+              }
+            }
+          } catch {}
+        }
+      };
+      replayWal(broker?.indexCompactingWalFile);
+      replayWal(broker?.indexWalFile);
+    } catch {}
+  };
+  const ensureDetailed = id => {
+    const cur = entries.get(id);
+    if (!cur || !cur.detailed) loadOne(id);
+    return entries.get(id) || null;
   };
   const sync = (force = false) => {
     const now = Date.now();
     if (!force && lastScanMs && now - lastScanMs < 1500) return entries;
     lastScanMs = now;
+    hydrateFromBrokerIndex();
     let names;
     try { names = fs.readdirSync(broker.jobs).filter(n => /^[a-f0-9]{24}$/.test(n)); } catch { return entries; }
     const present = new Set(names);
@@ -151,7 +209,7 @@ function createJobIndex(broker) {
     return entries;
   };
   const invalidate = id => { if (id) entries.delete(id); lastScanMs = 0; };
-  return { entries, sync, invalidate, loadOne };
+  return { entries, sync, invalidate, loadOne, ensureDetailed };
 }
 const checks = new Set(['notification_check', 'parallel_check', 'subagent_check']);
 const important = new Set(['terminal', 'execution_alert', 'notification_alert', 'monitoring_alert']);
@@ -313,8 +371,12 @@ async function deliver(broker, id, send, options = {}) {
   let newer = false, decisionRecorded = false, executionResolved = false;
   if (options.jobIndex) {
     const index = options.jobIndex.sync();
-    for (const [otherId, meta] of index) {
-      if (meta.topic_id !== job.topic_id) continue;
+    const needDecisionDetail = Boolean(job.handoff?.requires_user_decision || job.execution_block);
+    for (const [otherId, rawMeta] of index) {
+      if (rawMeta.topic_id !== job.topic_id) continue;
+      const meta = (needDecisionDetail && rawMeta.detailed === false && typeof options.jobIndex.ensureDetailed === 'function')
+        ? (options.jobIndex.ensureDetailed(otherId) || rawMeta)
+        : rawMeta;
       if (!newer && otherId !== id && meta.conversation_id === job.conversation_id && meta.created_at > job.created_at) newer = true;
       if (job.handoff?.requires_user_decision && !decisionRecorded && meta.refusal_job_id === id) decisionRecorded = true;
       if (job.execution_block && !executionResolved && meta.resume_blocked_ids?.includes(id)) executionResolved = true;
@@ -430,8 +492,50 @@ function auditNotifications(broker, ids, options = {}) {
   if (changed) save(file, ledger);
   return ledger;
 }
+function isJobSettledForWatch(broker, id) {
+  let job;
+  try { job = broker.get(id); } catch { return false; }
+  // Non-terminal jobs (queued/running/waiting_capacity/waiting_background) are NEVER retired regardless of elapsed duration (>24h/72h+).
+  if (!job || !terminal.has(job.status)) return false;
+  const jobPath = broker.jobPath(id);
+  const dir = path.dirname(jobPath);
+  const rows = notificationEvents(jobPath);
+  if (job.status === 'orphaned' && job.conversation_id && !rows.some(e => e.kind === 'execution_alert')) {
+    return false;
+  }
+  if (job.notification_schema === 2) {
+    if (rows.length === 0) {
+      return fs.existsSync(path.join(dir, 'notice.json')) || !job.conversation_id;
+    }
+    if (!rows.some(e => e.kind === 'terminal') && job.status !== 'orphaned') return false;
+    return rows.every(e => {
+      const f = e.file.replace(/\.json$/, '.delivery.json');
+      if (!fs.existsSync(f)) return false;
+      try { return SETTLED_DELIVERY_STATES.has(read(f).state); } catch { return false; }
+    });
+  }
+  if (rows.length === 0) {
+    const noticeFile = path.join(dir, 'notice.json');
+    if (!fs.existsSync(noticeFile)) return true;
+    const legacyDelivery = path.join(dir, 'delivery.json');
+    if (!fs.existsSync(legacyDelivery)) return false;
+    try { return SETTLED_DELIVERY_STATES.has(read(legacyDelivery).state); } catch { return false; }
+  }
+  if (rows.some(e => ['recovered', 'progress'].includes(e.kind)) && !rows.some(e => e.kind === 'terminal')) {
+    return false;
+  }
+  return rows.every(e => {
+    const f = e.file.replace(/\.json$/, '.delivery.json');
+    if (!fs.existsSync(f)) return false;
+    try { return SETTLED_DELIVERY_STATES.has(read(f).state); } catch { return false; }
+  });
+}
+
 function watch(broker, send, options = {}) {
-  const pendingByRecipient = new Map(), recipientByJob = new Map(), timers = new Map(), offsets = new Map(), known = new Set(), tracked = new Set(), schema2Jobs = new Set(), orphanedPublished = new Set(); let draining = false, drainScheduled = false, reconcileTimer = null, closed = false, interval, watcher;
+  const pendingByRecipient = new Map(), recipientByJob = new Map(), timers = new Map(), offsets = new Map(), known = new Set(), tracked = new Set(), schema2Jobs = new Set(), orphanedPublished = new Set();
+  const bootstrapQueue = [];
+  let draining = false, drainScheduled = false, bootstrapTimer = null, reconcileTimer = null, closed = false, interval, watcher;
+  const bootstrapBatchSize = Math.max(1, Number(options.bootstrapBatchSize) || 12);
   const jobIndex = createJobIndex(broker);
   const deliverOptions = { ...options, jobIndex };
   // Delivery slots bound native API calls, not execution jobs. Serialize one
@@ -439,7 +543,7 @@ function watch(broker, send, options = {}) {
   const inFlight = new Set(), deliveryConcurrency = 4;
   const healthFile = path.join(path.dirname(broker.jobs), 'notification-health.json');
   const health = { pid: process.pid, generation: options.generation || null, interval_ms: options.reconcileMs ?? 15000, last_delivery_at: null, watch_error: null };
-  const heartbeat = () => { if (fs.existsSync(path.dirname(healthFile))) save(healthFile, { ...health, checked_at: new Date().toISOString(), tracked_jobs: tracked.size, closed }); };
+  const heartbeat = () => { if (fs.existsSync(path.dirname(healthFile))) save(healthFile, { ...health, checked_at: new Date().toISOString(), tracked_jobs: tracked.size, pending_bootstrap: bootstrapQueue.length, closed }); };
   const recipientOf = id => {
     if (recipientByJob.has(id)) return recipientByJob.get(id);
     const meta = jobIndex.entries.get(id);
@@ -461,6 +565,31 @@ function watch(broker, send, options = {}) {
     if (closed || drainScheduled) return;
     drainScheduled = true;
     setImmediate(() => { drainScheduled = false; drain(); });
+  };
+  const inspectAndTrack = id => {
+    if (closed) return;
+    if (isJobSettledForWatch(broker, id)) {
+      tracked.delete(id);
+      return;
+    }
+    tracked.add(id);
+    enqueue(id);
+  };
+  const scheduleBootstrap = () => {
+    if (closed || bootstrapTimer || bootstrapQueue.length === 0) return;
+    bootstrapTimer = setImmediate(() => {
+      bootstrapTimer = null;
+      if (closed) return;
+      if (options.owns && !options.owns()) { close(); return; }
+      const batch = bootstrapQueue.splice(0, bootstrapBatchSize);
+      for (const id of batch) {
+        if (closed) return;
+        inspectAndTrack(id);
+      }
+      if (tracked.size > 0) void drain();
+      if (bootstrapQueue.length > 0) scheduleBootstrap();
+      else heartbeat();
+    });
   };
   const schedule = (id, delay = 300, urgent = false) => {
     if (closed) return;
@@ -510,7 +639,7 @@ function watch(broker, send, options = {}) {
       if (job.notification_schema === 2) schema2Jobs.add(id);
       // Worker status is saved before its terminal outbox event. Do not retire
       // that job in the gap, or a lost final callback will bypass reconciliation.
-      const finalizedNotice = job.notification_schema === 2 && rows.length === 0 && fs.existsSync(path.join(path.dirname(broker.jobPath(id)), 'notice.json'));
+      const finalizedNotice = job.notification_schema === 2 && rows.length === 0 && (fs.existsSync(path.join(path.dirname(broker.jobPath(id)), 'notice.json')) || !job.conversation_id);
       const settled = terminal.has(job.status) && (finalizedNotice || (job.notification_schema !== 2 && rows.length === 0) || rows.some(e => e.kind === 'terminal')) && rows.every(e => {
         const f = e.file.replace(/\.json$/, '.delivery.json'); return fs.existsSync(f) && SETTLED_DELIVERY_STATES.has(read(f).state);
       });
@@ -545,8 +674,20 @@ function watch(broker, send, options = {}) {
     try {
       if (!watcher) attachWatch();
       // Read directory names for discovery, not every historical receipt every fifteen seconds.
-      for (const id of fs.readdirSync(broker.jobs)) if (/^[a-f0-9]{24}$/.test(id) && !known.has(id)) { known.add(id); tracked.add(id); }
-      const ids = new Set(tracked);
+      for (const id of fs.readdirSync(broker.jobs)) {
+        if (/^[a-f0-9]{24}$/.test(id) && !known.has(id)) {
+          known.add(id);
+          if (!isJobSettledForWatch(broker, id)) tracked.add(id);
+        }
+      }
+      const ids = new Set();
+      for (const id of Array.from(tracked)) {
+        if (isJobSettledForWatch(broker, id)) {
+          tracked.delete(id);
+        } else {
+          ids.add(id);
+        }
+      }
       const alertFile = path.join(path.dirname(broker.jobs), 'notification-alerts.json');
       if (fs.existsSync(alertFile)) for (const g of Object.values(read(alertFile).groups)) if (g.state === 'open') for (const id of g.jobs) ids.add(id);
       const ledger = auditNotifications(broker, ids, options);
@@ -590,8 +731,28 @@ function watch(broker, send, options = {}) {
   };
   attachWatch();
   // Subscribe before recovery scan, so completion during startup cannot be missed.
-  for (const name of fs.readdirSync(broker.jobs)) if (/^[a-f0-9]{24}$/.test(name)) { known.add(name); tracked.add(name); enqueue(name); }
-  const close = () => { if (closed) return; closed = true; watcher?.close(); watcher = null; clearInterval(interval); if (reconcileTimer) { clearTimeout(reconcileTimer); reconcileTimer = null; } for (const timer of timers.values()) clearTimeout(timer); timers.clear(); heartbeat(); };
+  // For large job directories (>32 historical dirs), inspect in async chunks so heartbeat & live fs.watch stay responsive.
+  const initialNames = fs.readdirSync(broker.jobs).filter(name => /^[a-f0-9]{24}$/.test(name));
+  for (const name of initialNames) known.add(name);
+  if (initialNames.length <= 32) {
+    for (const name of initialNames) inspectAndTrack(name);
+  } else {
+    for (const name of initialNames) bootstrapQueue.push(name);
+    scheduleBootstrap();
+  }
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    watcher?.close();
+    watcher = null;
+    clearInterval(interval);
+    if (bootstrapTimer) { clearImmediate(bootstrapTimer); bootstrapTimer = null; }
+    bootstrapQueue.length = 0;
+    if (reconcileTimer) { clearTimeout(reconcileTimer); reconcileTimer = null; }
+    for (const timer of timers.values()) clearTimeout(timer);
+    timers.clear();
+    heartbeat();
+  };
   interval = setInterval(reconcile, health.interval_ms);
   heartbeat(); void drain(); return { close, reconcile };
 }
@@ -679,15 +840,64 @@ function notifyAgyQuotaUsageIfNeeded(broker, report, options = {}) {
   return true;
 }
 
+function runScheduledMaintenanceInChild(payload, options = {}) {
+  const timeoutMs = Math.max(10000, Number(options.maintenanceTimeoutMs) || 15 * 60 * 1000);
+  return new Promise(resolve => {
+    let settled = false;
+    let stderr = '';
+    let child;
+    try {
+      child = spawn(process.execPath, [__filename, '--run-scheduled-maintenance'], {
+        windowsHide: true,
+        stdio: ['pipe', 'ignore', 'pipe'],
+        env: { ...process.env }
+      });
+    } catch (err) {
+      resolve({ ok: false, error: err?.message || String(err) });
+      return;
+    }
+    if (typeof options.onChild === 'function') options.onChild(child);
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (typeof options.onChild === 'function') options.onChild(null);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      finish({ ok: false, error: `scheduled maintenance timed out after ${timeoutMs}ms` });
+    }, timeoutMs);
+    timer.unref?.();
+    child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-2000); });
+    child.stdin.on('error', () => {});
+    child.once('error', err => finish({ ok: false, error: err?.message || String(err) }));
+    child.once('close', code => {
+      if (code === 0) finish({ ok: true });
+      else finish({ ok: false, error: stderr.trim() || `scheduled maintenance exited with code ${code}` });
+    });
+    try {
+      child.stdin.end(JSON.stringify(payload));
+    } catch (err) {
+      try { child.kill(); } catch {}
+      finish({ ok: false, error: err?.message || String(err) });
+    }
+  });
+}
+
 function startQuotaSyncLoop(broker, options = {}) {
   const intervalMs = options.intervalMs ?? 120000;
   const initialDelayMs = options.initialDelayMs ?? 1500;
-  let closed = false, running = false, initTimer = null, timer = null;
+  const failureBackoffMs = Math.max(60000, Number(options.maintenanceFailureBackoffMs) || 15 * 60 * 1000);
+  const getNowMs = () => (typeof options.now === 'function' ? options.now() : (options.now ?? options.nowMs ?? Date.now()));
+  const runMaint = typeof options.runMaintenanceImpl === 'function' ? options.runMaintenanceImpl : runScheduledMaintenanceInChild;
+  let closed = false, running = false, initTimer = null, timer = null, maintenanceChild = null, maintenancePromise = null, maintenanceCooldownUntil = 0;
   const close = () => {
     if (closed) return;
     closed = true;
     if (initTimer) clearTimeout(initTimer);
     if (timer) clearInterval(timer);
+    if (maintenanceChild) { try { maintenanceChild.kill(); } catch {} maintenanceChild = null; }
     initTimer = null;
     timer = null;
   };
@@ -695,10 +905,13 @@ function startQuotaSyncLoop(broker, options = {}) {
     if (closed || running) return null;
     if (options.owns && !options.owns()) { close(); return null; }
     running = true;
+    let report = null;
+    let pendingMaint = null;
     try {
-      const report = await broker.quota({ background: true });
-      try { notifyAgyHealthIfNeeded(broker, report, options); } catch {}
-      try { notifyAgyQuotaUsageIfNeeded(broker, report, options); } catch {}
+      report = await broker.quota({ background: true });
+      const alertOpts = { ...options, now: getNowMs() };
+      try { notifyAgyHealthIfNeeded(broker, report, alertOpts); } catch {}
+      try { notifyAgyQuotaUsageIfNeeded(broker, report, alertOpts); } catch {}
       try {
         const { defaultPolicyPath } = require('./routing-policy.cjs');
         const { reconcilePendingHandoffArchives } = require('./handoff.cjs');
@@ -706,35 +919,69 @@ function startQuotaSyncLoop(broker, options = {}) {
         await reconcilePendingHandoffArchives({
           policyPath,
           scope: broker?.settings || null,
-          nowMs: options.nowMs ?? Date.now()
+          nowMs: getNowMs()
         });
       } catch {}
-      if (options.enableAutoPrune === true) {
+      if (options.enableAutoPrune === true && !closed && !maintenancePromise) {
         try {
-          const { defaultPolicyPath, loadRoutingPolicy, runScheduledBridgeMaintenanceIfDue } = require('./routing-policy.cjs');
+          const { defaultPolicyPath, loadRoutingPolicy, isScheduledBridgeMaintenanceDue } = require('./routing-policy.cjs');
           const policyPath = options.policyPath || defaultPolicyPath(broker?.settings || null);
           const policy = options.policy || (policyPath ? loadRoutingPolicy(policyPath) : null);
           const dataRoots = Array.isArray(options.dataRoots) && options.dataRoots.length
             ? options.dataRoots
             : (broker?.settings?.data ? [broker.settings.data] : (broker?.jobs ? [path.dirname(broker.jobs)] : []));
-          runScheduledBridgeMaintenanceIfDue({
-            dataRoots,
-            policy,
-            policyPath,
-            nowMs: options.nowMs ?? Date.now(),
-            apply: true
-          });
+          const nowMs = getNowMs();
+          if (nowMs >= maintenanceCooldownUntil) {
+            const dueCheck = isScheduledBridgeMaintenanceDue({ dataRoots, policy, policyPath, nowMs });
+            if (dueCheck.due && !closed) {
+              // Run heavy multi-project filesystem pruning in an isolated child process without holding the quota-sync `running` lock.
+              maintenancePromise = Promise.resolve()
+                .then(() => (closed
+                  ? { ok: true }
+                  : runMaint(
+                      { dataRoots, policy, policyPath, nowMs, apply: true },
+                      {
+                        maintenanceTimeoutMs: options.maintenanceTimeoutMs,
+                        onChild: c => {
+                          if (closed && c) {
+                            try { c.kill(); } catch {}
+                            maintenanceChild = null;
+                            return;
+                          }
+                          maintenanceChild = c;
+                        }
+                      }
+                    )))
+                .then(res => {
+                  if (!res?.ok && !closed) {
+                    maintenanceCooldownUntil = getNowMs() + failureBackoffMs;
+                    process.stderr.write(`Scheduled bridge maintenance: ${res?.error || 'unknown error'}\n`);
+                  }
+                })
+                .catch(err => {
+                  if (!closed) {
+                    maintenanceCooldownUntil = getNowMs() + failureBackoffMs;
+                    process.stderr.write(`Scheduled bridge maintenance: ${err?.message || err}\n`);
+                  }
+                })
+                .finally(() => {
+                  maintenancePromise = null;
+                });
+              pendingMaint = maintenancePromise;
+            }
+          }
         } catch (pruneErr) {
           process.stderr.write(`Scheduled bridge maintenance: ${pruneErr?.message || pruneErr}\n`);
         }
       }
-      return report;
     } catch (error) {
       process.stderr.write(`Shared quota sync: ${error.message}\n`);
       return null;
     } finally {
       running = false;
     }
+    if (pendingMaint) await pendingMaint;
+    return report;
   };
   initTimer = setTimeout(() => { initTimer = null; void tick(); }, initialDelayMs);
   initTimer.unref?.();
@@ -742,9 +989,29 @@ function startQuotaSyncLoop(broker, options = {}) {
   timer.unref?.();
   return { close, tick };
 }
-module.exports = { originHook, contextHook, postToolHook, stopHook, deliver, watch, startQuotaSyncLoop, notifyAgyHealthIfNeeded, notifyAgyQuotaUsageIfNeeded, nativeSend, agentCall, recordedReceipt, createReceiptCache, createJobIndex, claimHost, eventMessage, notificationPolicy, notificationHeading, auditNotifications };
+module.exports = { originHook, contextHook, postToolHook, stopHook, deliver, watch, startQuotaSyncLoop, notifyAgyHealthIfNeeded, notifyAgyQuotaUsageIfNeeded, nativeSend, agentCall, recordedReceipt, createReceiptCache, createJobIndex, isJobSettledForWatch, claimHost, eventMessage, notificationPolicy, notificationHeading, auditNotifications };
 if (require.main === module) {
-  if (['--origin-hook', '--context-hook', '--post-tool-hook', '--stop-hook'].includes(process.argv[2])) {
+  if (process.argv[2] === '--run-scheduled-maintenance') {
+    let input = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', data => { input += data; });
+    process.stdin.on('end', () => {
+      try {
+        const { runScheduledBridgeMaintenanceIfDue } = require('./routing-policy.cjs');
+        const payload = input.trim() ? JSON.parse(input) : {};
+        runScheduledBridgeMaintenanceIfDue({
+          dataRoots: Array.isArray(payload.dataRoots) ? payload.dataRoots : [],
+          policy: payload.policy || null,
+          policyPath: payload.policyPath || null,
+          nowMs: Number.isFinite(payload.nowMs) ? payload.nowMs : Date.now(),
+          apply: payload.apply !== false
+        });
+      } catch (error) {
+        process.stderr.write(`${error?.message || error}\n`);
+        process.exitCode = 1;
+      }
+    });
+  } else if (['--origin-hook', '--context-hook', '--post-tool-hook', '--stop-hook'].includes(process.argv[2])) {
     const mode = process.argv[2];
     const failOpen = mode !== '--origin-hook';
     let input = '';

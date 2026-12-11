@@ -786,3 +786,151 @@ test('schema-2 finalized job with pruned notifications dir never republishes ter
   assert.equal(await deliver(f.broker, id, async () => { sent++; return { exit_code: 0 }; }), false);
   assert.equal(sent, 0);
 });
+
+test('watch async-bootstraps large settled job dirs without retiring >24h running jobs or blocking heartbeats', async t => {
+  const f = fixture(t, 'running');
+  const nowMs = Date.now();
+  // Keep main job running for 36 hours with live worker_pid -> must NEVER be retired by age
+  save(f.file, {
+    ...f.job,
+    status: 'running',
+    worker_pid: process.pid,
+    created_at: new Date(nowMs - 36 * 3600 * 1000).toISOString()
+  });
+
+  // Seed 42 already-settled completed historical jobs (>32 triggers async chunked bootstrap)
+  for (let i = 0; i < 42; i++) {
+    const sid = i.toString(16).padStart(24, 'c');
+    const sPath = f.broker.jobPath(sid);
+    fs.mkdirSync(path.dirname(sPath), { recursive: true });
+    const sJob = {
+      ...f.job,
+      job_id: sid,
+      topic_id: sid,
+      status: 'completed',
+      created_at: new Date(nowMs - (48 + i) * 3600 * 1000).toISOString(),
+      ended_at: new Date(nowMs - (47 + i) * 3600 * 1000).toISOString()
+    };
+    save(sPath, sJob);
+    const ev = publishNotification(sPath, sJob, 'terminal', 'terminal', 'done');
+    save(ev.file.replace(/\.json$/, '.delivery.json'), { state: 'accepted', event_id: ev.event_id });
+  }
+
+  // Plus 1 completed job with an undelivered terminal event -> must still be discovered & delivered
+  const pendingId = 'd'.repeat(24);
+  const pPath = f.broker.jobPath(pendingId);
+  fs.mkdirSync(path.dirname(pPath), { recursive: true });
+  const pJob = {
+    ...f.job,
+    job_id: pendingId,
+    topic_id: pendingId,
+    status: 'completed',
+    created_at: new Date(nowMs - 30 * 3600 * 1000).toISOString(),
+    ended_at: new Date(nowMs - 1000).toISOString()
+  };
+  save(pPath, pJob);
+  publishNotification(pPath, pJob, 'terminal', 'terminal', 'long-running task finished');
+
+  const deliveredIds = [];
+  const service = watch(f.broker, async (_recipient, message) => {
+    const m = message.match(/\[CODEX_EVENT ([a-f0-9]{24})\]/);
+    if (m) deliveredIds.push(m[1]);
+    return { exit_code: 0 };
+  }, { reconcileMs: 100, bootstrapBatchSize: 8 });
+  t.after(() => service.close());
+
+  const healthFile = path.join(f.root, 'notification-health.json');
+  const deadline = Date.now() + 5000;
+  let health = null;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(healthFile)) {
+      health = read(healthFile);
+      if (health.pending_bootstrap === 0 && deliveredIds.includes(pendingId) && health.tracked_jobs === 1) break;
+    }
+    await new Promise(r => setTimeout(r, 30));
+  }
+  assert.ok(health, 'notification-health.json must be written');
+  assert.equal(health.pending_bootstrap, 0, 'async bootstrap must finish');
+  assert.deepEqual(deliveredIds, [pendingId], 'only the undelivered terminal job must be sent');
+  assert.equal(health.tracked_jobs, 1, '42 settled historical jobs + newly delivered job must retire, leaving ONLY the 36h running job tracked');
+
+  // Verify the 36h running job is still actively watched: completing it now delivers terminal immediately!
+  const doneLong = { ...read(f.file), status: 'completed', ended_at: new Date().toISOString() };
+  save(f.file, doneLong);
+  publishNotification(f.file, doneLong, 'terminal', 'terminal', '36h job completed');
+  const deadline2 = Date.now() + 3000;
+  while (Date.now() < deadline2 && !deliveredIds.includes(id)) {
+    await new Promise(r => setTimeout(r, 30));
+  }
+  assert.ok(deliveredIds.includes(id), '36h long-running job must still deliver its terminal notification');
+
+  // Verify createJobIndex replays compacting WAL -> active WAL with upsert semantics overwriting stale snapshot values
+  const walId = 'e'.repeat(24);
+  const walJobPath = f.broker.jobPath(walId);
+  fs.mkdirSync(path.dirname(walJobPath), { recursive: true });
+  save(walJobPath, { ...f.job, job_id: walId, topic_id: 'topic-latest', conversation_id: chat, created_at: new Date(nowMs).toISOString() });
+  save(f.broker.indexFile, {
+    schema: 1,
+    jobs: {
+      [walId]: { job_id: walId, topic_id: 'topic-stale-snap', conversation_id: chat, created_at: new Date(nowMs - 10000).toISOString() }
+    }
+  });
+  fs.writeFileSync(f.broker.indexCompactingWalFile, JSON.stringify({ job_id: walId, entry: { topic_id: 'topic-compacting', conversation_id: chat, created_at: new Date(nowMs - 5000).toISOString() } }) + '\n', 'utf8');
+  fs.writeFileSync(f.broker.indexWalFile, JSON.stringify({ job_id: walId, entry: { topic_id: 'topic-latest', conversation_id: chat, created_at: new Date(nowMs).toISOString() } }) + '\n', 'utf8');
+  const idx = createJobIndex(f.broker);
+  idx.sync(true);
+  assert.equal(idx.entries.get(walId).topic_id, 'topic-latest', 'WAL upsert must overwrite stale snapshot and compacting WAL entries');
+});
+
+test('startQuotaSyncLoop decouples maintenance from quota lock and applies failure cooldown using consistent injected clock', async t => {
+  const { startQuotaSyncLoop } = require('../src/notifier.cjs');
+  const f = fixture(t);
+  let clock = Date.now();
+  let quotaCalls = 0;
+  let maintCalls = 0;
+  let releaseMaint = null;
+  const fakeBroker = {
+    settings: { project: f.root, data: f.root },
+    jobs: path.join(f.root, 'jobs'),
+    async quota() { quotaCalls += 1; return { engine: 'auto', call: quotaCalls }; }
+  };
+  const policyPath = path.join(f.root, 'routing-policy.json');
+  save(policyPath, { schema: 1, maintenance: { auto_prune_enabled: true, auto_prune_interval_hours: 24 } });
+
+  const loop = startQuotaSyncLoop(fakeBroker, {
+    initialDelayMs: 60000,
+    intervalMs: 120000,
+    policyPath,
+    dataRoots: [f.root],
+    enableAutoPrune: true,
+    maintenanceFailureBackoffMs: 120000,
+    now: () => clock,
+    runMaintenanceImpl: () => {
+      maintCalls += 1;
+      if (maintCalls === 1) {
+        return new Promise(resolve => { releaseMaint = () => resolve({ ok: false, error: 'simulated failure' }); });
+      }
+      return Promise.resolve({ ok: true });
+    }
+  });
+  t.after(() => loop.close());
+
+  // 1) First tick starts slow maintenance; while maintenance is running, a second tick MUST still run broker.quota() without being blocked or spawning a 2nd maintenance!
+  const p1 = loop.tick();
+  await new Promise(r => setImmediate(r));
+  const r2 = await loop.tick();
+  assert.equal(r2.call, 2, 'subsequent quota tick must not be blocked while maintenance child is running');
+  assert.equal(maintCalls, 1, 'must not spawn duplicate maintenance while one is already in flight');
+
+  // 2) First maintenance fails -> enters 120s cooldown on injected clock
+  releaseMaint();
+  await p1;
+  clock += 60000;
+  await loop.tick();
+  assert.equal(maintCalls, 1, 'failed maintenance must stay in cooldown before backoff expires');
+
+  // 3) Once injected clock advances past 120s cooldown, maintenance runs again
+  clock += 60001;
+  await loop.tick();
+  assert.equal(maintCalls, 2, 'maintenance must retry once failure cooldown expires');
+});
