@@ -151,7 +151,7 @@ default_subagent_reasoning_effort = "medium"
 
 #### 不建议 / 禁止消耗 Claude 池的场景
 - 日常文件检索、批量脚本运行、机械修改、常规单测，以及非量化项目或量化项目中的非策略代码（数据下载/回补/清洗、界面/看板、运维工具、数据库同步等）；
-- **无剩余天数或无正向线性额度时禁止使用 Claude 审核**：`pool-run --exec-mode plan` 与自动 Diff 审查门禁要求 Claude 池同时满足未触及 7d 90% / 5h 88% 硬停线、有剩余天数且 `weekly_used_percent < target_used_percent`（`linear_quota_available=true`）；一旦超前线性进度（`linear_remaining_percent = 0`）或额度未标定，系统自动禁用 Claude 审核并改用 Gemini 强模型或 Codex 独立审查。
+- **常规期无剩余天数或无正向线性额度时禁止使用 Claude 审核（≤24h 清仓期放开可用余量）**：常规期（距重置 `> 24h`）`pool-run --exec-mode plan` 与自动 Diff 审查门禁要求 Claude 池同时满足未触及 7d 90% / 5h 88% 硬停线、有剩余天数且 `weekly_used_percent < target_used_percent`（`linear_quota_available=true`）；距周重置 `≤ 24h` 时进入清仓放宽至 95%（留 5% 缓冲），`≤ 6h` 解锁至 100%，清仓期内只要未触及当前保护线及 5h 保护线即可正常消耗剩余可用额度；一旦触及保护线、超前常规期线性进度或额度未标定，系统自动禁用 Claude 审核并改用 Gemini 强模型或 Codex 独立审查。
 
 #### Claude 模型选型与思考强度
 - **`review_model`（关键审核 / 复杂推理）**：`claude-opus-5-5-high`（`high` 思考强度）
@@ -185,8 +185,8 @@ pwsh -NoProfile -File scripts/Mode.ps1 pool-run --pool claude --cwd 'C:/work/my-
     "balanced_upper_margin": 5,
     "agy_priority_used_percent": 92,
     "codex_protect_used_percent": 97,
-    "drain_window_hours": 12,
-    "drain_min_remaining_percent": 10,
+    "drain_window_hours": 24,
+    "drain_min_remaining_percent": 1,
     "ahead_max_concurrent": 3,
     "high_max_concurrent": 2,
     "protect_max_concurrent": 1
@@ -200,8 +200,9 @@ pwsh -NoProfile -File scripts/Mode.ps1 pool-run --pool claude --cwd 'C:/work/my-
     "window_5h_protect_percent": 88,
     "weekly_protect_used_percent": 90,
     "buffer_unlock_window_hours": 6,
-    "drain_window_hours": 12,
-    "drain_min_remaining_percent": 10,
+    "drain_window_hours": 24,
+    "drain_protect_used_percent": 95,
+    "drain_min_remaining_percent": 1,
     "window_5h_tokens": 35000000,
     "window_7d_tokens": 280000000,
     "weekly_resets_at": null
@@ -229,6 +230,8 @@ pwsh -NoProfile -File scripts/Mode.ps1 pool-run --pool claude --cwd 'C:/work/my-
       "match": "claude",
       "weekly_protect_used_percent": 90,
       "buffer_unlock_window_hours": 6,
+      "drain_window_hours": 24,
+      "drain_protect_used_percent": 95,
       "window_5h_caution_percent": 75,
       "window_5h_protect_percent": 88,
       "window_5h_tokens": 8000000,

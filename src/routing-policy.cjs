@@ -232,6 +232,7 @@ function parsePolicy(raw) {
       ['weekly_protect_used_percent', 60, 100],
       ['buffer_unlock_window_hours', 0, 72],
       ['drain_window_hours', 0, 72],
+      ['drain_protect_used_percent', 60, 100],
       ['drain_min_remaining_percent', 1, 80]
     ]) {
       if (typeof raw.agy_pacing[k] === 'number' && Number.isFinite(raw.agy_pacing[k]) && raw.agy_pacing[k] >= min && raw.agy_pacing[k] <= max) {
@@ -305,6 +306,10 @@ function parsePolicy(raw) {
         weekly_protect_used_percent: weeklyProtect,
         buffer_unlock_window_hours: typeof cfg.buffer_unlock_window_hours === 'number' && Number.isFinite(cfg.buffer_unlock_window_hours) && cfg.buffer_unlock_window_hours >= 0 && cfg.buffer_unlock_window_hours <= 72
           ? cfg.buffer_unlock_window_hours : null,
+        drain_window_hours: typeof cfg.drain_window_hours === 'number' && Number.isFinite(cfg.drain_window_hours) && cfg.drain_window_hours >= 0 && cfg.drain_window_hours <= 72
+          ? cfg.drain_window_hours : null,
+        drain_protect_used_percent: typeof cfg.drain_protect_used_percent === 'number' && Number.isFinite(cfg.drain_protect_used_percent) && cfg.drain_protect_used_percent >= 50 && cfg.drain_protect_used_percent <= 100
+          ? cfg.drain_protect_used_percent : null,
         window_5h_caution_percent: caution5h,
         window_5h_protect_percent: Math.max(caution5h, protect5hRaw),
         window_5h_tokens: typeof cfg.window_5h_tokens === 'number' && Number.isFinite(cfg.window_5h_tokens) && cfg.window_5h_tokens > 0 ? Math.floor(cfg.window_5h_tokens) : null,
@@ -819,6 +824,7 @@ function evaluateCodexPacing(rateLimitReply, pacingCfg = DEFAULT_PACING, nowMs =
   const remainingPercent = round2(Math.max(0, 100 - usedPercent));
   const exhausted = hardLimited || usedPercent >= 100;
 
+  let remainingMs = null;
   let hoursUntilReset = null;
   let windowElapsedPercent = 0;
   let elapsedPercent = 0;
@@ -827,7 +833,7 @@ function evaluateCodexPacing(rateLimitReply, pacingCfg = DEFAULT_PACING, nowMs =
   let resetsAtIso = null;
 
   if (windowActive) {
-    const remainingMs = Math.max(0, rawResetMs - nowMs);
+    remainingMs = Math.max(0, rawResetMs - nowMs);
     const elapsedMs = clamp(windowMs - remainingMs, 0, windowMs);
     hoursUntilReset = round2(remainingMs / 3600000);
     windowElapsedPercent = round2((elapsedMs / windowMs) * 100);
@@ -844,9 +850,20 @@ function evaluateCodexPacing(rateLimitReply, pacingCfg = DEFAULT_PACING, nowMs =
     pacingDelta = null;
   }
 
+  const drainWindowHours = cfg.drain_window_hours ?? DEFAULT_PACING.drain_window_hours;
+  const drainWindowActive = Boolean(
+    windowActive
+    && drainWindowHours > 0
+    && remainingMs !== null
+    && remainingMs > 0
+    && remainingMs <= drainWindowHours * 3600000
+  );
+  // Within the final drain_window_hours (default 24h), unlock Codex all the way to 100% so expiring quota is not wasted behind the 97% guard.
+  const effectiveProtect = drainWindowActive ? 100 : cfg.codex_protect_used_percent;
+
   let band;
-  if (hardLimited || usedPercent >= cfg.codex_protect_used_percent) band = 'codex_protected';
-  else if (windowActive && hoursUntilReset > 0 && hoursUntilReset <= cfg.drain_window_hours && remainingPercent >= cfg.drain_min_remaining_percent) band = 'codex_drain';
+  if (hardLimited || usedPercent >= effectiveProtect) band = 'codex_protected';
+  else if (drainWindowActive && remainingPercent >= cfg.drain_min_remaining_percent) band = 'codex_drain';
   else if (usedPercent >= cfg.agy_priority_used_percent || (pacingDelta !== null && pacingDelta > cfg.balanced_upper_margin)) band = 'agy_priority';
   else if (pacingDelta === null || pacingDelta > cfg.codex_priority_margin) band = windowActive || usedPercent > 0 ? 'balanced' : 'codex_priority';
   else band = 'codex_priority';
@@ -879,6 +896,9 @@ function evaluateCodexPacing(rateLimitReply, pacingCfg = DEFAULT_PACING, nowMs =
     pacing_delta: pacingDelta,
     resets_at: resetsAtIso,
     hours_until_reset: hoursUntilReset,
+    drain_window_hours: drainWindowHours,
+    drain_window_active: drainWindowActive,
+    effective_protect_used_percent: effectiveProtect,
     band,
     credits: limits.credits ? {
       has_credits: Boolean(limits.credits.hasCredits),
@@ -1055,12 +1075,20 @@ function evaluateAgyPacing({ agyUsage, agyExternal, agyHealth, projectPolicy, co
 
   let window7d;
   const unlockHours = cfg.buffer_unlock_window_hours ?? DEFAULT_AGY_PACING.buffer_unlock_window_hours;
+  const drainHours = cfg.drain_window_hours ?? DEFAULT_AGY_PACING.drain_window_hours;
+  const drainProtectRaw = cfg.drain_protect_used_percent ?? DEFAULT_AGY_PACING.drain_protect_used_percent;
   if (weeklyUsed !== null && Number.isFinite(weeklyResetsAtMs)) {
     const remainingMs = Math.max(0, weeklyResetsAtMs - nowMs);
     const hoursUntilReset = round2(remainingMs / 3600000);
-    const bufferUnlocked = unlockHours > 0 && hoursUntilReset > 0 && hoursUntilReset <= unlockHours && cfg.weekly_protect_used_percent < 100;
-    const effectiveTarget = bufferUnlocked ? 100 : cfg.target_utilization;
-    const effectiveProtect = bufferUnlocked ? 100 : cfg.weekly_protect_used_percent;
+    const bufferUnlocked = unlockHours > 0 && remainingMs > 0 && remainingMs <= unlockHours * 3600000 && cfg.weekly_protect_used_percent < 100;
+    const drainWindowActive = !bufferUnlocked && drainHours > 0 && remainingMs > 0 && remainingMs <= drainHours * 3600000;
+    const effectiveProtect = bufferUnlocked
+      ? 100
+      : (drainWindowActive ? Math.max(cfg.weekly_protect_used_percent, drainProtectRaw) : cfg.weekly_protect_used_percent);
+    const effectiveTarget = bufferUnlocked
+      ? 100
+      : (drainWindowActive ? Math.max(cfg.target_utilization, effectiveProtect) : cfg.target_utilization);
+    const drainStage = bufferUnlocked ? 'full_100' : (drainWindowActive ? 'soft_drain' : 'none');
     const elapsedRatio = clamp(1 - remainingMs / window7dMs, 0, 1);
     const elapsedPercent = round2(elapsedRatio * 100);
     const targetUsedPercent = round2(elapsedRatio * effectiveTarget);
@@ -1071,8 +1099,8 @@ function evaluateAgyPacing({ agyUsage, agyExternal, agyHealth, projectPolicy, co
 
     let band;
     if (weeklyUsed >= effectiveProtect) band = 'agy_protected';
-    else if (bufferUnlocked && usableRemainingPercent >= 1) band = 'agy_drain';
-    else if (hoursUntilReset > 0 && hoursUntilReset <= cfg.drain_window_hours && usableRemainingPercent >= cfg.drain_min_remaining_percent) band = 'agy_drain';
+    else if (bufferUnlocked && usableRemainingPercent >= Math.min(1, cfg.drain_min_remaining_percent)) band = 'agy_drain';
+    else if (drainWindowActive && usableRemainingPercent >= cfg.drain_min_remaining_percent) band = 'agy_drain';
     else if (pacingDelta <= -3) band = 'agy_priority';
     else if (pacingDelta <= 5) band = 'balanced';
     else band = 'codex_priority';
@@ -1088,6 +1116,10 @@ function evaluateAgyPacing({ agyUsage, agyExternal, agyHealth, projectPolicy, co
       configured_protect_used_percent: cfg.weekly_protect_used_percent,
       buffer_unlock_window_hours: unlockHours,
       buffer_unlocked: bufferUnlocked,
+      drain_window_hours: drainHours,
+      drain_window_active: drainWindowActive,
+      drain_protect_used_percent: drainProtectRaw,
+      drain_stage: drainStage,
       buffer_percent: bufferPercent,
       used_percent: weeklyUsed,
       remaining_percent: remainingPercent,
@@ -1124,6 +1156,10 @@ function evaluateAgyPacing({ agyUsage, agyExternal, agyHealth, projectPolicy, co
       configured_protect_used_percent: cfg.weekly_protect_used_percent,
       buffer_unlock_window_hours: unlockHours,
       buffer_unlocked: false,
+      drain_window_hours: drainHours,
+      drain_window_active: false,
+      drain_protect_used_percent: drainProtectRaw,
+      drain_stage: 'none',
       buffer_percent: bufferPercent,
       used_percent: weeklyUsed,
       remaining_percent: remainingPercent,
@@ -1147,10 +1183,14 @@ function evaluateAgyPacing({ agyUsage, agyExternal, agyHealth, projectPolicy, co
       protect_used_percent: cfg.weekly_protect_used_percent,
       buffer_unlock_window_hours: unlockHours,
       buffer_unlocked: false,
+      drain_window_hours: drainHours,
+      drain_window_active: false,
+      drain_protect_used_percent: drainProtectRaw,
+      drain_stage: 'none',
       buffer_percent: round2(Math.max(0, 100 - cfg.weekly_protect_used_percent)),
       tokens_7d: agyUsage?.available ? (agyUsage.window_7d?.total_tokens ?? null) : null,
       budget_tokens_7d: cfg.window_7d_tokens,
-      note: `AGY 默认只用 ${cfg.target_utilization}% 额度、预留 ${round2(Math.max(0, 100 - cfg.weekly_protect_used_percent))}% 应急缓冲（距周重置≤${unlockHours}h 自动解锁）；安装官方 agy CLI 或配置预算后启用精确 7 天竞比。`
+      note: `AGY 默认只用 ${cfg.target_utilization}% 额度、预留 ${round2(Math.max(0, 100 - cfg.weekly_protect_used_percent))}% 应急缓冲（距周重置≤${drainHours}h 放宽至 ${drainProtectRaw}% 全面清仓，≤${unlockHours}h 解锁 100%）；安装官方 agy CLI 或配置预算后启用精确 7 天竞比。`
     };
   }
 
@@ -1226,10 +1266,16 @@ function evaluateAgyModelPools({ agyUsage, agyExternal, projectPolicy, codexPaci
 
     const windowActive = Number.isFinite(weeklyResetsAtMs);
     const unlockHours = cfg.buffer_unlock_window_hours ?? projectPolicy?.agy_pacing?.buffer_unlock_window_hours ?? DEFAULT_AGY_PACING.buffer_unlock_window_hours;
+    const drainHours = cfg.drain_window_hours ?? projectPolicy?.agy_pacing?.drain_window_hours ?? DEFAULT_AGY_PACING.drain_window_hours;
+    const drainProtectRaw = cfg.drain_protect_used_percent ?? projectPolicy?.agy_pacing?.drain_protect_used_percent ?? DEFAULT_AGY_PACING.drain_protect_used_percent;
     const rawRemainingMs = windowActive ? Math.max(0, weeklyResetsAtMs - nowMs) : null;
     const hoursUntilReset = windowActive ? round2(rawRemainingMs / 3600000) : null;
     const bufferUnlocked = windowActive && unlockHours > 0 && rawRemainingMs > 0 && rawRemainingMs <= unlockHours * 3600000 && cfg.weekly_protect_used_percent < 100;
-    const effectiveProtect = bufferUnlocked ? 100 : cfg.weekly_protect_used_percent;
+    const drainWindowActive = windowActive && !bufferUnlocked && drainHours > 0 && rawRemainingMs > 0 && rawRemainingMs <= drainHours * 3600000;
+    const effectiveProtect = bufferUnlocked
+      ? 100
+      : (drainWindowActive ? Math.max(cfg.weekly_protect_used_percent, drainProtectRaw) : cfg.weekly_protect_used_percent);
+    const drainStage = bufferUnlocked ? 'full_100' : (drainWindowActive ? 'soft_drain' : 'none');
 
     let elapsedPercent = null, targetUsedPercent = null, pacingDelta = null, band = 'uncalibrated';
     if (used7d !== null && windowActive) {
@@ -1239,6 +1285,7 @@ function evaluateAgyModelPools({ agyUsage, agyExternal, projectPolicy, codexPaci
       pacingDelta = round2(used7d - targetUsedPercent);
       if (used7d >= effectiveProtect) band = 'hard_stop';
       else if (bufferUnlocked) band = 'buffer_unlocked_drain';
+      else if (drainWindowActive) band = 'drain_window';
       else if (pacingDelta > 5) band = 'ahead_of_pace';
       else if (pacingDelta >= -3) band = 'on_pace';
       else band = 'below_pace';
@@ -1291,6 +1338,12 @@ function evaluateAgyModelPools({ agyUsage, agyExternal, projectPolicy, codexPaci
         linearRemainingPercent = 0;
         linearQuotaAvailable = false;
         linearQuotaReason = 'pool_no_remaining_days';
+      } else if (bufferUnlocked || drainWindowActive) {
+        // Within the final 24h drain window (95% cap) or final 6h full unlock (100% cap),
+        // allow consuming all remaining usable quota instead of blocking on linear target math.
+        linearRemainingPercent = usableRemaining;
+        linearQuotaAvailable = linearRemainingPercent > 0;
+        linearQuotaReason = linearQuotaAvailable ? null : 'pool_usable_quota_exhausted';
       } else if (used7d === 0 && targetUsedPercent === 0) {
         // Freshly activated 0% window (elapsed === 0): consistent with untouched 0% bucket, grant 1-day linear quota.
         linearRemainingPercent = round2(Math.min(usableRemaining, dailyLinearCap));
@@ -1320,6 +1373,10 @@ function evaluateAgyModelPools({ agyUsage, agyExternal, projectPolicy, codexPaci
       configured_protect_used_percent: cfg.weekly_protect_used_percent,
       buffer_unlock_window_hours: unlockHours,
       buffer_unlocked: bufferUnlocked,
+      drain_window_hours: drainHours,
+      drain_window_active: drainWindowActive,
+      drain_protect_used_percent: drainProtectRaw,
+      drain_stage: drainStage,
       hours_until_reset: hoursUntilReset,
       remaining_days: remainingDays,
       buffer_percent: round2(Math.max(0, 100 - effectiveProtect)),
@@ -2667,6 +2724,37 @@ function codexIsExhausted(p) {
   return p.hard_limited === true || (typeof p.used_percent === 'number' && p.used_percent >= 100);
 }
 
+function compareEndOfWindowDrainUrgency(codexPacing, agyPacing) {
+  const codexHours = typeof codexPacing?.hours_until_reset === 'number' && Number.isFinite(codexPacing.hours_until_reset) && codexPacing.hours_until_reset > 0
+    ? codexPacing.hours_until_reset : null;
+  const agyHours = typeof agyPacing?.window_7d?.hours_until_reset === 'number' && Number.isFinite(agyPacing.window_7d.hours_until_reset) && agyPacing.window_7d.hours_until_reset > 0
+    ? agyPacing.window_7d.hours_until_reset : null;
+  const codexRem = typeof codexPacing?.remaining_percent === 'number' && Number.isFinite(codexPacing.remaining_percent)
+    ? Math.max(0, codexPacing.remaining_percent) : 0;
+  const agyRem = typeof agyPacing?.window_7d?.usable_remaining_percent === 'number' && Number.isFinite(agyPacing.window_7d.usable_remaining_percent)
+    ? Math.max(0, agyPacing.window_7d.usable_remaining_percent)
+    : (typeof agyPacing?.window_7d?.remaining_percent === 'number' && Number.isFinite(agyPacing.window_7d.remaining_percent)
+      ? Math.max(0, agyPacing.window_7d.remaining_percent) : 0);
+
+  if (codexHours === null && agyHours === null) return { winner: 'codex', basis: 'fallback_codex' };
+  if (codexHours === null) return { winner: 'agy', basis: 'agy_reset_known' };
+  if (agyHours === null) return { winner: 'codex', basis: 'codex_reset_known' };
+
+  const finalUrgentHours = agyPacing?.window_7d?.buffer_unlock_window_hours ?? DEFAULT_AGY_PACING.buffer_unlock_window_hours;
+  const codexFinal = finalUrgentHours > 0 && codexHours <= finalUrgentHours;
+  const agyFinal = finalUrgentHours > 0 && agyHours <= finalUrgentHours;
+  if (agyFinal && !codexFinal) return { winner: 'agy', basis: 'agy_final_window' };
+  if (codexFinal && !agyFinal) return { winner: 'codex', basis: 'codex_final_window' };
+
+  const codexRate = codexRem / Math.max(0.25, codexHours);
+  const agyRate = agyRem / Math.max(0.25, agyHours);
+  if (agyRate > codexRate + 0.05) return { winner: 'agy', basis: 'agy_higher_drain_rate', agy_rate: round2(agyRate), codex_rate: round2(codexRate) };
+  if (codexRate > agyRate + 0.05) return { winner: 'codex', basis: 'codex_higher_drain_rate', agy_rate: round2(agyRate), codex_rate: round2(codexRate) };
+  return agyHours < codexHours
+    ? { winner: 'agy', basis: 'agy_sooner_reset', agy_rate: round2(agyRate), codex_rate: round2(codexRate) }
+    : { winner: 'codex', basis: 'codex_sooner_reset', agy_rate: round2(agyRate), codex_rate: round2(codexRate) };
+}
+
 function evaluateAgyUsageAlert({ agyPacing, codexPacing, mode }) {
   const w7 = agyPacing?.window_7d;
   const w5 = agyPacing?.window_5h;
@@ -2692,7 +2780,8 @@ function evaluateAgyUsageAlert({ agyPacing, codexPacing, mode }) {
       message: `AGY 5小时窗口已受限（${w5.used_percent !== null ? `已用 ${w5.used_percent}%，` : ''}原因=${w5.reason || 'limited'}），${codexNote}；当前窗口重置前执行已切往 Codex 兜底。`
     };
   }
-  if (w7?.available && typeof w7.used_percent === 'number' && w7.used_percent >= 75) {
+  const agyInDrain = Boolean(w7?.available && w7.band === 'agy_drain');
+  if (!agyInDrain && w7?.available && typeof w7.used_percent === 'number' && w7.used_percent >= 75) {
     return {
       level: 'weekly_75_high',
       alert_key: `weekly_75_high:${anchor7d}`,
@@ -2701,7 +2790,8 @@ function evaluateAgyUsageAlert({ agyPacing, codexPacing, mode }) {
     };
   }
   if (
-    mode !== 'agy'
+    !agyInDrain
+    && mode !== 'agy'
     && w7?.available
     && typeof w7.pacing_delta === 'number'
     && w7.pacing_delta > 10
@@ -2770,7 +2860,7 @@ function decideRoute(input = {}) {
     fallbackEngine = 'codex';
     reason = agy5hLimited ? 'locked_agy_mode_5h_limited_warning' : 'locked_agy_mode';
   } else {
-    // Auto mode: Dual proportional pacing + final-6h AGY 10% buffer unlock + symmetric exhaustion handover.
+    // Auto mode: Dual proportional pacing + final-24h drain (AGY 95% / Codex 100%) + final-6h AGY 100% unlock + symmetric exhaustion handover.
     if (agyConstrained && !codexHardBlocked) {
       preferredEngine = 'codex';
       fallbackEngine = 'codex';
@@ -2834,18 +2924,31 @@ function decideRoute(input = {}) {
         fallbackEngine = 'codex';
         reason = 'codex_quota_unavailable_codex_first';
       }
-    } else if (codexPacing.band === 'codex_drain') {
-      preferredEngine = 'codex';
-      fallbackEngine = 'codex';
-      reason = 'codex_end_of_window_drain';
-    } else if (agyPacing.window_7d.available && codexPacing.pacing_delta !== null && codexPacing.pacing_delta !== undefined && agyPacing.window_7d.pacing_delta !== null && agyPacing.window_7d.pacing_delta !== undefined) {
-      // Both sides have calibrated 7-day proportional pacing (including 0% unactivated windows):
-      // route to whichever side is further behind its 7-day pace, while respecting AGY's 5h caution guard.
-      if (agyPacing.window_7d.band === 'agy_drain' && !agy5hCaution) {
+    } else {
+      const codexInDrain = codexPacing.band === 'codex_drain';
+      const agyInDrain = Boolean(agyPacing.window_7d.available && agyPacing.window_7d.band === 'agy_drain' && !agy5hCaution);
+      if (codexInDrain && agyInDrain) {
+        const urgency = compareEndOfWindowDrainUrgency(codexPacing, agyPacing);
+        if (urgency.winner === 'agy') {
+          preferredEngine = 'agy';
+          fallbackEngine = 'codex';
+          reason = 'agy_end_of_window_drain';
+        } else {
+          preferredEngine = 'codex';
+          fallbackEngine = 'codex';
+          reason = 'codex_end_of_window_drain';
+        }
+      } else if (codexInDrain) {
+        preferredEngine = 'codex';
+        fallbackEngine = 'codex';
+        reason = 'codex_end_of_window_drain';
+      } else if (agyInDrain) {
         preferredEngine = 'agy';
         fallbackEngine = 'codex';
         reason = 'agy_end_of_window_drain';
-      } else {
+      } else if (agyPacing.window_7d.available && codexPacing.pacing_delta !== null && codexPacing.pacing_delta !== undefined && agyPacing.window_7d.pacing_delta !== null && agyPacing.window_7d.pacing_delta !== undefined) {
+        // Both sides have calibrated 7-day proportional pacing (including 0% unactivated windows):
+        // route to whichever side is further behind its 7-day pace, while respecting AGY's 5h caution guard.
         const diff = round2(codexPacing.pacing_delta - agyPacing.window_7d.pacing_delta);
         if (diff > dualMargin) {
           // Codex is ahead of AGY relative to 7-day pace => prefer AGY unless AGY 5h is in caution
@@ -2867,24 +2970,24 @@ function decideRoute(input = {}) {
           fallbackEngine = 'codex';
           reason = 'dual_7d_on_parity_balanced';
         }
-      }
-    } else if (codexPacing.band === 'codex_priority') {
-      preferredEngine = 'codex';
-      fallbackEngine = 'codex';
-      reason = 'codex_below_7d_pace';
-    } else if (codexPacing.band === 'balanced') {
-      preferredEngine = 'balanced';
-      fallbackEngine = 'codex';
-      reason = 'codex_on_7d_pace_balanced';
-    } else {
-      if (agy5hCaution) {
+      } else if (codexPacing.band === 'codex_priority') {
+        preferredEngine = 'codex';
+        fallbackEngine = 'codex';
+        reason = 'codex_below_7d_pace';
+      } else if (codexPacing.band === 'balanced') {
         preferredEngine = 'balanced';
         fallbackEngine = 'codex';
-        reason = 'codex_ahead_but_agy_5h_caution_balanced';
+        reason = 'codex_on_7d_pace_balanced';
       } else {
-        preferredEngine = 'agy';
-        fallbackEngine = 'codex';
-        reason = 'codex_ahead_of_7d_pace_route_agy';
+        if (agy5hCaution) {
+          preferredEngine = 'balanced';
+          fallbackEngine = 'codex';
+          reason = 'codex_ahead_but_agy_5h_caution_balanced';
+        } else {
+          preferredEngine = 'agy';
+          fallbackEngine = 'codex';
+          reason = 'codex_ahead_of_7d_pace_route_agy';
+        }
       }
     }
   }
@@ -2935,11 +3038,15 @@ function decideRoute(input = {}) {
       : `AGY 5h状态=${agyPacing.window_5h.status}`;
   const agyTargetPct = agyPacing.window_7d.target_utilization ?? policy.agy_pacing?.target_utilization ?? DEFAULT_AGY_PACING.target_utilization;
   const agyBufferPct = agyPacing.window_7d.buffer_percent ?? round2(Math.max(0, 100 - (policy.agy_pacing?.weekly_protect_used_percent ?? DEFAULT_AGY_PACING.weekly_protect_used_percent)));
-  const unlockTag = agyPacing.window_7d.buffer_unlocked ? `，≤${agyPacing.window_7d.buffer_unlock_window_hours}h已解锁10%缓冲` : '';
+  const unlockTag = agyPacing.window_7d.buffer_unlocked
+    ? `，≤${agyPacing.window_7d.buffer_unlock_window_hours}h已解锁100%`
+    : (agyPacing.window_7d.drain_window_active
+      ? `，≤${agyPacing.window_7d.drain_window_hours}h清仓放宽至${agyPacing.window_7d.protect_used_percent}%`
+      : '');
   const agy7dText = agyPacing.window_7d.available
     ? (agyPacing.window_7d.window_active === false
       ? `AGY 7天目标(${agyTargetPct}%上限/留${agyBufferPct}%缓冲) 待激活 / 已用 ${agyPacing.window_7d.used_percent}%`
-      : `AGY 7天目标(${agyTargetPct}%上限/留${agyBufferPct}%缓冲${unlockTag}) 进度 ${agyPacing.window_7d.target_used_percent}% / 已用 ${agyPacing.window_7d.used_percent}%（偏差 ${agyPacing.window_7d.pacing_delta >= 0 ? '+' : ''}${agyPacing.window_7d.pacing_delta}%）`)
+      : `AGY 7天目标(${agyTargetPct}%上限/留${agyBufferPct}%缓冲${unlockTag}) 进度 ${agyPacing.window_7d.target_used_percent}% / 已用 ${agyPacing.window_7d.used_percent}%（偏差 ${agyPacing.window_7d.pacing_delta >= 0 ? '+' : ''}${agyPacing.window_7d.pacing_delta}%${typeof agyPacing.window_7d.hours_until_reset === 'number' ? `，距重置 ${agyPacing.window_7d.hours_until_reset}h` : ''}）`)
     : `AGY 7天未标定（上限${agyTargetPct}%/留${agyBufferPct}%缓冲，按本地5h+Codex${codexPlanLabel}均衡）`;
 
   const emergencyDowngrade = policy.agy_pacing?.emergency_downgrade_enabled === true;
@@ -2948,14 +3055,18 @@ function decideRoute(input = {}) {
     : emergencyRationing
       ? (emergencyDowngrade
         ? `应急省流 → ${preferredEngine === 'agy' ? 'AGY 剩余缓冲' : 'Codex 剩余缓冲'}`
-        : `应急缓冲保质接管 → ${preferredEngine === 'agy' ? 'AGY 最后 10% 缓冲' : 'Codex 剩余缓冲'}`)
+        : `应急缓冲保质接管 → ${preferredEngine === 'agy' ? 'AGY 剩余缓冲' : 'Codex 剩余缓冲'}`)
       : preferredEngine === 'codex'
-        ? '优先 Codex（Codex 兜底）'
+        ? (reason === 'codex_end_of_window_drain'
+          ? `优先 Codex 到期清仓（距重置 ${codexPacing.hours_until_reset ?? '?'}h，已解锁 100%）`
+          : '优先 Codex（Codex 兜底）')
         : preferredEngine === 'balanced'
           ? 'Codex 与 AGY 混合均衡（Codex 兜底）'
           : codexExhausted
             ? 'AGY 全量接管（Codex 已100%耗尽，自动解粘性跨端交接）'
-            : '优先 AGY 低成本多子代理（Codex 兜底）';
+            : (reason === 'agy_end_of_window_drain'
+              ? `优先 AGY 到期清仓（距重置 ${agyPacing.window_7d.hours_until_reset ?? '?'}h，上限 ${agyPacing.window_7d.protect_used_percent}%，Codex 兜底）`
+              : '优先 AGY 低成本多子代理（Codex 兜底）');
 
   const agyHealthTag = agyHealth?.status === 'auth_required'
     ? '｜告警=AGY登录已掉线(需重登)'
@@ -3333,6 +3444,8 @@ function evaluateCodexConcurrencyGate({ args = {}, projectPolicy, codexPacing, a
     return { blocked: false };
   }
 
+  if (codexPacing.band === 'codex_drain') return { blocked: false };
+
   if (used >= cfg.agy_priority_used_percent && cfg.high_max_concurrent !== null && totalActiveCodexTasks >= cfg.high_max_concurrent) {
     return {
       blocked: true,
@@ -3395,14 +3508,17 @@ function evaluateAgyQuotaGate({ toolName = '', args = {}, lastUserInput = '', pr
     };
   }
 
-  // 2. AGY hit protection line (7d >= 90% when >6h before reset, or 5h >= 88%, or 429) while Codex still has quota => protect AGY's 10% main-chat buffer!
+  // 2. AGY hit protection line (7d >= 90% when >24h, >= 95% when 24h~6h, or 5h >= 88%, or 429) while Codex still has quota => protect AGY main-chat buffer!
   if (agyPacing?.limited && codexHasRoom) {
     if ((isReadOnlyResearch && !agyPacing.exhausted) || isHandoffReceiptMsg) return { blocked: false };
-    const agyResetNote = typeof agyPacing.window_7d?.hours_until_reset === 'number'
-      ? `距周重置 ${agyPacing.window_7d.hours_until_reset}h；剩余 ≤${agyPacing.window_7d.buffer_unlock_window_hours}h 时将自动解锁`
-      : `待周重置窗口激活且剩余 ≤${agyPacing.window_7d?.buffer_unlock_window_hours ?? 6}h 时自动解锁`;
-    const agyDetail = agyPacing.window_7d?.band === 'agy_protected'
-      ? `7天已用 ${agyPacing.window_7d.used_percent}%（已达 ${agyPacing.window_7d.protect_used_percent}% 保护线，保留 ${agyPacing.window_7d.buffer_percent}% 主窗口救命缓冲，${agyResetNote}）`
+    const w7p = agyPacing.window_7d;
+    const agyResetNote = typeof w7p?.hours_until_reset === 'number'
+      ? (w7p.drain_window_active
+        ? `距周重置 ${w7p.hours_until_reset}h；剩余 ≤${w7p.buffer_unlock_window_hours}h 时将解锁至 100%`
+        : `距周重置 ${w7p.hours_until_reset}h；剩余 ≤${w7p.drain_window_hours ?? DEFAULT_AGY_PACING.drain_window_hours}h 放宽至 ${w7p.drain_protect_used_percent ?? DEFAULT_AGY_PACING.drain_protect_used_percent}%，≤${w7p.buffer_unlock_window_hours}h 解锁至 100%`)
+      : `待周重置窗口激活且剩余 ≤${w7p?.drain_window_hours ?? DEFAULT_AGY_PACING.drain_window_hours}h 放宽至 ${w7p?.drain_protect_used_percent ?? DEFAULT_AGY_PACING.drain_protect_used_percent}%、≤${w7p?.buffer_unlock_window_hours ?? DEFAULT_AGY_PACING.buffer_unlock_window_hours}h 解锁至 100%`;
+    const agyDetail = w7p?.band === 'agy_protected'
+      ? `7天已用 ${w7p.used_percent}%（已达 ${w7p.protect_used_percent}% 保护线，保留 ${w7p.buffer_percent}% 主窗口救命缓冲，${agyResetNote}）`
       : `5h窗口受限（${agyPacing.window_5h?.reason || 'limited'}${agyPacing.window_5h?.used_percent !== null ? `，已用 ${agyPacing.window_5h.used_percent}%` : ''}）`;
     return {
       blocked: true,
@@ -3419,7 +3535,7 @@ function evaluateAgyQuotaGate({ toolName = '', args = {}, lastUserInput = '', pr
   const codexBehindOrHealthy = Boolean(
     codexHasRoom
     && codexPacing.band !== 'codex_protected'
-    && (codexPacing.used_percent ?? 0) < aheadUsedPct
+    && ((codexPacing.used_percent ?? 0) < aheadUsedPct || codexPacing.band === 'codex_drain')
   );
   if ((enforceMode === 'writes' || enforceMode === 'strict') && codexBehindOrHealthy) {
     const effectiveRoute = route || decideRoute({ projectPolicy, codexPacing, agyPacing, nowMs });
@@ -3434,10 +3550,13 @@ function evaluateAgyQuotaGate({ toolName = '', args = {}, lastUserInput = '', pr
         const deltaPart = typeof codexPacing.pacing_delta === 'number'
           ? `，偏差 ${codexPacing.pacing_delta >= 0 ? '+' : ''}${codexPacing.pacing_delta}%`
           : '';
+        const drainPart = effectiveRoute.reason === 'codex_end_of_window_drain' && typeof codexPacing.hours_until_reset === 'number'
+          ? `，距重置 ${codexPacing.hours_until_reset}h 到期清仓`
+          : '';
         return {
           blocked: true,
           kind: 'codex_priority_route',
-          reason: `[CODEX_PRIORITY_ROUTE] 当前处于 auto 双引擎模式，路由为【优先 Codex】（Codex 已用 ${codexPacing.used_percent}%${targetPart}${deltaPart}）。请改为调用 codex_run 将代码修改与执行需求交给 Codex 处理（只读排查、research 子代理、git status 与用户显式点名用 AGY 仍放行；Codex 追平进度或达并发上限后将自动放开 AGY 协同；如需关闭可设 pacing.enforce_codex_priority=off 或切 Mode.ps1 set agy）。`
+          reason: `[CODEX_PRIORITY_ROUTE] 当前处于 auto 双引擎模式，路由为【优先 Codex】（Codex 已用 ${codexPacing.used_percent}%${targetPart}${deltaPart}${drainPart}）。请改为调用 codex_run 将代码修改与执行需求交给 Codex 处理（只读排查、research 子代理、git status 与用户显式点名用 AGY 仍放行；Codex 追平进度或达并发上限后将自动放开 AGY 协同；如需关闭可设 pacing.enforce_codex_priority=off 或切 Mode.ps1 set agy）。`
         };
       }
     }
@@ -3449,6 +3568,7 @@ function evaluateAgyQuotaGate({ toolName = '', args = {}, lastUserInput = '', pr
   const w7 = agyPacing?.window_7d;
   const agyAheadLinear10 = Boolean(
     w7?.available
+    && w7.band !== 'agy_drain'
     && typeof w7.pacing_delta === 'number'
     && w7.pacing_delta > linearAdvisoryDelta
   );
@@ -4825,6 +4945,7 @@ module.exports = {
   recomputeCodexPacing,
   evaluateAgyPacing,
   evaluateAgyModelPools,
+  compareEndOfWindowDrainUrgency,
   evaluateAgyUsageAlert,
   evaluateCodexConcurrencyGate,
   evaluateAgyQuotaGate,

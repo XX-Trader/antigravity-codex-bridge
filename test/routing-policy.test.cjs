@@ -542,45 +542,63 @@ test('dual 7-day 100% proportional pacing + AGY 5-hour limit guard + Codex fallb
   assert.equal(rBufferHit.preferred_engine, 'codex');
   assert.equal(rBufferHit.reason, 'agy_7d_protected_codex_fallback');
 
-  // 9. >12h before reset keeps AGY's reserved 10% buffer locked; <=12h before reset automatically unlocks the remaining 10% buffer and prioritizes draining it!
-  const reset15h = new Date(now + 15 * 3600000).toISOString(); // 15h > 12h => 10% buffer still locked
-  const apLocked15h = evaluateAgyPacing({
+  // 9. Staged end-of-window drain: >24h locks 90% buffer; <=24h & >6h widens to 95% drain (5% reserve); <=6h unlocks 100%!
+  const reset30h = new Date(now + 30 * 3600000).toISOString(); // 30h > 24h => 10% buffer still locked
+  const apLocked30h = evaluateAgyPacing({
+    agyUsage: { available: false }, agyExternal: null, codexPacing: codexAhead, nowMs: now,
+    projectPolicy: resolveProjectPolicy({
+      ...base,
+      agy_manual_snapshot: { recorded_at: new Date(now - 60000).toISOString(), weekly_used_percent: 85, weekly_resets_at: reset30h, five_hour_used_percent: 10, five_hour_resets_at: reset5h }
+    }, scope)
+  });
+  assert.equal(apLocked30h.window_7d.buffer_unlocked, false);
+  assert.equal(apLocked30h.window_7d.drain_window_active, false);
+  assert.equal(apLocked30h.window_7d.protect_used_percent, 90);
+  assert.equal(apLocked30h.window_7d.usable_remaining_percent, 5);
+  assert.notEqual(apLocked30h.window_7d.band, 'agy_drain');
+
+  // Within 24h~6h drain window (e.g. 15h left <= 24h, > 6h): widens cap to 95% (5% reserve) and enters agy_drain!
+  const reset15h = new Date(now + 15 * 3600000).toISOString();
+  const apSoftDrain15h = evaluateAgyPacing({
     agyUsage: { available: false }, agyExternal: null, codexPacing: codexAhead, nowMs: now,
     projectPolicy: resolveProjectPolicy({
       ...base,
       agy_manual_snapshot: { recorded_at: new Date(now - 60000).toISOString(), weekly_used_percent: 85, weekly_resets_at: reset15h, five_hour_used_percent: 10, five_hour_resets_at: reset5h }
     }, scope)
   });
-  assert.equal(apLocked15h.window_7d.buffer_unlocked, false);
-  assert.equal(apLocked15h.window_7d.usable_remaining_percent, 5);
-  assert.notEqual(apLocked15h.window_7d.band, 'agy_drain');
+  assert.equal(apSoftDrain15h.window_7d.buffer_unlocked, false);
+  assert.equal(apSoftDrain15h.window_7d.drain_window_active, true);
+  assert.equal(apSoftDrain15h.window_7d.protect_used_percent, 95);
+  assert.equal(apSoftDrain15h.window_7d.buffer_percent, 5);
+  assert.equal(apSoftDrain15h.window_7d.usable_remaining_percent, 10);
+  assert.equal(apSoftDrain15h.window_7d.band, 'agy_drain');
 
-  // Within final 12h before weekly reset (e.g. 8h left <= 12h): remaining 10% buffer automatically unlocks and enters agy_drain!
-  const reset8h = new Date(now + 8 * 3600000).toISOString();
-  const apUnlocked8h = evaluateAgyPacing({
+  // Within 24h~6h drain window, hitting 95% still protects the final 5% main-chat buffer until <=6h!
+  const apSoftDrainProtected = evaluateAgyPacing({
     agyUsage: { available: false }, agyExternal: null, codexPacing: codexAhead, nowMs: now,
     projectPolicy: resolveProjectPolicy({
       ...base,
-      agy_manual_snapshot: { recorded_at: new Date(now - 60000).toISOString(), weekly_used_percent: 85, weekly_resets_at: reset8h, five_hour_used_percent: 10, five_hour_resets_at: reset5h }
+      agy_manual_snapshot: { recorded_at: new Date(now - 60000).toISOString(), weekly_used_percent: 95, weekly_resets_at: reset15h, five_hour_used_percent: 10, five_hour_resets_at: reset5h }
     }, scope)
   });
-  assert.equal(apUnlocked8h.window_7d.buffer_unlocked, true);
-  assert.equal(apUnlocked8h.window_7d.usable_remaining_percent, 15);
-  assert.equal(apUnlocked8h.window_7d.band, 'agy_drain');
+  assert.equal(apSoftDrainProtected.window_7d.drain_window_active, true);
+  assert.equal(apSoftDrainProtected.window_7d.protect_used_percent, 95);
+  assert.equal(apSoftDrainProtected.window_7d.band, 'agy_protected');
+  assert.equal(apSoftDrainProtected.limited, true);
 
-  // Within final 12h before weekly reset (e.g. 4h left): 93% used unlocks the remaining 10% buffer (effective cap 100%, usable = 7%)!
+  // Within final 6h before weekly reset (e.g. 4h left): 96% used unlocks the final buffer to 100% (usable = 4%)!
   const reset4h = new Date(now + 4 * 3600000).toISOString();
   const apUnlocked = evaluateAgyPacing({
     agyUsage: { available: false }, agyExternal: null, codexPacing: codexAhead, nowMs: now,
     projectPolicy: resolveProjectPolicy({
       ...base,
-      agy_manual_snapshot: { recorded_at: new Date(now - 60000).toISOString(), weekly_used_percent: 93, weekly_resets_at: reset4h, five_hour_used_percent: 10, five_hour_resets_at: reset5h }
+      agy_manual_snapshot: { recorded_at: new Date(now - 60000).toISOString(), weekly_used_percent: 96, weekly_resets_at: reset4h, five_hour_used_percent: 10, five_hour_resets_at: reset5h }
     }, scope)
   });
   assert.equal(apUnlocked.window_7d.buffer_unlocked, true);
   assert.equal(apUnlocked.window_7d.protect_used_percent, 100);
   assert.equal(apUnlocked.window_7d.buffer_percent, 0);
-  assert.equal(apUnlocked.window_7d.usable_remaining_percent, 7);
+  assert.equal(apUnlocked.window_7d.usable_remaining_percent, 4);
   assert.equal(apUnlocked.window_7d.band, 'agy_drain');
   assert.equal(apUnlocked.limited, false);
 });
@@ -973,13 +991,13 @@ test('6h automatic buffer unlock, 100% exhaustion cross-engine handover, strict 
   assert.equal(strictUnlocked.decision, 'allow');
   assert.match(strictUnlocked.reason, /100% 耗尽.*自动免除/);
 
-  // 2. Symmetric AGY protection (>6h before reset) vs <=6h automatic 10% buffer unlock (both main AGY and independent pool):
+  // 2. Symmetric AGY protection (>24h locks 90%, 24h~6h widens to 95% drain, <=6h unlocks 100%) for both main AGY and independent pool:
   saveRoutingPolicy(f.policyPath, {
     ...defaultPolicy(),
     agy_manual_snapshot: {
       recorded_at: new Date(now - 60000).toISOString(),
       weekly_used_percent: 93,
-      weekly_resets_at: new Date(now + 24 * 3600000).toISOString(), // 24h > 6h => 90% protect active!
+      weekly_resets_at: new Date(now + 30 * 3600000).toISOString(), // 30h > 24h => 90% protect active!
       five_hour_used_percent: 15,
       five_hour_resets_at: new Date(now + 4 * 3600000).toISOString()
     },
@@ -992,7 +1010,7 @@ test('6h automatic buffer unlock, 100% exhaustion cross-engine handover, strict 
         manual_snapshot: {
           recorded_at: new Date(now - 60000).toISOString(),
           weekly_used_percent: 93,
-          weekly_resets_at: new Date(now + 24 * 3600000).toISOString(),
+          weekly_resets_at: new Date(now + 30 * 3600000).toISOString(),
           five_hour_used_percent: 10,
           five_hour_resets_at: new Date(now + 4 * 3600000).toISOString()
         }
@@ -1006,7 +1024,7 @@ test('6h automatic buffer unlock, 100% exhaustion cross-engine handover, strict 
     fetched_at: new Date(now).toISOString()
   });
 
-  // At 24h before reset (>6h), AGY 93% >= 90% blocks AGY write & execution subagent so 10% main-chat buffer stays intact, while research stays open
+  // At 30h before reset (>24h), AGY 93% >= 90% blocks AGY write & execution subagent so 10% main-chat buffer stays intact, while research stays open
   const blockedAgySub = bindOrigin(
     { conversationId: convId, workspacePaths: [f.quantProject], toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Role: 'Impl', Prompt: 'code' } } },
     projects,
@@ -1021,32 +1039,65 @@ test('6h automatic buffer unlock, 100% exhaustion cross-engine handover, strict 
   );
   assert.equal(allowedAgyResearch.decision, 'allow');
 
-  // Advance clock to 10h before weekly reset (now + 14h => 10h <= 12h default unlock window): remaining 10% buffer unlocks automatically for BOTH main AGY and extpool!
-  const nowAt10hLeft = now + 14 * 3600000;
+  // Advance clock to 16h before weekly reset (now + 14h => 16h <= 24h, > 6h): widens cap to 95% for BOTH main AGY and extpool!
+  const nowAt16hLeft = now + 14 * 3600000;
   writeQuotaCache(cachePath, {
     codex_pacing: makeCodex(40, 48),
     agy_usage: { available: true, window_5h: { total_tokens: 0 }, window_7d: { total_tokens: 0 }, quota_errors_5h: 0, auto_degraded: false },
     agy_external: null,
-    fetched_at: new Date(nowAt10hLeft).toISOString()
+    fetched_at: new Date(nowAt16hLeft).toISOString()
+  });
+  const softDrainAgySub = bindOrigin(
+    { conversationId: convId, workspacePaths: [f.quantProject], toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Role: 'Impl', Prompt: 'drain up to 95%' } } },
+    projects,
+    { policyPath: f.policyPath, nowMs: nowAt16hLeft }
+  );
+  assert.equal(softDrainAgySub.decision, 'allow');
+  const polAt16h = loadRoutingPolicy(f.policyPath);
+  const routeAt16h = decideRoute({
+    policy: polAt16h,
+    projectPolicy: resolveProjectPolicy(polAt16h, projects[0]),
+    projectScope: projects[0],
+    codexPacing: makeCodex(40, 48),
+    nowMs: nowAt16hLeft
+  });
+  assert.equal(routeAt16h.agy_pacing.window_7d.drain_window_active, true);
+  assert.equal(routeAt16h.agy_pacing.window_7d.buffer_unlocked, false);
+  assert.equal(routeAt16h.agy_pacing.window_7d.protect_used_percent, 95);
+  assert.equal(routeAt16h.agy_pacing.window_7d.band, 'agy_drain');
+  assert.equal(routeAt16h.agy_model_pools.extpool.drain_window_active, true);
+  assert.equal(routeAt16h.agy_model_pools.extpool.weekly_protect_used_percent, 95);
+  assert.equal(routeAt16h.agy_model_pools.extpool.stopped, false);
+  assert.equal(routeAt16h.agy_model_pools.extpool.linear_quota_available, true);
+
+  // Advance clock to 4h before weekly reset (now + 26h => 4h <= 6h): unlocks 100% cap for BOTH main AGY and extpool!
+  const nowAt4hLeft = now + 26 * 3600000;
+  writeQuotaCache(cachePath, {
+    codex_pacing: makeCodex(40, 48),
+    agy_usage: { available: true, window_5h: { total_tokens: 0 }, window_7d: { total_tokens: 0 }, quota_errors_5h: 0, auto_degraded: false },
+    agy_external: null,
+    fetched_at: new Date(nowAt4hLeft).toISOString()
   });
   const unlockedAgySub = bindOrigin(
     { conversationId: convId, workspacePaths: [f.quantProject], toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Role: 'Impl', Prompt: 'drain remaining 7%' } } },
     projects,
-    { policyPath: f.policyPath, nowMs: nowAt10hLeft }
+    { policyPath: f.policyPath, nowMs: nowAt4hLeft }
   );
   assert.equal(unlockedAgySub.decision, 'allow');
   const polAt10h = loadRoutingPolicy(f.policyPath);
-  const routeAt10h = decideRoute({
+  const routeAt4h = decideRoute({
     policy: polAt10h,
     projectPolicy: resolveProjectPolicy(polAt10h, projects[0]),
     projectScope: projects[0],
     codexPacing: makeCodex(40, 48),
-    nowMs: nowAt10hLeft
+    nowMs: nowAt4hLeft
   });
-  assert.equal(routeAt10h.agy_pacing.window_7d.buffer_unlocked, true);
-  assert.equal(routeAt10h.agy_pacing.window_7d.band, 'agy_drain');
-  assert.equal(routeAt10h.agy_model_pools.extpool.buffer_unlocked, true);
-  assert.equal(routeAt10h.agy_model_pools.extpool.stopped, false);
+  assert.equal(routeAt4h.agy_pacing.window_7d.buffer_unlocked, true);
+  assert.equal(routeAt4h.agy_pacing.window_7d.protect_used_percent, 100);
+  assert.equal(routeAt4h.agy_pacing.window_7d.band, 'agy_drain');
+  assert.equal(routeAt4h.agy_model_pools.extpool.buffer_unlocked, true);
+  assert.equal(routeAt4h.agy_model_pools.extpool.weekly_protect_used_percent, 100);
+  assert.equal(routeAt4h.agy_model_pools.extpool.stopped, false);
 
   // 3. Dual-Constrained Matrix:
   //    (a) Codex 100% dead + AGY 93% soft buffer (>12h to reset) => routes to AGY buffer preserving full model quality by default (no forced flash_lite downgrade, no run_workflow block)!
@@ -2189,7 +2240,12 @@ test('normalized parameter catalog, config/bridge-params.default.json alignment,
   const repoDefault = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'config', 'bridge-params.default.json'), 'utf8'));
   assert.deepEqual(repoDefault, buildDefaultTemplate());
   assert.equal(repoDefault.policy_reload_interval_seconds, 1200);
-  assert.equal(repoDefault.agy_pacing.buffer_unlock_window_hours, 12);
+  assert.equal(repoDefault.pacing.drain_window_hours, 24);
+  assert.equal(repoDefault.pacing.drain_min_remaining_percent, 1);
+  assert.equal(repoDefault.agy_pacing.drain_window_hours, 24);
+  assert.equal(repoDefault.agy_pacing.drain_protect_used_percent, 95);
+  assert.equal(repoDefault.agy_pacing.buffer_unlock_window_hours, 6);
+  assert.equal(repoDefault.agy_pacing.drain_min_remaining_percent, 1);
   assert.equal(repoDefault.agy_pacing.emergency_downgrade_enabled, false);
   assert.equal(repoDefault.agy_probe.slow_oauth_grace_ms, 25000);
 
@@ -2983,4 +3039,262 @@ test('prune-cache single-project isolation, explicit artifact_roots, bounded inc
   const capped = pruneProjectTmpRoots({ roots: [path.join(f.root, 'budget-store')], expireDays: 7, maxEntries: 3, nowMs: now, apply: false });
   assert.equal(capped.budget_exhausted, true);
   assert.equal(capped.scanned_entries, 3);
+});
+
+test('24h end-of-window drain unlocks Codex to 100%, stages AGY & Claude pools (24h->95%, 6h->100%), resolves dual-drain urgency, and suppresses contradictory alerts', t => {
+  const {
+    evaluateAgyModelPools,
+    compareEndOfWindowDrainUrgency,
+    evaluateCodexConcurrencyGate,
+    evaluateAgyQuotaGate
+  } = require('../src/routing-policy.cjs');
+  const now = anchorNowMs();
+  const base = defaultPolicy();
+  const scope = { project: 'P:\\drain-test', data: 'P:\\drain-data', review_category: 'quant' };
+  const makeCodexReply = (usedPercent, hoursLeft, extra = {}) => ({
+    ordinaryUsageAllowed: extra.ordinaryUsageAllowed ?? true,
+    rateLimits: {
+      planType: 'pro',
+      primary: {
+        usedPercent,
+        windowDurationMins: 10080,
+        resetsAt: Math.floor((now + hoursLeft * 3600000) / 1000)
+      }
+    }
+  });
+  const makeAgyExt = ({ w7Used, w7Hours, w5Used = 10, w5Hours = 3, poolUsed = 20, poolHours = 120 }) => ({
+    available: true,
+    source: 'agy_cli_usage',
+    five_hour_used_percent: w5Used,
+    five_hour_resets_at: new Date(now + w5Hours * 3600000).toISOString(),
+    weekly_used_percent: w7Used,
+    weekly_resets_at: w7Hours === null ? null : new Date(now + w7Hours * 3600000).toISOString(),
+    buckets: {
+      'gemini-5h': { id: 'gemini-5h', used_percent: w5Used, remaining_percent: 100 - w5Used, resets_at: new Date(now + w5Hours * 3600000).toISOString() },
+      'gemini-weekly': { id: 'gemini-weekly', used_percent: w7Used, remaining_percent: 100 - w7Used, resets_at: w7Hours === null ? null : new Date(now + w7Hours * 3600000).toISOString() },
+      '3p-5h': { id: '3p-5h', used_percent: 5, remaining_percent: 95, resets_at: new Date(now + 4 * 3600000).toISOString() },
+      '3p-weekly': { id: '3p-weekly', used_percent: poolUsed, remaining_percent: 100 - poolUsed, resets_at: poolHours === null ? null : new Date(now + poolHours * 3600000).toISOString() }
+    }
+  });
+  const policyWithClaude = resolveProjectPolicy({
+    ...base,
+    agy_model_pools: {
+      claude: {
+        match: 'claude',
+        weekly_protect_used_percent: 90,
+        window_5h_caution_percent: 75,
+        window_5h_protect_percent: 88,
+        bucket_5h: '3p-5h',
+        bucket_7d: '3p-weekly',
+        default_model: 'pool-std',
+        review_model: 'pool-rev'
+      }
+    }
+  }, scope);
+
+  // 1) Codex <= 24h unlocks to 100% (even at 97%), bypasses ahead/high concurrency throttles, and steers AGY writes to Codex
+  const codexReg97 = evaluateCodexPacing(makeCodexReply(97, 36), policyWithClaude.pacing, now);
+  assert.equal(codexReg97.drain_window_active, false);
+  assert.equal(codexReg97.effective_protect_used_percent, 97);
+  assert.equal(codexReg97.band, 'codex_protected');
+
+  const codexDrain97 = evaluateCodexPacing(makeCodexReply(97, 18), policyWithClaude.pacing, now);
+  assert.equal(codexDrain97.drain_window_active, true);
+  assert.equal(codexDrain97.effective_protect_used_percent, 100);
+  assert.equal(codexDrain97.band, 'codex_drain');
+  assert.equal(codexDrain97.exhausted, false);
+
+  const codexDrain100 = evaluateCodexPacing(makeCodexReply(100, 18), policyWithClaude.pacing, now);
+  assert.equal(codexDrain100.band, 'codex_protected');
+  assert.equal(codexDrain100.exhausted, true);
+
+  // Last 10s before Codex reset must not snap back due to hour rounding
+  const codexLast10s = evaluateCodexPacing({
+    ordinaryUsageAllowed: true,
+    rateLimits: { primary: { usedPercent: 92, windowDurationMins: 10080, resetsAt: Math.floor((now + 10_000) / 1000) } }
+  }, policyWithClaude.pacing, now);
+  assert.equal(codexLast10s.drain_window_active, true);
+  assert.equal(codexLast10s.band, 'codex_drain');
+
+  const concGateDrain = evaluateCodexConcurrencyGate({
+    args: { prompt: 'finish work' },
+    projectPolicy: policyWithClaude,
+    codexPacing: codexDrain97,
+    agyPacing: { limited: false, exhausted: false },
+    totalActiveCodexTasks: 5
+  });
+  assert.equal(concGateDrain.blocked, false, 'Codex in 24h drain should not be throttled by ahead/high concurrency caps');
+
+  const agyFreshExt = makeAgyExt({ w7Used: 20, w7Hours: 120 });
+  const agyFreshPacing = evaluateAgyPacing({ agyUsage: { available: false }, agyExternal: agyFreshExt, projectPolicy: policyWithClaude, codexPacing: codexDrain97, nowMs: now });
+  const steerToCodexDrain = evaluateAgyQuotaGate({
+    toolName: 'write_file',
+    args: { Path: 'a.js' },
+    lastUserInput: 'implement feature',
+    projectPolicy: policyWithClaude,
+    codexPacing: codexDrain97,
+    agyPacing: agyFreshPacing,
+    nowMs: now
+  });
+  assert.equal(steerToCodexDrain.blocked, true);
+  assert.equal(steerToCodexDrain.kind, 'codex_priority_route');
+  assert.match(steerToCodexDrain.reason, /到期清仓/);
+
+  // 2) Live AGY scenario: 83.1% used, 14.94h to reset vs fresh Codex (0% used, 165.71h to reset)
+  const codexFresh = evaluateCodexPacing(makeCodexReply(0, 165.71), policyWithClaude.pacing, now);
+  const agyExpiringExt = makeAgyExt({ w7Used: 83.1, w7Hours: 14.94, w5Used: 7.24, poolUsed: 88, poolHours: 18 });
+  const routeAgyDrain = decideRoute({
+    projectPolicy: policyWithClaude,
+    projectScope: scope,
+    codexPacing: codexFresh,
+    agyExternal: agyExpiringExt,
+    nowMs: now
+  });
+  assert.equal(routeAgyDrain.preferred_engine, 'agy');
+  assert.equal(routeAgyDrain.reason, 'agy_end_of_window_drain');
+  assert.equal(routeAgyDrain.agy_pacing.window_7d.drain_window_active, true);
+  assert.equal(routeAgyDrain.agy_pacing.window_7d.buffer_unlocked, false);
+  assert.equal(routeAgyDrain.agy_pacing.window_7d.protect_used_percent, 95);
+  assert.equal(routeAgyDrain.agy_pacing.window_7d.buffer_percent, 5);
+  assert.equal(routeAgyDrain.agy_pacing.window_7d.usable_remaining_percent, 11.9);
+  assert.equal(routeAgyDrain.agy_pacing.window_7d.band, 'agy_drain');
+  assert.equal(routeAgyDrain.agy_usage_alert, null, 'AGY drain must NOT fire contradictory weekly_75_high/weekly_overburn alerts');
+  assert.match(routeAgyDrain.summary_line, /优先 AGY 到期清仓/);
+  assert.match(routeAgyDrain.summary_line, /≤24h清仓放宽至95%/);
+
+  // Even if AGY pacing_delta > 10% during drain, linear advisory must stay silent
+  const agyGateDuringDrain = evaluateAgyQuotaGate({
+    toolName: 'invoke_subagent',
+    args: { TypeName: 'self', Role: 'Impl', Prompt: 'work' },
+    projectPolicy: policyWithClaude,
+    codexPacing: codexFresh,
+    agyPacing: {
+      ...routeAgyDrain.agy_pacing,
+      window_7d: { ...routeAgyDrain.agy_pacing.window_7d, pacing_delta: 14 }
+    },
+    route: routeAgyDrain,
+    nowMs: now
+  });
+  assert.equal(agyGateDuringDrain.blocked, false);
+  assert.equal(agyGateDuringDrain.note, undefined);
+
+  // AGY 5h caution still throttles agy_drain to protect the 5h bucket
+  const agy5hCautionExt = makeAgyExt({ w7Used: 83.1, w7Hours: 14.94, w5Used: 78 });
+  const routeAgy5hCaution = decideRoute({
+    projectPolicy: policyWithClaude,
+    projectScope: scope,
+    codexPacing: codexFresh,
+    agyExternal: agy5hCautionExt,
+    nowMs: now
+  });
+  assert.notEqual(routeAgy5hCaution.reason, 'agy_end_of_window_drain');
+  assert.equal(routeAgy5hCaution.agy_usage_alert?.level, '5h_75_caution');
+
+  // 3) Claude independent pool mirrors AGY: 24h->95% (linear_quota_available=true even when > elapsedRatio*95%), 95% hard_stop, <=6h->100%
+  const claude18h = routeAgyDrain.agy_model_pools.claude;
+  assert.equal(claude18h.drain_window_active, true);
+  assert.equal(claude18h.buffer_unlocked, false);
+  assert.equal(claude18h.weekly_protect_used_percent, 95);
+  assert.equal(claude18h.buffer_percent, 5);
+  assert.equal(claude18h.usable_remaining_percent, 7);
+  assert.equal(claude18h.band, 'drain_window');
+  assert.equal(claude18h.stopped, false);
+  assert.equal(claude18h.linear_quota_available, true, '24h drain pool must not deadlock on linear target math');
+  assert.equal(claude18h.linear_remaining_percent, 7);
+
+  const claude18hAt95 = evaluateAgyModelPools({
+    agyUsage: { available: false },
+    agyExternal: makeAgyExt({ w7Used: 50, w7Hours: 100, poolUsed: 95, poolHours: 18 }),
+    projectPolicy: policyWithClaude,
+    nowMs: now
+  }).claude;
+  assert.equal(claude18hAt95.stopped, true);
+  assert.equal(claude18hAt95.band, 'hard_stop');
+  assert.equal(claude18hAt95.linear_quota_available, false);
+
+  const claude4hAt96 = evaluateAgyModelPools({
+    agyUsage: { available: false },
+    agyExternal: makeAgyExt({ w7Used: 50, w7Hours: 100, poolUsed: 96, poolHours: 4 }),
+    projectPolicy: policyWithClaude,
+    nowMs: now
+  }).claude;
+  assert.equal(claude4hAt96.buffer_unlocked, true);
+  assert.equal(claude4hAt96.weekly_protect_used_percent, 100);
+  assert.equal(claude4hAt96.buffer_percent, 0);
+  assert.equal(claude4hAt96.stopped, false);
+  assert.equal(claude4hAt96.band, 'buffer_unlocked_drain');
+  assert.equal(claude4hAt96.linear_quota_available, true);
+  assert.equal(claude4hAt96.linear_remaining_percent, 4);
+
+  const claude30hAt88 = evaluateAgyModelPools({
+    agyUsage: { available: false },
+    agyExternal: makeAgyExt({ w7Used: 50, w7Hours: 100, poolUsed: 88, poolHours: 30 }),
+    projectPolicy: policyWithClaude,
+    nowMs: now
+  }).claude;
+  assert.equal(claude30hAt88.drain_window_active, false);
+  assert.equal(claude30hAt88.buffer_unlocked, false);
+  assert.equal(claude30hAt88.weekly_protect_used_percent, 90);
+  assert.equal(claude30hAt88.linear_quota_available, false, '>24h pool keeps strict linear pacing cap');
+
+  // Unactivated 0% pool must never falsely enter 24h drain or 6h unlock
+  const claudeUnactivated = evaluateAgyModelPools({
+    agyUsage: { available: false },
+    agyExternal: makeAgyExt({ w7Used: 83.1, w7Hours: 14.94, poolUsed: 0, poolHours: null }),
+    projectPolicy: policyWithClaude,
+    nowMs: now
+  }).claude;
+  assert.equal(claudeUnactivated.window_active, false);
+  assert.equal(claudeUnactivated.drain_window_active, false);
+  assert.equal(claudeUnactivated.buffer_unlocked, false);
+  assert.equal(claudeUnactivated.weekly_protect_used_percent, 90);
+
+  // 4) Dual-drain urgency comparison: <=6h beats >6h; within same tier, higher %/h drain rate wins
+  const codex20hRem15 = evaluateCodexPacing(makeCodexReply(85, 20), policyWithClaude.pacing, now);
+  const agy3hRem10Ext = makeAgyExt({ w7Used: 90, w7Hours: 3 });
+  const dualAgyFinal = decideRoute({
+    projectPolicy: policyWithClaude,
+    projectScope: scope,
+    codexPacing: codex20hRem15,
+    agyExternal: agy3hRem10Ext,
+    nowMs: now
+  });
+  assert.equal(dualAgyFinal.preferred_engine, 'agy');
+  assert.equal(dualAgyFinal.reason, 'agy_end_of_window_drain');
+
+  const codex4hRem12 = evaluateCodexPacing(makeCodexReply(88, 4), policyWithClaude.pacing, now);
+  const agy18hRem15Ext = makeAgyExt({ w7Used: 80, w7Hours: 18 });
+  const dualCodexFinal = decideRoute({
+    projectPolicy: policyWithClaude,
+    projectScope: scope,
+    codexPacing: codex4hRem12,
+    agyExternal: agy18hRem15Ext,
+    nowMs: now
+  });
+  assert.equal(dualCodexFinal.preferred_engine, 'codex');
+  assert.equal(dualCodexFinal.reason, 'codex_end_of_window_drain');
+
+  const rateWinsAgy = compareEndOfWindowDrainUrgency(
+    { hours_until_reset: 20, remaining_percent: 10 }, // 0.5%/h
+    { window_7d: { hours_until_reset: 12, usable_remaining_percent: 20, buffer_unlock_window_hours: 6 } } // 1.67%/h
+  );
+  assert.equal(rateWinsAgy.winner, 'agy');
+
+  const rateWinsCodex = compareEndOfWindowDrainUrgency(
+    { hours_until_reset: 15, remaining_percent: 45 }, // 3%/h
+    { window_7d: { hours_until_reset: 12, usable_remaining_percent: 6, buffer_unlock_window_hours: 6 } } // 0.5%/h
+  );
+  assert.equal(rateWinsCodex.winner, 'codex');
+
+  // AGY drain still activates even when Codex pacing_delta is null
+  const codexNullDelta = { available: true, used_percent: 30, remaining_percent: 70, pacing_delta: null, band: 'balanced' };
+  const routeNullCodexDelta = decideRoute({
+    projectPolicy: policyWithClaude,
+    projectScope: scope,
+    codexPacing: codexNullDelta,
+    agyExternal: agyExpiringExt,
+    nowMs: now
+  });
+  assert.equal(routeNullCodexDelta.preferred_engine, 'agy');
+  assert.equal(routeNullCodexDelta.reason, 'agy_end_of_window_drain');
 });

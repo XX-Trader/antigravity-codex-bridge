@@ -284,7 +284,7 @@ Antigravity 切换回读：两个 MCP 入口均引用当前 main 所在的同一
 
 ## 双引擎负载均衡与 AGY 低成本多子代理
 
-桥接默认采用 `auto` 双引擎自动均衡模式（Codex 按本机 `routing-policy.json` 配置的 `pacing.plan_days`（仓库默认 5 天，运行时自动读取）等比例消耗 100% 预算曲线、AGY 主池与独立模型池默认 7 天 90% 上限并预留 10% 应急缓冲且在距周重置 $\le 6$ 小时内自动解锁剩余 10% 缓冲，同时叠加 5 小时窗口限制、单边 100% 耗尽跨端交接与双边分级兜底），也支持通过本机外部策略文件 `routing-policy.json`（位于默认运行目录的父目录，或由 `CODEX_EXECUTOR_ROUTING_CONFIG` 指定绝对路径，不进入 Git）随时切换为 `agy`（支持 `agy`/`AGY`/`Agy`/`antigravity` 缩写）或 `codex`（严格锁定模式），**无需重启 Antigravity 即可生效**。
+桥接默认采用 `auto` 双引擎自动均衡模式（Codex 按本机 `routing-policy.json` 配置的 `pacing.plan_days`（仓库默认 5 天，运行时自动读取）等比例消耗 100% 预算曲线并在距重置 $\le 24\text{h}$ 解锁至 100% 清仓、AGY 主池与独立模型池默认 7 天 90% 上限留 10% 缓冲，距周重置 $\le 24\text{h}$ 进入全面清仓放宽至 95% 留 5% 缓冲，距周重置 $\le 6\text{h}$ 解锁至 100% 全额清仓，同时叠加 5 小时窗口限制、单边 100% 耗尽跨端交接与双边分级兜底），也支持通过本机外部策略文件 `routing-policy.json`（位于默认运行目录的父目录，或由 `CODEX_EXECUTOR_ROUTING_CONFIG` 指定绝对路径，不进入 Git）随时切换为 `agy`（支持 `agy`/`AGY`/`Agy`/`antigravity` 缩写）或 `codex`（严格锁定模式），**无需重启 Antigravity 即可生效**。
 
 ### 跨窗口资源复用与共享额度机制
 
@@ -295,13 +295,13 @@ Antigravity 切换回读：两个 MCP 入口均引用当前 main 所在的同一
   - `codex_priority`（$\Delta \le -3\%$）：未达到等比例消耗线，优先 Codex；
   - `balanced`（$-3\% < \Delta \le +5\%$）：混合分流（Codex 主力/长后台/审核，AGY 低成本多子代理并行只读与中小改）；
   - `agy_priority`（$\Delta > +5\%$ 或 $U \ge 92\%$）：优先 AGY 低成本多子代理，保留 Codex 撑满周期；
-  - `codex_protected`（$97\% \le U < 100\%$）：保护 Codex，拦截普通新事项改走 AGY，仅允许单路在途收尾；
-  - `codex_drain`（距重置 $\le 12\text{h}$ 且剩余 $\ge 10\%$）：末期冲刺优先 Codex，减少过期浪费。
-- **AGY 官方 `agy /usage` 五桶探测 + 零浏览器弹窗防打扰 + 真实掉线告警 + 7 天 90% 上限（最后 6 小时自动解锁 10% 缓冲）+ 5 小时守卫**：
+  - `codex_protected`（常规期 $97\% \le U < 100\%$，或任意时段 $U \ge 100\%$ / `hard_limited`）：保护 Codex，常规期拦截普通新事项改走 AGY；距重置 $\le 24\text{h}$ 时保护线自动放开至 100%；
+  - `codex_drain`（距重置 $\le 24\text{h}$ 且剩余 $\ge 1\%$）：解锁 100% 上限并末期冲刺优先 Codex，减少过期浪费（双边同时进入清仓时按紧急度择优）。
+- **AGY 官方 `agy /usage` 五桶探测 + 零浏览器弹窗防打扰 + 真实掉线告警 + 分段到期清仓（平时 90% / ≤24h 95% / ≤6h 100%）+ 5 小时守卫**：
   - **官方 CLI 五桶自动接入（与 CC Switch 共用系统钥匙串登录、后台零弹窗）**：当本机安装官方 Antigravity CLI（`%LOCALAPPDATA%\agy\bin\agy.exe` 或 `PATH` 中的 `agy`）后，后台每 10 分钟（或任一桶到达 `reset_time`、或检测到 CC Switch `agy_accounts.json` 更新时间戳变化时）在纯 ASCII 隔离目录自动执行一次 `agy --print /usage --output-format json`（自动剥离 `GEMINI_API_KEY`/`GOOGLE_GEMINI_BASE_URL`、禁用自动更新控制台弹窗、挂载私有 `no-browser-bin` 物理拦截浏览器自动弹出，并在遇到 10 秒令牌刷新慢响应时自动执行最多 3 次阶梯退避静默重试）。原生解析 `gemini-5h`、`gemini-weekly`、`gemini-argon-wtu-weekly`、`3p-5h`、`3p-weekly` 五个官方额度桶与精确重置时间；未安装 CLI 时零报错回退至增量本地预算或手动快照。
   - **真实掉线与额度失联主动提醒（不强弹浏览器）**：通过 `--log-file` 区分“偶发代理抖动”与“真实授权失效（`invalid_grant` / 凭据缺失）”或“连续多轮额度查询失败（`quota_unreachable`）”。一旦确认真实掉线或连续查不到额度，立即淘汰过期旧快照，通过后台 Sidecar 发送单次去重的 Windows 托盘气泡告警并在对话上下文注入 `[AGY 账号与额度告警]` 提示用户在 CC Switch 重新授权/切号，或手动运行 `pwsh -NoProfile -File scripts/Mode.ps1 agy-login` 显式完成一次浏览器登录。
   - **5 小时滚动限制守卫**：结合官方 `gemini-5h` 桶与本地近 5 小时 429 限流检测（严格排除 401/403 认证错误及 `HTTP 503 No capacity available` 服务端瞬时容量抖动）。进入警戒区（默认 `75%`）时限速为混合均衡；达到保护线（默认 `88%`）、近期出现 429、标记 `agy_quota_hint=low` 或手动冷却且 Codex 仍有余量时，**`PreToolUse` 硬拦截 AGY 执行子代理/写操作（`[AGY_QUOTA_PROTECTED]`）并立刻交由 Codex 兜底**。
-  - **7 天 90% 上限与最后 6 小时自动解锁 10% 缓冲**：默认 `target_utilization = 90`、`weekly_protect_used_percent = 90`、`buffer_unlock_window_hours = 6`（可通过 `Mode.ps1 agy-budget --target 90 --weekly-protect 90 --unlock-hours 6` 调整）。距周重置 $> 6\text{h}$ 时严格保留 10% 主窗口救命缓冲，触及 90% 即硬停 AGY 执行交由 Codex 接管；**当距周重置剩余 $\le 6\text{h}$ 时，自动解锁剩余 10% 缓冲升至 100% 上限并切入 `agy_drain` 清仓消耗**，避免重置前浪费剩余额度。
+  - **7 天 90% 常规上限 + 分段到期清仓（≤24h 放宽至 95% / ≤6h 解锁 100%）**：默认 `target_utilization = 90`、`weekly_protect_used_percent = 90`、`drain_window_hours = 24`、`drain_protect_used_percent = 95`、`buffer_unlock_window_hours = 6`、`drain_min_remaining_percent = 1`（可通过 `Mode.ps1 agy-budget --target 90 --weekly-protect 90 --drain-hours 24 --drain-protect 95 --unlock-hours 6` 调整）。距周重置 $> 24\text{h}$ 时严格保留 10% 主窗口救命缓冲，触及 90% 即硬停 AGY 执行交由 Codex 接管；**距周重置剩余 $6\text{h} < t \le 24\text{h}$ 时进入全面清仓，保护线放宽至 95%（保留 5% 缓冲）并切入 `agy_drain`；当距周重置剩余 $\le 6\text{h}$ 时自动解锁最后 5% 升至 100% 全额清仓**，避免重置前浪费剩余额度。
 - **单边 100% 硬归零跨端交接与双端受限分级兜底**：
   - **Codex 100% 硬归零（`exhausted=true`）**：自动解除原事项粘性锁定与原生子代理锁定，`PreToolUse` 对所有 `codex_run`（含旧事项续接、`review_only=true`）返回 `[CODEX_EXHAUSTED_HANDOVER]` 引导 AGY 读取原任务 `codex_result` / `job.json` 与 Git 差异无缝接力完成（未经用户在 `prompt` 明确附带 `CODEX_ALLOW_EXTRA_CREDITS` 绝不静默消耗额外 Credits 或重置券）；同时 `strict` 先审后做门禁自动免除 `codex_run(review_only=true)` 防死锁。
   - **单边 0% 硬归零 + 另一边软缓冲**：绝不向 0% 一侧派单，自动进入有余量一侧的**应急省流模式**（`[AGY_EMERGENCY_RATIONING]` 拦截 `run_workflow` 批量扇出，并将执行子代理强制压至 `flash_lite` 最低成本档位）。
@@ -310,7 +310,7 @@ Antigravity 切换回读：两个 MCP 入口均引用当前 main 所在的同一
 ### 模型档位对齐、高缓存复用与量化最强思考
 
 - **AGY 对称执行档位与高缓存保活**（默认，可通过本机策略自定义）：`simple`/只读 `research` → `flash_lite`，`standard`（执行默认兜底）→ `flash`，`complex` → `pro`，`expert` → `inherit`。在 `auto`/`agy` 模式下，`PreToolUse` Hook 通过官方 `overwrite` 自动把未指定模型（或普通子任务误传 `inherit`）的 `invoke_subagent` 路由到低成本档位，防止误烧高配主模型；同模块内通过 `send_message` 长期复用同一低成本子代理以维持高缓存命中率。还可通过 `scripts/Mode.ps1 agy-models --standard ... --complex ... --expert ...` 在本机外部策略登记各档对应的 AGY 主对话模型名称（公开仓库默认为 `null`，不硬编码个人模型 ID）。
-- **量化策略研究最强思考与独立模型池硬停（含最后 6 小时自动解锁）**：可在本地策略中通过 `scripts/Mode.ps1 quant-thinking --model PRIMARY --general DEEP --backups BACKUP1,BACKUP2` 配置主思考模型与按优先级排列的备用思考链（不写入公开仓库代码）；并通过 `scripts/Mode.ps1 pool --name POOL --match KEYWORD --bucket-5h 3p-5h --bucket-7d 3p-weekly --weekly-protect 90 --unlock-hours 6 --5h-protect 88` 为单独计额的第三方/顶级模型池绑定官方额度桶、7 天 90% 线性硬停（平时留 10% 缓冲，距该池周重置 $\le 6\text{h}$ 自动解锁至 100%）与 5 小时保护线。一旦主思考模型所在池触及硬停线，`codex_quota` 与钩子会自动告警并按备用顺序切换至第一个可用备用模型。
+- **量化策略研究最强思考与独立模型池硬停（同步支持 ≤24h 95% / ≤6h 100% 分段清仓）**：可在本地策略中通过 `scripts/Mode.ps1 quant-thinking --model PRIMARY --general DEEP --backups BACKUP1,BACKUP2` 配置主思考模型与按优先级排列的备用思考链（不写入公开仓库代码）；并通过 `scripts/Mode.ps1 pool --name POOL --match KEYWORD --bucket-5h 3p-5h --bucket-7d 3p-weekly --weekly-protect 90 --drain-hours 24 --drain-protect 95 --unlock-hours 6 --5h-protect 88` 为单独计额的第三方/顶级模型池绑定官方额度桶、7 天 90% 线性硬停（常规期留 10% 缓冲，距该池周重置 $\le 24\text{h}$ 放宽至 95% 并放开清仓审查额度、$\le 6\text{h}$ 自动解锁至 100%）与 5 小时保护线。一旦主思考模型所在池触及硬停线，`codex_quota` 与钩子会自动告警并按备用顺序切换至第一个可用备用模型。
 
 ### AGY 黄金混血审核与智能防死循环门禁
 

@@ -52,13 +52,13 @@ function usage() {
     '  reset-project --project ABS_PATH [--config MCP_JSON] [--policy POLICY_JSON]',
     '  agy-hint --level plenty|normal|low [--config MCP_JSON] [--policy POLICY_JSON]',
     '  agy-quota [--weekly-used PCT] [--weekly-reset ISO] [--5h-used PCT] [--5h-reset ISO] [--clear]',
-    '  agy-budget [--tokens-5h N] [--tokens-7d N] [--weekly-reset ISO] [--target PCT] [--weekly-protect PCT] [--5h-caution PCT] [--5h-protect PCT] [--clear]',
-    '  codex-pacing [--days N] [--target PCT] [--ahead-max N] [--high-max N] [--protect-max N] [--policy POLICY_JSON]',
+    '  agy-budget [--tokens-5h N] [--tokens-7d N] [--weekly-reset ISO] [--target PCT] [--weekly-protect PCT] [--drain-hours N] [--drain-protect PCT] [--drain-min-remaining PCT] [--unlock-hours N] [--5h-caution PCT] [--5h-protect PCT] [--clear]',
+    '  codex-pacing [--days N] [--target PCT] [--drain-hours N] [--drain-min-remaining PCT] [--ahead-max N] [--high-max N] [--protect-max N] [--policy POLICY_JSON]',
     '  agy-review-gate --level off|advisory|strict [--project ABS_PATH] [--valid-hours N] [--max-same N] [--max-total N]',
     '  reset-agy-guard [--conversation UUID] [--policy POLICY_JSON]',
     '  quant-thinking [--model NAME] [--general NAME] [--backups A,B] [--clear] [--config MCP_JSON] [--policy POLICY_JSON]',
     '  agy-models [--standard NAME] [--complex NAME] [--expert NAME] [--clear] [--policy POLICY_JSON]',
-    '  pool --name POOL [--match TEXT] [--review-model MODEL] [--default-model MODEL] [--weekly-protect PCT] [--unlock-hours N] [--5h-caution PCT] [--5h-protect PCT] [--tokens-5h N] [--tokens-7d N] [--weekly-used PCT] [--weekly-reset ISO] [--5h-used PCT] [--5h-reset ISO] [--clear-snapshot] [--remove]',
+    '  pool --name POOL [--match TEXT] [--review-model MODEL] [--default-model MODEL] [--weekly-protect PCT] [--drain-hours N] [--drain-protect PCT] [--unlock-hours N] [--5h-caution PCT] [--5h-protect PCT] [--tokens-5h N] [--tokens-7d N] [--weekly-used PCT] [--weekly-reset ISO] [--5h-used PCT] [--5h-reset ISO] [--clear-snapshot] [--remove]',
     '  pool-run --pool POOL [--model MODEL] [--exec-mode plan|auto|accept-edits] [--cwd ABS_PATH] [--conversation UUID] [--prompt TEXT | --prompt-file UTF8_FILE] [--force]',
     '  tier [--simple MODEL] [--standard MODEL] [--complex MODEL] [--expert MODEL] [--enforce-low-cost true|false]',
     '  cooldown --engine codex|agy --minutes N [--reason TEXT]',
@@ -463,6 +463,21 @@ async function run(argv) {
       if (!Number.isFinite(n) || n < 0 || n > 72) throw new Error('--unlock-hours must be in 0..72');
       ap.buffer_unlock_window_hours = n;
     }
+    if (opts['drain-hours'] !== undefined) {
+      const n = Number(opts['drain-hours']);
+      if (!Number.isFinite(n) || n < 0 || n > 72) throw new Error('--drain-hours must be in 0..72');
+      ap.drain_window_hours = n;
+    }
+    if (opts['drain-protect'] !== undefined) {
+      const n = Number(opts['drain-protect']);
+      if (!Number.isFinite(n) || n < 60 || n > 100) throw new Error('--drain-protect must be in 60..100');
+      ap.drain_protect_used_percent = n;
+    }
+    if (opts['drain-min-remaining'] !== undefined) {
+      const n = Number(opts['drain-min-remaining']);
+      if (!Number.isFinite(n) || n < 1 || n > 80) throw new Error('--drain-min-remaining must be in 1..80');
+      ap.drain_min_remaining_percent = n;
+    }
     current.agy_pacing = ap;
     const saved = saveRoutingPolicy(policyFile, current);
     return JSON.stringify({ state: 'updated', policy_path: saved.path, agy_pacing: saved.agy_pacing }, null, 2);
@@ -480,6 +495,16 @@ async function run(argv) {
       if (!Number.isFinite(n) || n < 10 || n > 100) throw new Error('--target must be a number in 10..100');
       p.target_utilization = n;
     }
+    if (opts['drain-hours'] !== undefined) {
+      const n = Number(opts['drain-hours']);
+      if (!Number.isFinite(n) || n < 0 || n > 72) throw new Error('--drain-hours must be in 0..72');
+      p.drain_window_hours = n;
+    }
+    if (opts['drain-min-remaining'] !== undefined) {
+      const n = Number(opts['drain-min-remaining']);
+      if (!Number.isFinite(n) || n < 1 || n > 80) throw new Error('--drain-min-remaining must be in 1..80');
+      p.drain_min_remaining_percent = n;
+    }
     for (const [flag, key] of [['ahead-max', 'ahead_max_concurrent'], ['high-max', 'high_max_concurrent'], ['protect-max', 'protect_max_concurrent']]) {
       if (opts[flag] !== undefined) {
         if (String(opts[flag]).toLowerCase() === 'none') { p[key] = null; continue; }
@@ -488,8 +513,8 @@ async function run(argv) {
         p[key] = Math.floor(n);
       }
     }
-    if (opts.days === undefined && opts.target === undefined && opts['ahead-max'] === undefined && opts['high-max'] === undefined && opts['protect-max'] === undefined) {
-      throw new Error('Specify --days, --target, --ahead-max, --high-max, or --protect-max');
+    if (opts.days === undefined && opts.target === undefined && opts['drain-hours'] === undefined && opts['drain-min-remaining'] === undefined && opts['ahead-max'] === undefined && opts['high-max'] === undefined && opts['protect-max'] === undefined) {
+      throw new Error('Specify --days, --target, --drain-hours, --drain-min-remaining, --ahead-max, --high-max, or --protect-max');
     }
     current.pacing = p;
     const saved = saveRoutingPolicy(policyFile, current);
@@ -571,6 +596,8 @@ async function run(argv) {
       return n;
     };
     if (opts['weekly-protect'] !== undefined) next.weekly_protect_used_percent = parseRange('weekly-protect', 50, 100);
+    if (opts['drain-hours'] !== undefined) next.drain_window_hours = parseRange('drain-hours', 0, 72);
+    if (opts['drain-protect'] !== undefined) next.drain_protect_used_percent = parseRange('drain-protect', 50, 100);
     if (opts['unlock-hours'] !== undefined) next.buffer_unlock_window_hours = parseRange('unlock-hours', 0, 72);
     if (opts['5h-caution'] !== undefined) next.window_5h_caution_percent = parseRange('5h-caution', 30, 99);
     if (opts['5h-protect'] !== undefined) next.window_5h_protect_percent = parseRange('5h-protect', 40, 100);

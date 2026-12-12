@@ -5,7 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { DEFAULT_DIFF_REVIEW, DEFAULT_HANDOFF } = require('./param-catalog.cjs');
-const { saveAtomic } = require('./routing-policy.cjs');
+const { saveAtomic, compareEndOfWindowDrainUrgency } = require('./routing-policy.cjs');
 const { defaultGuardStatePath, loadGuardState, withGuardLock } = require('./agy-guard.cjs');
 const {
   hasActiveCodexTaskForConversation,
@@ -491,11 +491,15 @@ function evaluateReviewPoolEligibility(pool, agyModelPools = null) {
   }
   if (st.linear_quota_available === true) {
     const daysPart = typeof st.remaining_days === 'number' ? `剩余 ${st.remaining_days} 天` : '窗口未激活';
-    const linPart = typeof st.linear_remaining_percent === 'number' ? `线性余量 ${st.linear_remaining_percent}%` : '线性额度充足';
+    const linPart = st.buffer_unlocked
+      ? `≤${st.buffer_unlock_window_hours ?? 6}h已解锁100%清仓，可用余量 ${st.usable_remaining_percent ?? st.linear_remaining_percent ?? '?'}%`
+      : (st.drain_window_active
+        ? `≤${st.drain_window_hours ?? 24}h清仓放宽至${st.weekly_protect_used_percent ?? 95}%，可用余量 ${st.usable_remaining_percent ?? st.linear_remaining_percent ?? '?'}%`
+        : (typeof st.linear_remaining_percent === 'number' ? `线性余量 ${st.linear_remaining_percent}%` : '线性额度充足'));
     return {
       eligible: true,
       poolState: st,
-      okNote: `${pool.poolName} 池具备线性审核额度（${daysPart}，${linPart}）`,
+      okNote: `${pool.poolName} 池具备审核额度（${daysPart}，${linPart}）`,
       blockNote: null
     };
   }
@@ -549,6 +553,25 @@ function pickQuotaPreferredEngine({ codexPacing = null, agyPacing = null, prefer
     return {
       engine: 'gemini',
       note: codexRem !== null ? `Codex 处于保护线（余量 ${codexRem}%），优先 Gemini 强模型审核` : 'Codex 处于保护线，优先 Gemini 强模型审核'
+    };
+  }
+  const codexDraining = Boolean(codexPacing?.available && codexPacing.band === 'codex_drain' && !codexProtected);
+  const agyDraining = Boolean(agyPacing?.window_7d?.available && agyPacing.window_7d.band === 'agy_drain' && !agyConstrained && !agyPacing?.caution);
+  if (codexDraining || agyDraining) {
+    const drainWinner = (codexDraining && agyDraining)
+      ? compareEndOfWindowDrainUrgency(codexPacing, agyPacing).winner
+      : (codexDraining ? 'codex' : 'agy');
+    if (drainWinner === 'agy') {
+      const hrs = agyPacing.window_7d.hours_until_reset;
+      const cap = agyPacing.window_7d.protect_used_percent;
+      return {
+        engine: 'gemini',
+        note: `Gemini 处于到期清仓期（距重置 ${hrs ?? '?'}h，上限 ${cap ?? 95}%，可用余量 ${agyUsable7d ?? agyRem ?? '?'}%），优先 Gemini 强模型审核消化即将过期额度`
+      };
+    }
+    return {
+      engine: 'codex',
+      note: `Codex 处于到期清仓期（距重置 ${codexPacing.hours_until_reset ?? '?'}h，余量 ${codexRem ?? '?'}%），优先 Codex 强审消化即将过期额度`
     };
   }
   const codexDelta = typeof codexPacing?.pacing_delta === 'number' && Number.isFinite(codexPacing.pacing_delta)

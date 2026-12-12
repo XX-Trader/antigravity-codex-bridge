@@ -954,3 +954,116 @@ test('80 KiB diff truncation prioritizes quant/high-risk files, avoids UTF-8 spl
   assert.equal(omittedRes.truncated, true);
   assert.deepEqual(omittedRes.omittedFiles, ['src/giant_over_2mb.js']);
 });
+
+test('diff-review reviewer selection prioritizes draining engine (<=24h) and honors Claude pool 24h/6h drain eligibility', t => {
+  const { root, project, data, policyPath } = makeGitFixture(t);
+  const storageDir = path.join(root, 'handoffs');
+  const policyGeneral = {
+    review_category: 'general',
+    agy_host_models: { standard: 'hydrogen', complex: 'neon', expert: 'carbon' },
+    agy_model_pools: {
+      claude: { match: 'claude', review_model: 'claude-opus-5-5-high', default_model: 'claude-sonnet-5-5-high' }
+    }
+  };
+  fs.mkdirSync(path.join(project, 'src', 'strategies'), { recursive: true });
+  fs.writeFileSync(
+    path.join(project, 'src', 'strategies', 'alpha_model.py'),
+    Array.from({ length: 45 }, (_, i) => `val_${i} = ${i} * 0.5`).join('\n') + '\n',
+    'utf8'
+  );
+
+  // 1) AGY in 24h drain (83.1% used, 14.94h left, cap 95%) beats fresh Codex (0% used, 165h left)
+  const pktAgyDrain = buildReviewDiffPacket({
+    projectRoot: project,
+    scope: { project, data, review_category: 'general' },
+    projectPolicy: policyGeneral,
+    policyPath,
+    storageDir,
+    modelName: 'gemini-4-neon-high',
+    codexExhausted: false,
+    codexPacing: { available: true, used_percent: 0, remaining_percent: 100, pacing_delta: -1.59, hours_until_reset: 165.71, band: 'balanced' },
+    agyPacing: {
+      limited: false,
+      caution: false,
+      exhausted: false,
+      window_5h: { used_percent: 7.24, status: 'ok' },
+      window_7d: { available: true, used_percent: 83.1, usable_remaining_percent: 11.9, protect_used_percent: 95, pacing_delta: 1.1, hours_until_reset: 14.94, band: 'agy_drain', drain_window_active: true, buffer_unlock_window_hours: 6 }
+    },
+    nowMs: BASE_NOW + 2000
+  });
+  assert.match(pktAgyDrain.recommended_reviewer, /Independent Diff Reviewer/);
+  assert.match(pktAgyDrain.recommended_reviewer, /Gemini 处于到期清仓期/);
+
+  // 2) Codex in 24h drain (96% used, 10h left) beats fresh AGY (20% used, 120h left)
+  const pktCodexDrain = buildReviewDiffPacket({
+    projectRoot: project,
+    scope: { project, data, review_category: 'general' },
+    projectPolicy: policyGeneral,
+    policyPath,
+    storageDir,
+    modelName: 'gemini-4-neon-high',
+    codexExhausted: false,
+    codexPacing: { available: true, used_percent: 96, remaining_percent: 4, pacing_delta: 0, hours_until_reset: 10, band: 'codex_drain' },
+    agyPacing: {
+      limited: false,
+      caution: false,
+      exhausted: false,
+      window_5h: { used_percent: 10, status: 'ok' },
+      window_7d: { available: true, used_percent: 20, usable_remaining_percent: 70, protect_used_percent: 90, pacing_delta: -5, hours_until_reset: 120, band: 'agy_priority', buffer_unlock_window_hours: 6 }
+    },
+    nowMs: BASE_NOW + 2100
+  });
+  assert.match(pktCodexDrain.recommended_reviewer, /^codex_run\(review_only=true\)/);
+  assert.match(pktCodexDrain.recommended_reviewer, /Codex 处于到期清仓期/);
+
+  // 3) Dual drain: AGY in final 3h beats Codex with 20h left
+  const pktDualDrainAgy = buildReviewDiffPacket({
+    projectRoot: project,
+    scope: { project, data, review_category: 'general' },
+    projectPolicy: policyGeneral,
+    policyPath,
+    storageDir,
+    modelName: 'gemini-4-neon-high',
+    codexExhausted: false,
+    codexPacing: { available: true, used_percent: 85, remaining_percent: 15, hours_until_reset: 20, band: 'codex_drain' },
+    agyPacing: {
+      limited: false,
+      caution: false,
+      exhausted: false,
+      window_5h: { used_percent: 10, status: 'ok' },
+      window_7d: { available: true, used_percent: 90, usable_remaining_percent: 10, protect_used_percent: 100, hours_until_reset: 3, band: 'agy_drain', buffer_unlocked: true, buffer_unlock_window_hours: 6 }
+    },
+    nowMs: BASE_NOW + 2200
+  });
+  assert.match(pktDualDrainAgy.recommended_reviewer, /Independent Diff Reviewer/);
+  assert.match(pktDualDrainAgy.recommended_reviewer, /Gemini 处于到期清仓期/);
+
+  // 4) Quant strategy coding with Claude pool in 24h drain (95% cap, linear_quota_available=true) surfaces drain eligibility note
+  const pktClaudeDrain = buildReviewDiffPacket({
+    projectRoot: project,
+    scope: { project, data, review_category: 'quant' },
+    projectPolicy: { ...policyGeneral, review_category: 'quant' },
+    policyPath,
+    storageDir,
+    modelName: 'gemini-4-carbon-high',
+    codexExhausted: false,
+    agyModelPools: {
+      claude: {
+        window_active: true,
+        weekly_used_percent: 88,
+        weekly_protect_used_percent: 95,
+        usable_remaining_percent: 7,
+        remaining_days: 0.75,
+        linear_remaining_percent: 7,
+        linear_quota_available: true,
+        drain_window_active: true,
+        drain_window_hours: 24,
+        buffer_unlocked: false,
+        stopped: false
+      }
+    },
+    nowMs: BASE_NOW + 2300
+  });
+  assert.match(pktClaudeDrain.recommended_reviewer, /pool-run --pool claude/);
+  assert.match(pktClaudeDrain.recommended_reviewer, /≤24h清仓放宽至95%/);
+});

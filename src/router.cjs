@@ -363,11 +363,15 @@ function contextHook(payload, projects, options = {}) {
       ? '已硬停'
       : st.caution
         ? (!st.linear_quota_available ? '5h警戒/无线性额度禁审' : '5h警戒')
-        : st.band === 'ahead_of_pace'
-          ? '超前建议控速/无线性额度禁审'
-          : (!st.linear_quota_available
-            ? '无线性额度禁审'
-            : (st.window_active === false ? '未激活可用' : '可审可用'));
+        : st.band === 'buffer_unlocked_drain'
+          ? `≤${st.buffer_unlock_window_hours ?? 6}h已解锁100%清仓可用`
+          : st.band === 'drain_window'
+            ? `≤${st.drain_window_hours ?? 24}h清仓放宽至${st.weekly_protect_used_percent}%可用`
+            : st.band === 'ahead_of_pace'
+              ? '超前建议控速/无线性额度禁审'
+              : (!st.linear_quota_available
+                ? '无线性额度禁审'
+                : (st.window_active === false ? '未激活可用' : '可审可用'));
     const modelTag = st.review_model ? `，本地直调=${st.review_model}` : '';
     return `${name}池(${pctText}，≥${st.weekly_protect_used_percent}%硬停留${st.buffer_percent}%缓冲，${h5Text}，状态=${stateLabel}${modelTag})`;
   });
@@ -377,11 +381,15 @@ function contextHook(payload, projects, options = {}) {
     : '';
   const agyTargetPct = projectPolicy.agy_pacing?.target_utilization ?? 90;
   const agyBufferPct = Math.max(0, Math.round((100 - (projectPolicy.agy_pacing?.weekly_protect_used_percent ?? 90)) * 100) / 100);
+  const agyDrainHours = projectPolicy.agy_pacing?.drain_window_hours ?? 24;
+  const agyDrainProtect = projectPolicy.agy_pacing?.drain_protect_used_percent ?? 95;
+  const agyUnlockHours = projectPolicy.agy_pacing?.buffer_unlock_window_hours ?? 6;
+  const codexDrainHours = projectPolicy.pacing?.drain_window_hours ?? 24;
   const lines = [
     `[双引擎路由状态] ${route.summary_line}`,
     isUnregistered
       ? `执行模式：本机 Antigravity 直接执行（当前项目未登记 Codex 执行根，默认直接在 AGY 内灵活完成，不强制走 Codex；如需启用 Codex 派发与独立只读审核，可随时使用 Setup.ps1 登记项目）。`
-      : `执行模式：${route.mode}（支持缩写 agy/AGY/Agy 与 codex；用户显式点名优先；同事项粘性锁定单执行端；Codex 按 ${projectPolicy.pacing?.plan_days ?? 5} 天 100% 等比例消化、AGY 默认只用 ${agyTargetPct}% 额度并预留 ${agyBufferPct}% 应急缓冲且叠加 5 小时窗口限制，AGY 触及缓冲线/5h受限时由 Codex 兜底；凡需 Codex 原生子代理协作或依赖 Codex 原生子会话契约的任务固定留 Codex 执行）。`,
+      : `执行模式：${route.mode}（支持缩写 agy/AGY/Agy 与 codex；用户显式点名优先；同事项粘性锁定单执行端；Codex 按 ${projectPolicy.pacing?.plan_days ?? 5} 天 100% 等比例消化（距重置≤${codexDrainHours}h 解锁 100% 全面清仓）、AGY 及独立池平时用 ${agyTargetPct}% 留 ${agyBufferPct}% 缓冲（距重置≤${agyDrainHours}h 全面清仓放宽至 ${agyDrainProtect}%、≤${agyUnlockHours}h 解锁 100%）且叠加 5 小时窗口限制，AGY 触及缓冲线/5h受限时由 Codex 兜底；凡需 Codex 原生子代理协作或依赖 Codex 原生子会话契约的任务固定留 Codex 执行）。`,
     `AGY 低成本多子代理分层与保缓存：simple/research→${projectPolicy.agy_tiers.simple}，standard(默认)→${projectPolicy.agy_tiers.standard}，complex→${projectPolicy.agy_tiers.complex}，expert→${projectPolicy.agy_tiers.expert}；同模块内通过 send_message 长期复用同一个低成本子代理以维持高缓存命中率，避免高配主会话亲自跑长循环或每次小改冷启动新子代理；Codex 未达保护线时，极轻量机械任务优先 Codex simple；批量扇出用 run_workflow，并行写用 Workspace="share"，Git 串行收口。`,
     ...(hostMapParts.length ? [`AGY 本机主对话档位对照：${hostMapParts.join('，')}${projectPolicy.thinking_backups?.length ? `；顶配备用顺序：${projectPolicy.thinking_backups.join(' → ')}` : ''}（整段常规开发留 AGY 主对话执行时优先切 standard 档位）。`] : []),
     ...(poolLines.length ? [`AGY 独立模型池保护与本地直调：${poolLines.join('；')}${poolInvokeHint}。`] : []),
