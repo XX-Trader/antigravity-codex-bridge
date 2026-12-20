@@ -369,9 +369,26 @@ function release(file, id) {
   const { root } = layout(file), slot = path.join(root, 'active.json');
   if (fs.existsSync(slot) && read(slot).id === id) fs.unlinkSync(slot);
 }
-module.exports = { identity, killOwned, inspect, wait, start, enqueue, resolveControlledId, activate, release, contained, write, createLogAppender, MAX_META_BYTES, MAX_REQUEST_BYTES, MAX_JOB_BYTES };
+function resolveStartJobFile(env = process.env, explicitJobFile = null) {
+  if (env.CODEX_EXECUTOR_BACKGROUND_JOB) return env.CODEX_EXECUTOR_BACKGROUND_JOB;
+  if (explicitJobFile && env.CODEX_EXECUTOR_BACKGROUND_ROOT) {
+    const base = fs.realpathSync(env.CODEX_EXECUTOR_BACKGROUND_ROOT);
+    const resolved = contained(base, explicitJobFile);
+    const rel = path.relative(base, resolved);
+    if (!/^[a-f0-9]{24}[\\/]job\.json$/.test(rel)) {
+      throw new Error('Background launcher job path must reference <job_id>/job.json directly under jobs root');
+    }
+    return resolved;
+  }
+  throw new Error('Background launcher requires a bridge-owned job environment');
+}
+module.exports = { identity, killOwned, inspect, wait, start, enqueue, resolveControlledId, activate, release, contained, write, createLogAppender, resolveStartJobFile, MAX_META_BYTES, MAX_REQUEST_BYTES, MAX_JOB_BYTES };
 if (require.main === module) {
   const action = process.argv[2], input = process.argv[3];
-  const run = action === '--start' ? enqueue(process.env.CODEX_EXECUTOR_BACKGROUND_JOB, input).then(value => console.log('[CODEX_BACKGROUND_WAIT]\n' + JSON.stringify(value))) : action === '--supervise' ? supervise(input) : Promise.reject(new Error('Unknown background action'));
+  const jobArgIdx = process.argv.indexOf('--job');
+  const explicitJob = jobArgIdx !== -1 ? process.argv[jobArgIdx + 1] : null;
+  const run = action === '--start'
+    ? Promise.resolve().then(() => enqueue(resolveStartJobFile(process.env, explicitJob), input)).then(value => console.log('[CODEX_BACKGROUND_WAIT]\n' + JSON.stringify(value)))
+    : action === '--supervise' ? supervise(input) : Promise.reject(new Error('Unknown background action'));
   run.catch(e => { if (action === '--supervise') { try { fs.writeFileSync(path.join(path.dirname(input), 'startup-error.txt'), e.stack, 'utf8'); } catch {} } console.error(e.stack); process.exitCode = 1; });
 }

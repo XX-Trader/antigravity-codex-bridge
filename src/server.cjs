@@ -8,9 +8,11 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const readline = require('node:readline');
 const { spawn, spawnSync } = require('node:child_process');
-const { executionReport, loopState, takeover } = require('./loop-guard.cjs');
+const { executionReport, loopState, takeover, captureWorkspaceFingerprint, isLoopFailure } = require('./loop-guard.cjs');
 const backgroundTask = require('./background.cjs');
 const { startUsage, recordUsage, usageFields } = require('./usage.cjs');
+const { buildCodexInstruction, buildCodexExecArgs, isDirectNativeExecutable } = require('./codex-prompt.cjs');
+const { AppServerClient, runAppServerAttempt, startSharedRunnerDaemon, sendRunnerIpcRequest, runnerDescriptorPath } = require('./app-server-pool.cjs');
 const { ModelPolicyError, selectedModel, modelPolicy, executionRoute, assertAvailable, validateJobModels, unsupportedModel } = require('./model-policy.cjs');
 const {
   defaultPolicyPath,
@@ -36,6 +38,15 @@ const {
   writeQuotaCache
 } = require('./routing-policy.cjs');
 const { defaultGuardStatePath, readGuardQuotaCooldown, clearGuardQuotaCooldown } = require('./agy-guard.cjs');
+const {
+  MAX_ACTIVE_PROJECTS,
+  MAX_CONFIGURED_PROJECTS,
+  normalizePathKey,
+  inspectDirectory,
+  inspectProjectEntry,
+  inspectRegisteredProjects,
+  skippedProjectSummary
+} = require('./project-registry.cjs');
 
 const terminal = new Set(['completed', 'failed', 'cancelled', 'timed_out', 'needs_input', 'blocked', 'execution_blocked', 'review_revise', 'review_needs_evidence']);
 const capacityMessage = 'Selected model is at capacity. Please try a different model';
@@ -460,11 +471,7 @@ function tail(file, bytes = 16000) {
     return data.toString('utf8');
   } finally { fs.closeSync(fd); }
 }
-function config(env = process.env) {
-  const project = fs.realpathSync(env.CODEX_EXECUTOR_PROJECT || process.cwd());
-  const root = env.CODEX_EXECUTOR_DATA;
-  if (!root || !path.isAbsolute(root) || !fs.existsSync(root)) throw new Error('CODEX_EXECUTOR_DATA must be an existing absolute runtime directory');
-  const data = fs.realpathSync(root);
+function config(env = process.env, options = {}) {
   const entry = env.CODEX_EXECUTOR_ENTRY;
   if (!entry || !path.isAbsolute(entry)) throw new Error('CODEX_EXECUTOR_ENTRY must name the absolute Codex executable or PowerShell entry point');
   if (!fs.existsSync(entry)) throw new Error(`Codex CLI entry does not exist: ${entry}`);
@@ -476,37 +483,138 @@ function config(env = process.env) {
   if (env.CODEX_EXECUTOR_SERVICE_TIER && !['fast', 'default'].includes(env.CODEX_EXECUTOR_SERVICE_TIER)) throw new Error('service tier must be default; fast is disabled');
   const service_tier = 'default'; // Legacy fast requests cannot override the bridge-wide normal-mode gate.
   if (env.CODEX_EXECUTOR_ALLOW_SANDBOX !== undefined && !['0', '1'].includes(env.CODEX_EXECUTOR_ALLOW_SANDBOX)) throw new Error('CODEX_EXECUTOR_ALLOW_SANDBOX must be 0 or 1');
-  const settings = { project, data, entry, pwsh: env.CODEX_EXECUTOR_PWSH || 'pwsh.exe', model: env.CODEX_EXECUTOR_MODEL ? selectedModel(env.CODEX_EXECUTOR_MODEL, model_aliases) : null, model_aliases, reasoning_effort, service_tier, web_search: 'live', allow_sandbox: env.CODEX_EXECUTOR_ALLOW_SANDBOX === '1' };
-  settings.review_category = env.CODEX_EXECUTOR_REVIEW_CATEGORY || 'general';
-  settings.review_config_file = env.CODEX_EXECUTOR_REVIEW_CONFIG || null;
+  const baseSettings = { entry, pwsh: env.CODEX_EXECUTOR_PWSH || 'pwsh.exe', model: env.CODEX_EXECUTOR_MODEL ? selectedModel(env.CODEX_EXECUTOR_MODEL, model_aliases) : null, model_aliases, reasoning_effort, service_tier, web_search: 'live', allow_sandbox: env.CODEX_EXECUTOR_ALLOW_SANDBOX === '1' };
+  baseSettings.review_category = env.CODEX_EXECUTOR_REVIEW_CATEGORY || 'general';
+  baseSettings.review_config_file = env.CODEX_EXECUTOR_REVIEW_CONFIG || null;
   if (env.CODEX_EXECUTOR_ROUTING_CONFIG && !path.isAbsolute(env.CODEX_EXECUTOR_ROUTING_CONFIG)) throw new Error('CODEX_EXECUTOR_ROUTING_CONFIG must be an absolute file path');
-  settings.routing_config_file = env.CODEX_EXECUTOR_ROUTING_CONFIG || null;
-  if (!['general', 'quant'].includes(settings.review_category)) throw new Error('Invalid review category');
-  settings.review_models = Object.fromEntries([['general', env.CODEX_EXECUTOR_REVIEW_MODEL], ['quant', env.CODEX_EXECUTOR_QUANT_REVIEW_MODEL]].filter(([, value]) => value).map(([key, value]) => [key, selectedModel(value, model_aliases)]));
-  Object.assign(settings, modelPolicy(env, model_aliases));
-  if (settings.execution_models) {
-    if (settings.model && settings.model !== settings.execution_models.standard) throw new ModelPolicyError('Configured default model must match the standard execution tier');
-    settings.model ||= settings.execution_models.standard;
-    if (!settings.review_models.general || !settings.review_models.quant) throw new ModelPolicyError('Configure both general and quant review roles');
+  baseSettings.routing_config_file = env.CODEX_EXECUTOR_ROUTING_CONFIG || null;
+  if (!['general', 'quant'].includes(baseSettings.review_category)) throw new Error('Invalid review category');
+  baseSettings.review_models = Object.fromEntries([['general', env.CODEX_EXECUTOR_REVIEW_MODEL], ['quant', env.CODEX_EXECUTOR_QUANT_REVIEW_MODEL]].filter(([, value]) => value).map(([key, value]) => [key, selectedModel(value, model_aliases)]));
+  Object.assign(baseSettings, modelPolicy(env, model_aliases));
+  if (baseSettings.execution_models) {
+    if (baseSettings.model && baseSettings.model !== baseSettings.execution_models.standard) throw new ModelPolicyError('Configured default model must match the standard execution tier');
+    baseSettings.model ||= baseSettings.execution_models.standard;
+    if (!baseSettings.review_models.general || !baseSettings.review_models.quant) throw new ModelPolicyError('Configure both general and quant review roles');
   }
-  if (env.CODEX_EXECUTOR_PROJECTS) {
+  if (env.CODEX_EXECUTOR_PROJECTS !== undefined && env.CODEX_EXECUTOR_PROJECTS !== '') {
     const projects = JSON.parse(env.CODEX_EXECUTOR_PROJECTS);
-    if (!Array.isArray(projects) || !projects.length || projects.length > 20) throw new Error('Register 1..20 explicit project roots');
+    if (!Array.isArray(projects) || projects.length > MAX_CONFIGURED_PROJECTS) throw new Error(`Register 0..${MAX_CONFIGURED_PROJECTS} explicit project roots`);
     if (projects.some(p => !p || typeof p.project !== 'string' || typeof p.data !== 'string' || !path.isAbsolute(p.project) || !path.isAbsolute(p.data))) throw new Error('Project/data roots must be explicit absolute paths');
     if (projects.some(p => p.review_category !== undefined && !['general', 'quant'].includes(p.review_category))) throw new Error('Project review_category must be general or quant');
-    settings.projects = projects.map(p => config({ ...env, CODEX_EXECUTOR_PROJECTS: '', CODEX_EXECUTOR_PROJECT: p.project, CODEX_EXECUTOR_DATA: p.data, CODEX_EXECUTOR_REVIEW_CATEGORY: p.review_category || settings.review_category }));
-    const roots = new Set(settings.projects.map(p => p.project.toLowerCase()));
-    const dataRoots = new Set(settings.projects.map(p => p.data.toLowerCase()));
-    if (roots.size !== projects.length || dataRoots.size !== projects.length || !settings.projects.some(p => p.project === project)) throw new Error('Project roots/data must be unique and include the default project');
-    if (settings.projects.some(a => path.parse(a.project).root === a.project || settings.projects.some(b => a !== b && inside(a.project, b.project)))) throw new Error('Do not register a drive root or overlapping projects');
+    const { active, skipped } = inspectRegisteredProjects(projects, baseSettings.review_category);
+    if (active.length > MAX_ACTIVE_PROJECTS) throw new Error(`Register at most ${MAX_ACTIVE_PROJECTS} active project roots`);
+    const activeSettings = active.map(item => ({
+      ...baseSettings,
+      project: item.project,
+      data: item.data,
+      review_category: item.review_category
+    }));
+    const roots = new Set(activeSettings.map(p => normalizePathKey(p.project)));
+    const dataRoots = new Set(activeSettings.map(p => normalizePathKey(p.data)));
+    if (roots.size !== activeSettings.length || dataRoots.size !== activeSettings.length) throw new Error('Project roots/data must be unique and include the default project');
+    if (activeSettings.some(a => path.parse(a.project).root === a.project || activeSettings.some(b => a !== b && inside(a.project, b.project)))) throw new Error('Do not register a drive root or overlapping projects');
+
+    let resolvedProject = activeSettings[0]?.project || null;
+    let resolvedData = activeSettings[0]?.data || null;
+    if (env.CODEX_EXECUTOR_PROJECT) {
+      const defProj = inspectDirectory(env.CODEX_EXECUTOR_PROJECT);
+      if (defProj.ok) {
+        const matchedDefault = activeSettings.find(p => samePath(p.project, defProj.realpath));
+        const inSkipped = skipped.some(s => normalizePathKey(s.project) === normalizePathKey(defProj.realpath) || normalizePathKey(s.configured_project) === normalizePathKey(env.CODEX_EXECUTOR_PROJECT));
+        if (matchedDefault) {
+          resolvedProject = matchedDefault.project;
+          resolvedData = matchedDefault.data;
+        } else if (projects.length > 0 && !inSkipped) {
+          throw new Error('Project roots/data must be unique and include the default project');
+        }
+      }
+    }
+    if (!resolvedData && env.CODEX_EXECUTOR_DATA) {
+      const defData = inspectDirectory(env.CODEX_EXECUTOR_DATA);
+      if (defData.ok) resolvedData = defData.realpath;
+    }
+    if (!resolvedData) {
+      const existingSkippedData = skipped.find(s => s.data_exists && s.data);
+      if (existingSkippedData) resolvedData = existingSkippedData.data;
+    }
+    return {
+      ...baseSettings,
+      project: resolvedProject,
+      data: resolvedData,
+      projects: activeSettings,
+      skipped_projects: skipped.map(skippedProjectSummary)
+    };
   }
-  return settings;
+  const singleProjectRaw = env.CODEX_EXECUTOR_PROJECT || process.cwd();
+  const root = env.CODEX_EXECUTOR_DATA;
+  if (options.tolerateMissingProject === true) {
+    const inspected = inspectProjectEntry({ project: singleProjectRaw, data: root || '', review_category: baseSettings.review_category }, baseSettings.review_category);
+    if (!inspected.active) {
+      const existingData = inspected.data_exists ? inspected.data : (root && inspectDirectory(root).ok ? inspectDirectory(root).realpath : null);
+      return {
+        ...baseSettings,
+        project: null,
+        data: existingData,
+        projects: [],
+        skipped_projects: [skippedProjectSummary(inspected)]
+      };
+    }
+    return { ...baseSettings, project: inspected.project, data: inspected.data, skipped_projects: [] };
+  }
+  const project = fs.realpathSync(singleProjectRaw);
+  if (!root || !path.isAbsolute(root) || !fs.existsSync(root)) throw new Error('CODEX_EXECUTOR_DATA must be an existing absolute runtime directory');
+  const data = fs.realpathSync(root);
+  return { ...baseSettings, project, data, skipped_projects: [] };
 }
 
-function nativeMetadata(settings, method, params) {
-  // Local thread metadata only. Reap the owned process before returning to the caller.
+function readAliveRunnerDescriptor(dataRoot, entry) {
+  if (!dataRoot || !entry) return null;
+  const file = runnerDescriptorPath(dataRoot, entry);
+  if (!fs.existsSync(file)) return null;
+  try {
+    const desc = read(file);
+    if (!desc || !desc.port || !desc.token || !alive(desc.pid)) return null;
+    const expectedBuild = process.env.CODEX_EXECUTOR_BUILD || null;
+    if (expectedBuild && desc.build && desc.build !== expectedBuild) return null;
+    return desc;
+  } catch {
+    return null;
+  }
+}
+
+function shouldUseSharedRunner(settings) {
+  const mode = String(process.env.CODEX_EXECUTOR_TRANSPORT || settings?.transport || 'auto').trim().toLowerCase();
+  if (mode === 'exec') return false;
+  if (mode === 'app-server') return true;
+  return isDirectNativeExecutable(settings?.entry);
+}
+
+async function nativeMetadata(settings, method, params, options = {}) {
+  // Fast path: reuse an already-warm shared runner daemon's codex app-server (0 extra processes),
+  // unless caller explicitly opted out (e.g., degraded in-process runner falling back to a fresh spawn).
+  const warmDesc = options.skipWarmRunner ? null : readAliveRunnerDescriptor(settings?.data, settings?.entry);
+  if (warmDesc) {
+    try {
+      const reply = await sendRunnerIpcRequest(warmDesc, { op: 'metadata', method, params, timeout_ms: 20000 }, 22000);
+      if (reply && reply.ok === true) return reply.result;
+      if (reply && reply.error && reply.rpc_code != null) {
+        const rpcErr = new Error(reply.error);
+        rpcErr.isRpcError = true;
+        rpcErr.rpcCode = reply.rpc_code;
+        throw rpcErr;
+      }
+    } catch (error) {
+      if (error && error.isRpcError === true) throw error;
+    }
+  }
+  // Local thread metadata only. Spawn native codex.exe directly when available to skip pwsh.exe startup.
   return new Promise((resolve, reject) => {
-    const child = spawn(settings.pwsh, ['-NoProfile', '-NonInteractive', '-File', path.join(__dirname, 'invoke-codex.ps1'), '-AppServer', '-CodexEntry', settings.entry], { cwd: settings.project, windowsHide: true, env: childEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] });
+    const direct = isDirectNativeExecutable(settings.entry) && process.env.CODEX_EXECUTOR_FORCE_PS1 !== '1';
+    const spawnCmd = direct ? settings.entry : settings.pwsh;
+    const spawnArgs = direct
+      ? ['--no-daemon', 'app-server', '--listen', 'stdio://']
+      : ['-NoProfile', '-NonInteractive', '-File', path.join(__dirname, 'invoke-codex.ps1'), '-AppServer', '-CodexEntry', settings.entry];
+    const child = spawn(spawnCmd, spawnArgs, { cwd: settings.project, windowsHide: true, env: childEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] });
     let settled = false, received = false, stderr = '', finalError, finalValue, shutdownTimer;
     const killOwned = () => {
       if (process.platform === 'win32' && child.pid) spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
@@ -701,7 +809,7 @@ class Broker {
     } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   }
   summary(job, sharedNotificationContext = null) {
-    return { ...Object.fromEntries(['job_id', 'status', 'cwd', 'sandbox', 'thread_id', 'topic_id', 'topic', 'conversation_id', 'created_at', 'started_at', 'ended_at', 'exit_code', 'error', 'worker_pid', 'child_pid', 'parent_job_id', 'attempt', 'capacity_retry_at', 'execution_used_ms', 'timeout_seconds', 'termination', 'prior_status', 'chat_title', 'notification_error', 'concurrency', 'handoff', 'plan_decision', 'stage', 'plan_review', 'review_followup', 'execution_block', 'execution_followup', 'execution_constraints', 'execution_state', 'verification_state', 'background_commands', 'execution_route', 'configuration_error', 'context_review', 'review_route', 'review_only', 'skip_review', 'loop_guard', 'loop_reset', 'execution_report', 'repair_round_failed'].filter(k => job[k] !== undefined).map(k => [k, job[k]])), request_context: requestContextSummary(job), execution_environment: job.sandbox === 'danger-full-access' ? 'host' : 'sandbox', chat: chatAccess(job.thread_id), notification: job.job_id ? notificationSummary(this.jobPath(job.job_id), sharedNotificationContext) : null, model: job.settings?.model || null, reasoning_effort: job.settings?.reasoning_effort || null, service_tier: job.settings?.service_tier || null, web_search: job.settings?.web_search || null, attempt_total: job.attempts?.length || 0, attempts: (job.attempts || []).slice(-6) };
+    return { ...Object.fromEntries(['job_id', 'status', 'cwd', 'sandbox', 'thread_id', 'topic_id', 'topic', 'conversation_id', 'created_at', 'started_at', 'ended_at', 'exit_code', 'error', 'worker_pid', 'child_pid', 'parent_job_id', 'attempt', 'capacity_retry_at', 'execution_used_ms', 'timeout_seconds', 'termination', 'prior_status', 'chat_title', 'notification_error', 'concurrency', 'handoff', 'plan_decision', 'stage', 'plan_review', 'review_followup', 'execution_block', 'execution_followup', 'execution_constraints', 'execution_state', 'verification_state', 'background_commands', 'execution_route', 'configuration_error', 'context_review', 'review_route', 'review_only', 'skip_review', 'loop_guard', 'loop_reset', 'execution_report', 'repair_round_failed', 'workspace_fingerprint'].filter(k => job[k] !== undefined).map(k => [k, job[k]])), request_context: requestContextSummary(job), execution_environment: job.sandbox === 'danger-full-access' ? 'host' : 'sandbox', chat: chatAccess(job.thread_id), notification: job.job_id ? notificationSummary(this.jobPath(job.job_id), sharedNotificationContext) : null, model: job.settings?.model || null, reasoning_effort: job.settings?.reasoning_effort || null, service_tier: job.settings?.service_tier || null, web_search: job.settings?.web_search || null, attempt_total: job.attempts?.length || 0, attempts: (job.attempts || []).slice(-6) };
   }
   start(input, resumption = null) {
     if (process.env.CODEX_EXECUTOR_CHILD === '1') throw new Error('Recursive Codex delegation is disabled');
@@ -831,16 +939,54 @@ class Broker {
       job.plan_review = skip_review && !context_review
         ? { status: 'skipped_simple', source: 'simple_fast_path', plan_sha256: reviewVersion(job), allowed_scope: [], evidence: [], reason: 'Simple-tier low-risk mechanical task fast path (first-round review skipped)' }
         : { status: context_review ? 'context' : 'pending', plan_sha256: reviewVersion(job), allowed_scope: [], evidence: [] };
-      save(path.join(dir, 'job.json'), job);
-      const worker = spawn(process.execPath, [__filename, '--worker', path.join(dir, 'job.json')], {
-        detached: true, windowsHide: true, stdio: 'ignore', env: process.env
-      });
-      save(path.join(this.lock, `${id}.json`), { job_id: id, worker_pid: worker.pid });
-      worker.on('error', error => {
-        save(path.join(dir, 'job.json'), { ...job, status: 'failed', error: error.message, ended_at: stamp() });
-        this.unlock(id);
-      });
-      worker.unref();
+      const jobFile = path.join(dir, 'job.json');
+      save(jobFile, job);
+      const spawnStandaloneWorker = () => {
+        const workerProc = spawn(process.execPath, [__filename, '--worker', jobFile], {
+          detached: true, windowsHide: true, stdio: 'ignore', env: process.env
+        });
+        save(path.join(this.lock, `${id}.json`), { job_id: id, worker_pid: workerProc.pid });
+        workerProc.on('error', error => {
+          save(jobFile, { ...job, status: 'failed', error: error.message, ended_at: stamp() });
+          this.unlock(id);
+        });
+        workerProc.unref();
+      };
+      const spawnSharedRunner = () => {
+        const runner = spawn(
+          process.execPath,
+          [__filename, '--runner', this.settings.data, taskSettings.entry, taskSettings.pwsh, this.settings.project, jobFile],
+          { detached: true, windowsHide: true, stdio: 'ignore', env: process.env }
+        );
+        save(path.join(this.lock, `${id}.json`), { job_id: id, worker_pid: runner.pid });
+        runner.on('error', () => spawnStandaloneWorker());
+        runner.unref();
+      };
+      if (shouldUseSharedRunner(taskSettings)) {
+        const warmDesc = readAliveRunnerDescriptor(this.settings.data, taskSettings.entry);
+        if (warmDesc) {
+          save(path.join(this.lock, `${id}.json`), { job_id: id, worker_pid: warmDesc.pid });
+          const fallbackIfStillQueued = () => {
+            try {
+              const cur = fs.existsSync(jobFile) ? read(jobFile) : null;
+              if (!cur || terminal.has(cur.status)) return;
+              if (cur.status !== 'queued' && alive(cur.worker_pid)) return;
+              spawnSharedRunner();
+            } catch (error) {
+              try { fs.writeFileSync(path.join(dir, 'worker-error.txt'), `${error.stack || error.message}\n`, 'utf8'); } catch {}
+            }
+          };
+          sendRunnerIpcRequest(warmDesc, { op: 'run', job_file: jobFile }, 5000).then(resp => {
+            if (!resp || resp.ok !== true) fallbackIfStillQueued();
+          }, () => fallbackIfStillQueued()).catch(error => {
+            try { fs.writeFileSync(path.join(dir, 'worker-error.txt'), `${error.stack || error.message}\n`, 'utf8'); } catch {}
+          });
+        } else {
+          spawnSharedRunner();
+        }
+      } else {
+        spawnStandaloneWorker();
+      }
       return { ...this.summary(job), session_id: job.thread_id || null, next: 'Background task accepted; continue normal chat. The native sidecar sends one initial saved-chat link and terminal/decision events. Routine progress and continuation starts stay local and silent. Acknowledge submission in one short line; only a terminal event needs codex_result once, then report verified outcomes or user decisions, not internal continuation rounds. Notification delivery state is distinct from task acceptance; never submit duplicates.' };
     } catch (error) { this.unlock(id); throw error; }
     finally { release(); }
@@ -885,7 +1031,7 @@ class Broker {
       exit_code: job.exit_code ?? null, ...(job.error ? { error: job.error } : {}),
       background_wait: job.background_wait || null, background_result: job.background_result || null,
       ...timeoutDetails,
-      execution_route: job.execution_route || null, configuration_error: job.configuration_error || null, context_review: job.context_review || null, review_route: job.review_route || null, review_only: job.review_only === true, loop_guard: job.loop_guard || null, execution_report: job.execution_report || null, request_context: requestContextSummary(job), stage: job.stage || null, plan_review: job.plan_review || null, review_followup: job.review_followup || null, handoff: job.handoff || null, plan_decision: job.plan_decision || null, execution_block: job.execution_block || null, execution_followup: job.execution_followup || null, execution_constraints: job.execution_constraints || [], execution_state: job.execution_state || (terminal.has(job.status) ? 'cli_finished' : 'running'), verification_state: job.verification_state || 'not_verified', background_commands: job.background_commands || [],
+      execution_route: job.execution_route || null, configuration_error: job.configuration_error || null, context_review: job.context_review || null, review_route: job.review_route || null, review_only: job.review_only === true, loop_guard: job.loop_guard || null, workspace_fingerprint: job.workspace_fingerprint || null, execution_report: job.execution_report || null, request_context: requestContextSummary(job), stage: job.stage || null, plan_review: job.plan_review || null, review_followup: job.review_followup || null, handoff: job.handoff || null, plan_decision: job.plan_decision || null, execution_block: job.execution_block || null, execution_followup: job.execution_followup || null, execution_constraints: job.execution_constraints || [], execution_state: job.execution_state || (terminal.has(job.status) ? 'cli_finished' : 'running'), verification_state: job.verification_state || 'not_verified', background_commands: job.background_commands || [],
       final_response: tail(resultFile, 8000), result_truncated: size > 8000,
       progress, notification: notificationSummary(this.jobPath(id)),
       ...(usage ? { usage } : {}),
@@ -1443,7 +1589,17 @@ function recordEvidence(items, attempt, item, current = false) {
 function recordBackgroundEvidence(items, result) {
   if (!result.reason && !result.error && result.exit_code === 0 && typeof result.output_tail === 'string') items.set(`bg:${result.id}`, { output: result.output_tail, explicit: false });
 }
-async function restoreExecutionEvidence(file, items) {
+function recordObservedChangedFiles(changedFiles, item) {
+  if (!changedFiles || item?.type !== 'file_change') return;
+  if (typeof item.path === 'string') changedFiles.add(item.path);
+  if (typeof item.file_path === 'string') changedFiles.add(item.file_path);
+  if (Array.isArray(item.changes)) {
+    for (const ch of item.changes) {
+      if (typeof ch?.path === 'string') changedFiles.add(ch.path);
+    }
+  }
+}
+async function restoreExecutionEvidence(file, items, changedFiles = null) {
   const eventFile = path.join(path.dirname(file), 'events.jsonl');
   if (!fs.existsSync(eventFile)) return;
   let stage = null, attempt = 0;
@@ -1452,7 +1608,10 @@ async function restoreExecutionEvidence(file, items) {
     let event; try { event = JSON.parse(line); } catch { continue; }
     if (event.type === 'bridge.attempt') { stage = event.stage; attempt = event.attempt; }
     else if (event.type === 'bridge.review.approved') stage = 'execute';
-    else if (stage === 'execute' && event.type === 'item.completed') recordEvidence(items, attempt, event.item);
+    else if (stage === 'execute' && event.type === 'item.completed') {
+      recordEvidence(items, attempt, event.item);
+      recordObservedChangedFiles(changedFiles, event.item);
+    }
     else if (stage === 'execute' && event.type === 'bridge.background.completed' && !event.reason && !event.error && event.exit_code === 0) {
       try {
         const owned = await backgroundTask.inspect(file, event.id, { verifyProcess: false });
@@ -1465,6 +1624,7 @@ async function restoreExecutionEvidence(file, items) {
 }
 async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay }) {
   let job = read(file);
+  if (terminal.has(job.status)) return;
   const accounting = startUsage(job);
   const freshThreads = new Set();
   const dir = path.dirname(file), broker = new Broker(job.settings);
@@ -1485,13 +1645,28 @@ async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay
     }
   };
   let naming = null;
+  let appServerDegraded = false;
+  const metaCall = (s, m, p) => {
+    if (clock.metadataCall) return clock.metadataCall(s, m, p);
+    if (clock.appServerClient && !appServerDegraded) {
+      return clock.appServerClient.request(m, p).catch(error => {
+        if (error?.rpcCode === -32601 || !clock.appServerClient.isRunning()) {
+          appServerDegraded = true;
+          return nativeMetadata(s, m, p, { skipWarmRunner: true });
+        }
+        throw error;
+      });
+    }
+    return nativeMetadata(s, m, p, { skipWarmRunner: appServerDegraded });
+  };
   const updateTitle = () => {
     if (naming || !job.thread_id || job.resumed_session || ['set', 'preserved'].includes(job.chat_title?.status)) return;
-    naming = syncTaskTitle(job).then(chat_title => update({ chat_title }), error => update({ chat_title: { status: 'failed', name: taskTitle(job), error: error.message } }));
+    naming = syncTaskTitle(job, metaCall).then(chat_title => update({ chat_title }), error => update({ chat_title: { status: 'failed', name: taskTitle(job), error: error.message } }));
   };
   const configurationFailure = reason => finish({ status: 'blocked', configuration_error: { kind: 'model_configuration', reason }, error: reason, handoff: null, execution_state: 'model_not_started', verification_state: 'not_run', ended_at: stamp() });
   let executionUsed = job.execution_used_ms || 0;
   const evidenceItems = new Map();
+  const observedChangedFiles = new Set();
   const collectBackground = async rawId => {
     if (!job.thread_id) throw new Error('Controlled background wait requires the original thread ID');
     const resolved = backgroundTask.resolveControlledId(file, rawId);
@@ -1562,10 +1737,12 @@ async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay
     if (job.stage !== 'execute' && !job.review_route) update({ review_route: reviewRoute(job, liveReviewSettings(job.settings)), stage: 'review' });
     if (!job.plan_review || (job.stage === 'review' && job.plan_review.status === 'pending' && job.plan_review.plan_sha256 !== reviewVersion(job))) update({ stage: 'review', plan_review: { status: 'pending', plan_sha256: reviewVersion(job), allowed_scope: [], evidence: [] } });
     const recovery = job.background_wait;
-    if (recovery || (job.stage === 'execute' && job.attempts?.length)) await restoreExecutionEvidence(file, evidenceItems);
+    if (recovery || (job.stage === 'execute' && job.attempts?.length)) await restoreExecutionEvidence(file, evidenceItems, observedChangedFiles);
     // Reattach an explicitly restarted owned worker to its saved wait. Never
     // launch another model or replay the command before collecting that result.
     update({ status: 'running', started_at: job.started_at || stamp(), worker_pid: process.pid, attempts: recovery ? job.attempts || [] : [] });
+    const leaseFile = path.join(broker.lock, `${job.job_id}.json`);
+    if (fs.existsSync(leaseFile)) { try { save(leaseFile, { job_id: job.job_id, worker_pid: process.pid }); } catch {} }
     notify('started', 'started', job.context_review ? '已续接原会话，由 Codex 结合上下文核查本轮方案。' : (job.skip_review ? '轻量明确任务（simple）已启用免首轮审核直通，直接进入执行。' : '已开始独立核查方案；审核通过后才进入执行。'));
     if (recovery) {
       executionUsed += Math.max(0, Date.now() - Date.parse(recovery.started_at));
@@ -1612,36 +1789,90 @@ async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay
       let outcome;
       const stderrOffset = fs.fstatSync(stderr).size;
       if (!reviewing) fs.mkdirSync(path.join(dir, 'background'), { recursive: true });
-      try {
-        child = spawn(job.settings.pwsh, ['-NoProfile', '-NonInteractive', '-File', path.join(__dirname, 'invoke-codex.ps1'), '-RequestPath', file], {
-          cwd: job.cwd, windowsHide: true, detached: process.platform !== 'win32', env: { ...childEnvironment(), CODEX_EXECUTOR_BACKGROUND_JOB: file, CODEX_EXECUTOR_BACKGROUND_NODE: process.execPath }, stdio: ['ignore', 'pipe', 'pipe']
-        });
-        update({ child_pid: child.pid }); child.stderr.on('data', data => fs.writeSync(stderr, data));
-        const lines = readline.createInterface({ input: child.stdout });
-        lines.on('line', line => {
-          fs.writeSync(events, line + '\n');
-          try {
-            const event = JSON.parse(line);
-            if (event.type === 'thread.started' && event.thread_id) { if (!job.thread_id) freshThreads.add(event.thread_id); update({ thread_id: event.thread_id }); updateTitle(); notify('session', 'session_ready', '原生 Codex 会话已建立，可打开已保存的执行过程。'); }
-            if (event.type === 'turn.completed') { turnCompleted = true; turnFailed = false; usage = event.usage; if (lastError) { update({ recovered_error: lastError }); lastError = ''; } }
-            if (event.type === 'turn.failed' || event.type === 'error') { turnFailed = true; lastError = event.error?.message || event.message || ''; }
-            if (['item.started', 'item.completed'].includes(event.type) && ['command_execution', 'file_change'].includes(event.item?.type)) businessStarted = true;
-            if (event.type === 'item.completed' && ((event.item?.type === 'command_execution' && event.item.exit_code === 0) || (event.item?.type === 'mcp_tool_call' && event.item.status === 'completed'))) observed = true;
-            if (!reviewing && event.type === 'item.completed') recordEvidence(evidenceItems, attempt, event.item, true);
-            if (reviewing && event.item?.type === 'file_change') { reviewWrite = true; stop('review_needs_evidence'); }
-            if (event.item?.type === 'command_execution' && event.item.id) {
-              if (event.type === 'item.started') openCommands.set(event.item.id, { item_id: event.item.id, command: String(event.item.command || '').slice(0, 2000), state: 'exit_unconfirmed' });
-              if (event.type === 'item.completed') openCommands.delete(event.item.id);
+      const handleAttemptEvent = (event, writeRaw = false) => {
+        if (writeRaw) fs.writeSync(events, JSON.stringify(event) + '\n');
+        if (event.type === 'thread.started' && event.thread_id) { if (!job.thread_id) freshThreads.add(event.thread_id); update({ thread_id: event.thread_id }); updateTitle(); notify('session', 'session_ready', '原生 Codex 会话已建立，可打开已保存的执行过程。'); }
+        if (event.type === 'turn.completed') { turnCompleted = true; turnFailed = false; usage = event.usage; if (lastError) { update({ recovered_error: lastError }); lastError = ''; } }
+        if (event.type === 'turn.failed' || event.type === 'error') { turnFailed = true; lastError = event.error?.message || event.message || ''; }
+        if (['item.started', 'item.completed'].includes(event.type) && ['command_execution', 'file_change'].includes(event.item?.type)) businessStarted = true;
+        if (event.type === 'item.completed' && ((event.item?.type === 'command_execution' && event.item.exit_code === 0) || (event.item?.type === 'mcp_tool_call' && event.item.status === 'completed'))) observed = true;
+        if (!reviewing && event.type === 'item.completed') recordEvidence(evidenceItems, attempt, event.item, true);
+        if (reviewing && event.item?.type === 'file_change') { reviewWrite = true; return { stop: 'review_needs_evidence' }; }
+        if (event.item?.type === 'command_execution' && event.item.id) {
+          if (event.type === 'item.started') openCommands.set(event.item.id, { item_id: event.item.id, command: String(event.item.command || '').slice(0, 2000), state: 'exit_unconfirmed' });
+          if (event.type === 'item.completed') openCommands.delete(event.item.id);
+        }
+        if (event.item?.type === 'file_change' && event.type === 'item.completed') {
+          if (!reviewing) recordObservedChangedFiles(observedChangedFiles, event.item);
+          notify(`files-${attempt}`, 'files_changed', '已写入首批文件变更，仍需后续验证。');
+        }
+        const phase = event.item?.type === 'command_execution' && commandPhase(event.item.command);
+        if (phase && event.type === 'item.started') notify(`${phase}-${attempt}-start`, 'phase_started', `正在执行${phase}。`);
+        if (phase && event.type === 'item.completed') notify(`${phase}-${attempt}-${event.item.id}`, 'phase_finished', `${phase}命令结束，退出码 ${event.item.exit_code ?? 'unknown'}；不代表整个任务验收完成。`);
+        return null;
+      };
+      let usedAppServer = false;
+      if (clock.appServerClient && !appServerDegraded) {
+        try {
+          const appRes = await runAppServerAttempt(clock.appServerClient, job, file, {
+            deadline,
+            shouldStop: () => (fs.existsSync(path.join(dir, 'cancel')) ? 'cancelled' : null),
+            onStderr: text => { try { fs.writeSync(stderr, text); } catch {} },
+            onEvent: ev => {
+              if (clock.appServerClient.pid && job.child_pid !== clock.appServerClient.pid) {
+                update({ child_pid: clock.appServerClient.pid });
+              }
+              return handleAttemptEvent(ev, true);
             }
-            if (event.item?.type === 'file_change' && event.type === 'item.completed') notify(`files-${attempt}`, 'files_changed', '已写入首批文件变更，仍需后续验证。');
-            const phase = event.item?.type === 'command_execution' && commandPhase(event.item.command);
-            if (phase && event.type === 'item.started') notify(`${phase}-${attempt}-start`, 'phase_started', `正在执行${phase}。`);
-            if (phase && event.type === 'item.completed') notify(`${phase}-${attempt}-${event.item.id}`, 'phase_finished', `${phase}命令结束，退出码 ${event.item.exit_code ?? 'unknown'}；不代表整个任务验收完成。`);
-          } catch { /* Keep unknown output verbatim; never classify a quoted tool result as a capacity failure. */ }
-        });
-        timer = setInterval(() => { if (fs.existsSync(path.join(dir, 'cancel'))) stop('cancelled'); else if (deadline !== null && Date.now() >= deadline) stop('timed_out'); }, 500);
-        outcome = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', (code, signal) => resolve({ code, signal })); });
-      } finally { clearInterval(timer); }
+          });
+          usedAppServer = true;
+          outcome = { code: appRes.code, signal: appRes.signal };
+          if (appRes.stopReason) stopReason = appRes.stopReason;
+          if (appRes.terminationRequested) terminationRequested = true;
+          if (appRes.turnCompleted) turnCompleted = true;
+          if (appRes.turnFailed) turnFailed = true;
+          if (appRes.lastError) lastError = appRes.lastError;
+          if (appRes.usage) usage = appRes.usage;
+        } catch (error) {
+          if (error && error.appServerFallbackEligible === true && !businessStarted && !turnCompleted) {
+            appServerDegraded = true;
+            fs.writeSync(stderr, `[app-server fallback to exec] ${error.message}\n`);
+          } else {
+            throw error;
+          }
+        }
+      }
+      if (!usedAppServer) {
+        try {
+          const directExec = isDirectNativeExecutable(job.settings.entry) && process.env.CODEX_EXECUTOR_FORCE_PS1 !== '1';
+          const execEnv = { ...childEnvironment(), CODEX_EXECUTOR_BACKGROUND_JOB: file, CODEX_EXECUTOR_BACKGROUND_NODE: process.execPath };
+          if (directExec) {
+            const { args: cliArgs } = buildCodexExecArgs(job, file);
+            const instruction = buildCodexInstruction(job, file, { sharedAppServer: false });
+            child = spawn(job.settings.entry, cliArgs, {
+              cwd: job.cwd, windowsHide: true, detached: process.platform !== 'win32', env: execEnv, stdio: ['pipe', 'pipe', 'pipe']
+            });
+            child.stdin.on('error', () => {});
+            child.stdin.end(instruction, 'utf8');
+          } else {
+            child = spawn(job.settings.pwsh, ['-NoProfile', '-NonInteractive', '-File', path.join(__dirname, 'invoke-codex.ps1'), '-RequestPath', file], {
+              cwd: job.cwd, windowsHide: true, detached: process.platform !== 'win32', env: execEnv, stdio: ['ignore', 'pipe', 'pipe']
+            });
+          }
+          update({ child_pid: child.pid }); child.stderr.on('data', data => fs.writeSync(stderr, data));
+          const lines = readline.createInterface({ input: child.stdout });
+          lines.on('line', line => {
+            fs.writeSync(events, line + '\n');
+            try {
+              const event = JSON.parse(line);
+              const action = handleAttemptEvent(event, false);
+              if (action?.stop) stop(action.stop);
+            } catch { /* Keep unknown output verbatim; never classify a quoted tool result as a capacity failure. */ }
+          });
+          timer = setInterval(() => { if (fs.existsSync(path.join(dir, 'cancel'))) stop('cancelled'); else if (deadline !== null && Date.now() >= deadline) stop('timed_out'); }, 500);
+          outcome = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', (code, signal) => resolve({ code, signal })); });
+        } finally { clearInterval(timer); }
+      }
       const output = path.join(dir, (reviewing ? 'review-' : '') + 'attempt-' + attempt + '.result.txt');
       const successful = !stopReason && outcome.code === 0 && turnCompleted && !turnFailed && fs.existsSync(output);
       const attemptStderr = readFromOffset(path.join(dir, 'stderr.log'), stderrOffset);
@@ -1701,7 +1932,7 @@ async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay
       if (['review_revise', 'review_needs_evidence'].includes(handoff?.kind)) update({ plan_review: { ...job.plan_review, status: handoff.kind === 'review_revise' ? 'revise_required' : 'needs_evidence', reason: handoff.reason || handoff.text }, stage: 'review_held' });
       finish({ ...(stopReason === 'timed_out' ? { termination: { requested: terminationRequested, note: terminationRequested ? '已请求终止所属进程树，不能证明全部进程已退出。' : '执行时限已耗尽；本次没有活动子进程可请求终止。' } } : {}), status: stopReason || (execution_block ? 'execution_blocked' : null) || (['needs_input', 'blocked', 'review_revise', 'review_needs_evidence'].includes(handoff?.kind) ? handoff.kind : null) || (successful ? 'completed' : 'failed'), handoff, execution_block, execution_state: pendingBackground ? 'background_unconfirmed' : execution_block ? 'policy_blocked' : handoff?.kind?.startsWith('review_') ? 'review_held' : 'cli_finished', verification_state: execution_block ? 'blocked' : pendingBackground ? 'pending' : 'not_verified', background_commands: background, execution_used_ms: executionUsed, exit_code: outcome.code, ended_at: stamp(), retrying_capacity: false,
         ...(!successful && !stopReason ? { error: lastError || 'Codex did not emit a successful turn.completed event' } : {}) });
-      if (!reviewing && !execution_block && !pendingBackground && !['cancelled', 'timed_out'].includes(stopReason) && !handoff) {
+      if (!reviewing && !execution_block && !pendingBackground && !['cancelled', 'timed_out'].includes(stopReason) && !handoff && (successful || final.includes('\n[CODEX_EXECUTION_REPORT]'))) {
         const report = executionReport(final, evidenceItems);
         update({ execution_report: report, verification_state: successful && report.outcome === 'accepted' ? 'accepted_with_evidence' : 'not_verified' });
       }
@@ -1717,6 +1948,10 @@ async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay
     try {
       if (terminal.has(job.status) && !job.configuration_error && job.handoff?.blocker_type !== 'human_takeover') {
         if (['review_revise', 'failed', 'timed_out'].includes(job.status) && !job.execution_block) update({ repair_round_failed: true });
+        if (isLoopFailure(job) && !job.workspace_fingerprint) {
+          const fp = captureWorkspaceFingerprint(job.cwd, [...observedChangedFiles]);
+          if (fp) update({ workspace_fingerprint: fp });
+        }
         const history = broker.listIndex()
           .filter(j => j.job_id !== job.job_id && (j.topic_id === job.topic_id || (job.thread_id && j.thread_id === job.thread_id)))
           .map(j => broker.get(j.job_id));
@@ -1777,7 +2012,7 @@ const tools = [
 
 function dispatch(broker, request, signal) {
   const { method, params = {} } = request;
-  if (method === 'initialize') return { protocolVersion: ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'].includes(params.protocolVersion) ? params.protocolVersion : '2024-11-05', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'codex-executor', version: VERSION }, instructions: `New matters first enter an independent Codex review. Later proposals in the same matter and native session resume directly; Codex checks them using its saved context without another mandatory independent review turn. Only review_only=true keeps a separate read-only review on continuation. Saved context is not approval of a new proposal. Review models are routed by general versus quant context independently of execution models. For an explicit plan-review-only request set review_only=true; approval finishes the review without implementation. Send the verbatim user_request and all human followups separately from the planner proposal/evidence in prompt. Review checks real code/logs/tool output; missing originals, evidence or scope cannot pass. The bridge records the task input version, evidence and allowed_scope. Planner implementation details are suggestions, not human constraints: during read-only review Codex may record an evidence-based correction and its allowed implementation boundary; execution may correct technical details within the human-authorized and reviewed boundary. Only unresolved technical blockers, missing evidence that cannot be obtained, or changes to human boundaries return for discussion. Review-only, human decisions and policy denials remain binding. For review-only requests or missing saved review context, technical review_revise/review_needs_evidence returns require review_followup identifying the exact review and explaining revisions. Ordinary continuations with real review context may send the revised proposal directly; Codex checks it in the existing session. Changes to human goals, explicit constraints, acceptance or authorization still require the actual human reply through plan_decision. New contradictory execution evidence suspends affected operations; discuss the revision and continue in the same session for Codex to check. Review approval is not business acceptance or a grant of permissions. Execution environment: ${broker.settings.allow_sandbox === true ? 'Local configuration permits user-requested isolation; omit sandbox for host execution.' : 'Host current-user environment only. Do not pass sandbox; do not infer isolation from read-only diagnostics. Sandbox requests are rejected before execution.'} Read-only, no-restart and no-file-change constraints belong in prompt and remain binding. Debug the environment where the problem actually occurs; sandbox invisibility is not evidence that host targets are absent. Execution boundary: Default execution mode is auto (Codex-first, 7-day 100% proportional pacing, Codex fallback, with Antigravity/AGY low-cost multi-subagents enabled when allowed by the local routing policy). When a project is locked to codex mode, Antigravity only plans, delegates and reviews and all execution/subagents remain Codex-owned. Call codex_quota to check live Codex pacing, local AGY usage and routing guidance. Codex-native spawn_agent is allowed, recursive calls through this MCP are not. Registered roots: ${(broker.settings?.projects || [broker.settings]).filter(Boolean).map(p => p.project).join(' ; ')}. Trusted-project executions default to danger-full-access and live web search. Sandbox selection requires local configuration opt-in and an explicit user isolation request. A finished session resumes in the host environment by default; never hot-change or resubmit a running task. Bind cwd to the current Antigravity project; never assume a different registered directory. Use codex_run once with a short topic. Under the configured role policy choose execution_tier=simple|standard|complex|expert instead of inventing a model ID; omit it on continuation to retain the execution model. Review roles are independent. Configured review_only_models may only review under the read-only CLI sandbox and must never be selected for execution. A review-only parent does not set the executor for later implementation. All models always use normal/default service tier with Fast disabled. Unsupported or out-of-role models are configuration errors, not business failures; never silently substitute another model. Default Medium and background acknowledgment; continue normal conversation without a waiting tool. Each unrelated matter gets its own topic/Codex session; reuse topic_id only for the same matter. A project-only identity hook binds the originating chat; a native sidecar pushes durable lifecycle events to that exact chat, each with event_id and sequence. Routine lifecycle/progress/recovery events stay local and silent; do not reply to legacy progress events. Show the initial saved chat link once, with no tool call. User notifications use at most three lines: local event time, project/matter/status; concrete verified result or action needed; one detail link. Hide internal IDs and protocol boilerplate. Never infer all checks passed from one command exit. Keep complete user-choice questions/options even when longer than three lines; never truncate choices. Only terminal events require codex_result once to review evidence or intervene within authorization. Continue an authorized unfinished matter silently; notify only a final reviewed outcome, unresolved blocker or user decision, not each internal turn. Notification transport alarms protect terminal/decision results; recovery remains local. execution_alert permits one inspect-only receipt read, never a redispatch. monitoring_alert and background_status require prompt user-facing status feedback without tools, redispatch or waiting for the whole task to finish; supervision degradation preserves the original command, process liveness does not establish business progress, and neither event authorizes another model turn. Forward needs_input handoff questions/options to the user without auto-selecting; resume the exact topic/session once after their answer. background_unconfirmed means CLI ended but command exit/verification is pending. notification_check stays local and silent, with no chat reply, tools or business execution. User notices must describe concrete completed work, remaining work or an actual question, never routing IDs, event codes or a receipt acknowledgment. Do not use repository folder names as user-facing task descriptions. parallel_check is an explicitly user-authorized native acceptance request: actually submit the independent read-only sample tasks it describes; the sample count is not a concurrency cap. Expose notification pending/not_sent/uncertain and service health; API acceptance is not rendered-chat or business acceptance. When a user asks to view a task, show its returned chat.vscode_uri as a clickable Markdown link; codex_list recovers these links after restart. Do not claim exec tasks automatically appear in the extension history list. Opening history does not authorize a new turn. Exact capacity errors resume the same model/thread, at most six starts per rolling hour with no lifetime cap; scripts wait, not models. Independent matters in the same worktree run without a numeric concurrency cap. Only duplicate simultaneous turns for the same topic/session are excluded. Before dispatch, assess file/API dependencies; if tightly coupled, ask the user whether to use separate worktrees or wait for the prerequisite, never create worktrees silently. Coordinate shared Git index, branch changes and final integration serially; switching branches in one shared directory is not isolation. Use codex_list(active_only=true) on explicit progress requests to see all active tasks, not periodic polling. No auto-upgrades, model-based schedule/timer/status polling or unrelated-chat messages. Fifteen-second local outbox reconciliation does not call a model or send heartbeats. Stop automatic repair after three failed rounds since the last verified progress or three consecutive execution rounds without verified progress. Verified progress or acceptance resets both counts. A human_takeover handoff requires explaining why it failed and the most suitable remedy, then the actual human reply through plan_decision plus user_followup. Approval, exit zero and changing plans never reset the count.` };
+  if (method === 'initialize') return { protocolVersion: ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'].includes(params.protocolVersion) ? params.protocolVersion : '2024-11-05', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'codex-executor', version: VERSION }, instructions: `New matters first enter an independent Codex review. Later proposals in the same matter and native session resume directly; Codex checks them using its saved context without another mandatory independent review turn. Only review_only=true keeps a separate read-only review on continuation. Saved context is not approval of a new proposal. Review models are routed by general versus quant context independently of execution models. For an explicit plan-review-only request set review_only=true; approval finishes the review without implementation. Send the verbatim user_request and all human followups separately from the planner proposal/evidence in prompt. Review checks real code/logs/tool output; missing originals, evidence or scope cannot pass. The bridge records the task input version, evidence and allowed_scope. Planner implementation details are suggestions, not human constraints: during read-only review Codex may record an evidence-based correction and its allowed implementation boundary; execution may correct technical details within the human-authorized and reviewed boundary. Only unresolved technical blockers, missing evidence that cannot be obtained, or changes to human boundaries return for discussion. Review-only, human decisions and policy denials remain binding. For review-only requests or missing saved review context, technical review_revise/review_needs_evidence returns require review_followup identifying the exact review and explaining revisions. Ordinary continuations with real review context may send the revised proposal directly; Codex checks it in the existing session. Changes to human goals, explicit constraints, acceptance or authorization still require the actual human reply through plan_decision. New contradictory execution evidence suspends affected operations; discuss the revision and continue in the same session for Codex to check. Review approval is not business acceptance or a grant of permissions. Execution environment: ${broker.settings.allow_sandbox === true ? 'Local configuration permits user-requested isolation; omit sandbox for host execution.' : 'Host current-user environment only. Do not pass sandbox; do not infer isolation from read-only diagnostics. Sandbox requests are rejected before execution.'} Read-only, no-restart and no-file-change constraints belong in prompt and remain binding. Debug the environment where the problem actually occurs; sandbox invisibility is not evidence that host targets are absent. Execution boundary: Default execution mode is auto (Codex-first, 7-day 100% proportional pacing, Codex fallback, with Antigravity/AGY low-cost multi-subagents enabled when allowed by the local routing policy). When a project is locked to codex mode, Antigravity only plans, delegates and reviews and all execution/subagents remain Codex-owned. Call codex_quota to check live Codex pacing, local AGY usage and routing guidance. Codex-native spawn_agent is allowed, recursive calls through this MCP are not. Registered roots: ${(broker.settings?.projects || [broker.settings]).filter(p => p && p.project).map(p => p.project).join(' ; ') || '(none)'}. Trusted-project executions default to danger-full-access and live web search. Sandbox selection requires local configuration opt-in and an explicit user isolation request. A finished session resumes in the host environment by default; never hot-change or resubmit a running task. Bind cwd to the current Antigravity project; never assume a different registered directory. Use codex_run once with a short topic. Under the configured role policy choose execution_tier=simple|standard|complex|expert instead of inventing a model ID; omit it on continuation to retain the execution model. Review roles are independent. Configured review_only_models may only review under the read-only CLI sandbox and must never be selected for execution. A review-only parent does not set the executor for later implementation. All models always use normal/default service tier with Fast disabled. Unsupported or out-of-role models are configuration errors, not business failures; never silently substitute another model. Default Medium and background acknowledgment; continue normal conversation without a waiting tool. Each unrelated matter gets its own topic/Codex session; reuse topic_id only for the same matter. A project-only identity hook binds the originating chat; a native sidecar pushes durable lifecycle events to that exact chat, each with event_id and sequence. Routine lifecycle/progress/recovery events stay local and silent; do not reply to legacy progress events. Show the initial saved chat link once, with no tool call. User notifications use at most three lines: local event time, project/matter/status; concrete verified result or action needed; one detail link. Hide internal IDs and protocol boilerplate. Never infer all checks passed from one command exit. Keep complete user-choice questions/options even when longer than three lines; never truncate choices. Only terminal events require codex_result once to review evidence or intervene within authorization. Continue an authorized unfinished matter silently; notify only a final reviewed outcome, unresolved blocker or user decision, not each internal turn. Notification transport alarms protect terminal/decision results; recovery remains local. execution_alert permits one inspect-only receipt read, never a redispatch. monitoring_alert and background_status require prompt user-facing status feedback without tools, redispatch or waiting for the whole task to finish; supervision degradation preserves the original command, process liveness does not establish business progress, and neither event authorizes another model turn. Forward needs_input handoff questions/options to the user without auto-selecting; resume the exact topic/session once after their answer. background_unconfirmed means CLI ended but command exit/verification is pending. notification_check stays local and silent, with no chat reply, tools or business execution. User notices must describe concrete completed work, remaining work or an actual question, never routing IDs, event codes or a receipt acknowledgment. Do not use repository folder names as user-facing task descriptions. parallel_check is an explicitly user-authorized native acceptance request: actually submit the independent read-only sample tasks it describes; the sample count is not a concurrency cap. Expose notification pending/not_sent/uncertain and service health; API acceptance is not rendered-chat or business acceptance. When a user asks to view a task, show its returned chat.vscode_uri as a clickable Markdown link; codex_list recovers these links after restart. Do not claim exec tasks automatically appear in the extension history list. Opening history does not authorize a new turn. Exact capacity errors resume the same model/thread, at most six starts per rolling hour with no lifetime cap; scripts wait, not models. Independent matters in the same worktree run without a numeric concurrency cap. Only duplicate simultaneous turns for the same topic/session are excluded. Before dispatch, assess file/API dependencies; if tightly coupled, ask the user whether to use separate worktrees or wait for the prerequisite, never create worktrees silently. Coordinate shared Git index, branch changes and final integration serially; switching branches in one shared directory is not isolation. Use codex_list(active_only=true) on explicit progress requests to see all active tasks, not periodic polling. No auto-upgrades, model-based schedule/timer/status polling or unrelated-chat messages. Fifteen-second local outbox reconciliation does not call a model or send heartbeats. Stop automatic repair after three stalled failed rounds (same normalized failure cause or no verifiable workspace code change), six total failed rounds since the last verified progress even across distinct defects and code changes, or three consecutive execution rounds without verified progress. Verified progress or acceptance resets all counts. A human_takeover handoff requires explaining why it failed and the most suitable remedy, then the actual human reply through plan_decision plus user_followup. Approval, exit zero and changing plans never reset the count.` };
   if (method === 'ping') return {};
   if (method === 'tools/list') return { tools: tools.map(tool => {
     const properties = { ...tool.inputSchema.properties };
@@ -1817,8 +2052,11 @@ function dispatch(broker, request, signal) {
   } catch (error) { return { content: [{ type: 'text', text: error.message }], isError: true }; }
 }
 
-function serve(settings = config()) {
-  const broker = settings.projects ? new (require('./router.cjs').ProjectRouter)(settings) : new Broker(settings);
+function serve(settings = config(process.env, { tolerateMissingProject: true })) {
+  if (settings.skipped_projects?.length) {
+    process.stderr.write(`Shielded missing/unavailable registered projects: ${settings.skipped_projects.map(p => `${p.project} (${p.reason || p.status})`).join(', ')}\n`);
+  }
+  const broker = Array.isArray(settings.projects) ? new (require('./router.cjs').ProjectRouter)(settings) : new Broker(settings);
   const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   const requests = new Map();
   const send = value => process.stdout.write(`${JSON.stringify(value)}\n`);
@@ -1838,10 +2076,86 @@ function serve(settings = config()) {
   lines.on('close', () => { setImmediate(() => { for (const controller of requests.values()) controller.abort(); }); });
 }
 
-module.exports = { recordEvidence, recordBackgroundEvidence, restoreExecutionEvidence, contextReview, liveReviewSettings, reviewRoute, reviewVersion, reviewOutcome, executionSandbox, finalHandoff, executionBlock, taskTitle, syncTaskTitle, latestProgress, chatAccess, toolResponse, nativeMetadata, worker, capacityRetryAt, isCapacity, capacityMessage, Broker, config, dispatch, tools, inside, resolveLinkedWorktree, withinProjectOrWorktree, read, save, readFromOffset, terminal, childEnvironment, notificationEvents, publishNotification, notificationSummary, commandPhase, alive, takeFileClaim };
+async function runSharedRunnerCli(dataRoot, entry, pwsh, projectRoot, seedJobFile = null) {
+  const descriptorFile = runnerDescriptorPath(dataRoot, entry);
+  const claimFile = `${descriptorFile}.claim`;
+  const sleepMs = ms => new Promise(r => setTimeout(r, ms));
+  let release = null;
+  for (let i = 0; i < 120; i++) {
+    release = takeFileClaim(claimFile, 30000);
+    if (release) break;
+    const warm = readAliveRunnerDescriptor(dataRoot, entry);
+    if (warm && seedJobFile) {
+      try {
+        const resp = await sendRunnerIpcRequest(warm, { op: 'run', job_file: seedJobFile }, 4000);
+        if (resp && resp.ok === true) return;
+      } catch {}
+    }
+    await sleepMs(50);
+  }
+  if (!release) {
+    const existing = readAliveRunnerDescriptor(dataRoot, entry);
+    if (existing && seedJobFile) {
+      try {
+        const resp = await sendRunnerIpcRequest(existing, { op: 'run', job_file: seedJobFile }, 5000);
+        if (resp && resp.ok === true) return;
+      } catch {}
+    }
+    if (seedJobFile) {
+      await worker(seedJobFile);
+      return;
+    }
+    throw new Error('Could not acquire shared runner claim within timeout');
+  }
+  try {
+    const existing = readAliveRunnerDescriptor(dataRoot, entry);
+    if (existing) {
+      try {
+        const pong = await sendRunnerIpcRequest(existing, { op: 'ping' }, 2500);
+        if (pong && pong.ok === true) {
+          if (seedJobFile) {
+            const resp = await sendRunnerIpcRequest(existing, { op: 'run', job_file: seedJobFile }, 5000);
+            if (resp && resp.ok === true) return;
+          } else {
+            return;
+          }
+        }
+      } catch {}
+    }
+    const idleRaw = Number(process.env.CODEX_EXECUTOR_RUNNER_IDLE_MS);
+    const idleExitMs = Number.isFinite(idleRaw) && idleRaw >= 1000 ? idleRaw : undefined;
+    const daemon = startSharedRunnerDaemon({
+      dataRoot,
+      entry,
+      pwsh,
+      cwd: projectRoot,
+      env: childEnvironment(),
+      build: process.env.CODEX_EXECUTOR_BUILD || null,
+      version: VERSION,
+      ...(idleExitMs !== undefined ? { idleExitMs } : {}),
+      runJob: (jobFile, client) => worker(jobFile, { now: () => Date.now(), wait: capacityDelay, appServerClient: client })
+    });
+    await daemon.ready;
+    if (release) { release(); release = null; }
+    for (const sig of ['SIGINT', 'SIGTERM']) {
+      process.on(sig, () => { daemon.close(); process.exit(0); });
+    }
+    if (seedJobFile) daemon.enqueueLocal(seedJobFile);
+  } finally {
+    if (release) release();
+  }
+}
+
+module.exports = { recordEvidence, recordBackgroundEvidence, restoreExecutionEvidence, contextReview, liveReviewSettings, reviewRoute, reviewVersion, reviewOutcome, executionSandbox, finalHandoff, executionBlock, taskTitle, syncTaskTitle, latestProgress, chatAccess, toolResponse, nativeMetadata, worker, shouldUseSharedRunner, runSharedRunnerCli, capacityRetryAt, isCapacity, capacityMessage, Broker, config, dispatch, tools, inside, resolveLinkedWorktree, withinProjectOrWorktree, read, save, readFromOffset, terminal, childEnvironment, notificationEvents, publishNotification, notificationSummary, commandPhase, alive, takeFileClaim };
 if (require.main === module) {
   if (process.argv[2] === '--worker') worker(process.argv[3]).catch(error => {
     try { fs.writeFileSync(path.join(path.dirname(process.argv[3]), 'worker-error.txt'), `${error.stack}\n`, 'utf8'); } catch {}
+    process.stderr.write(`${error.stack}\n`); process.exitCode = 1;
+  });
+  else if (process.argv[2] === '--runner') runSharedRunnerCli(process.argv[3], process.argv[4], process.argv[5], process.argv[6], process.argv[7] || null).catch(error => {
+    if (process.argv[7]) {
+      try { fs.writeFileSync(path.join(path.dirname(process.argv[7]), 'worker-error.txt'), `${error.stack}\n`, 'utf8'); } catch {}
+    }
     process.stderr.write(`${error.stack}\n`); process.exitCode = 1;
   });
   else { try { serve(); } catch (error) { process.stderr.write(`${error.stack}\n`); process.exitCode = 1; } }

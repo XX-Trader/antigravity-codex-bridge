@@ -1,0 +1,12 @@
+[package]
+name = "bridge-hook"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency ultra-fast Windows hook shim for antigravity-codex-bridge"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

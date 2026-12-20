@@ -1,14 +1,21 @@
 ﻿#requires -Version 7.0
 [CmdletBinding()]
-param([string]$RequestPath, [switch]$AppServer, [string]$CodexEntry, [switch]$OriginHook, [switch]$ContextHook, [switch]$PostToolHook, [switch]$StopHook, [switch]$Notify, [string]$ProjectRoot, [string]$McpConfigPath, [string]$NodeEntry, [string]$BackgroundRequest)
+param([string]$RequestPath, [switch]$AppServer, [string]$CodexEntry, [switch]$OriginHook, [switch]$ContextHook, [switch]$PostToolHook, [switch]$StopHook, [switch]$Notify, [string]$ProjectRoot, [string]$McpConfigPath, [string]$NodeEntry, [string]$BackgroundRequest, [string]$BackgroundJob)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Text.UTF8Encoding]::new($false)
 if ($BackgroundRequest) {
-    if (-not $env:CODEX_EXECUTOR_BACKGROUND_JOB -or -not $env:CODEX_EXECUTOR_BACKGROUND_NODE) { throw 'Background launcher requires a bridge-owned job environment' }
-    & $env:CODEX_EXECUTOR_BACKGROUND_NODE (Join-Path $PSScriptRoot 'background.cjs') --start $BackgroundRequest
-    exit $LASTEXITCODE
+    if (-not $env:CODEX_EXECUTOR_BACKGROUND_NODE) { throw 'Background launcher requires a bridge-owned job environment' }
+    if ($env:CODEX_EXECUTOR_BACKGROUND_JOB) {
+        & $env:CODEX_EXECUTOR_BACKGROUND_NODE (Join-Path $PSScriptRoot 'background.cjs') --start $BackgroundRequest
+        exit $LASTEXITCODE
+    }
+    if ($BackgroundJob -and $env:CODEX_EXECUTOR_BACKGROUND_ROOT) {
+        & $env:CODEX_EXECUTOR_BACKGROUND_NODE (Join-Path $PSScriptRoot 'background.cjs') --start $BackgroundRequest --job $BackgroundJob
+        exit $LASTEXITCODE
+    }
+    throw 'Background launcher requires a bridge-owned job environment'
 }
 if (($OriginHook -or $ContextHook -or $PostToolHook -or $StopHook -or $Notify) -and -not $NodeEntry) {
     if ($McpConfigPath) {
@@ -18,8 +25,7 @@ if (($OriginHook -or $ContextHook -or $PostToolHook -or $StopHook -or $Notify) -
                 $NodeEntry = $mcp.mcpServers.'codex-executor'.command
                 break
             } catch {
-                if ($attempt -eq 3) { throw }
-                Start-Sleep -Milliseconds 35
+                if ($attempt -lt 3) { Start-Sleep -Milliseconds 35 }
             }
         }
     }

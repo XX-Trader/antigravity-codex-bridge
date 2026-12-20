@@ -140,6 +140,7 @@ const DEFAULT_MAINTENANCE = Object.freeze({
   index_wal_compact_kb: 64,
   auto_prune_enabled: true,
   auto_prune_interval_hours: 24,
+  auto_prune_missing_projects: true,
   project_tmp_roots: Object.freeze([]),
   project_tmp_expire_days: 7,
   test_fixture_expire_hours: 24
@@ -257,6 +258,7 @@ const PARAM_CATALOG = Object.freeze([
   { key: 'maintenance.index_wal_compact_kb', group: 'maintenance', type: 'integer', min: 8, max: 4096, default: DEFAULT_MAINTENANCE.index_wal_compact_kb, unit: 'KB', desc: '任务增量索引 WAL 触发压缩合并到快照的体积阈值（KB）' },
   { key: 'maintenance.auto_prune_enabled', group: 'maintenance', type: 'boolean', default: DEFAULT_MAINTENANCE.auto_prune_enabled, unit: '', desc: '宿主单例后台是否定期自动运行全项目安全自清理（桥接日志、超期交接单/审查包、已登记项目 .tmp）' },
   { key: 'maintenance.auto_prune_interval_hours', group: 'maintenance', type: 'number', min: 1, max: 720, default: DEFAULT_MAINTENANCE.auto_prune_interval_hours, unit: 'h', desc: '宿主后台自动自清理的最小运行间隔（小时，默认 24）' },
+  { key: 'maintenance.auto_prune_missing_projects', group: 'maintenance', type: 'boolean', default: DEFAULT_MAINTENANCE.auto_prune_missing_projects, unit: '', desc: '定期自维护时是否自动从配置清理盘符在线但目录已删除的失效项目登记（离线盘项目与历史数据目录始终保留）' },
   { key: 'maintenance.project_tmp_roots', group: 'maintenance', type: 'string_array', pathMode: 'safe_tmp_root', maxLength: 16, default: DEFAULT_MAINTENANCE.project_tmp_roots, unit: '', desc: '参与自动清理超期 .tmp/ 临时文件的外部产物根目录列表（逗号分隔，仅限安全的绝对目录路径；仅清理 .tmp 内普通文件，高危后缀永不删）' },
   { key: 'maintenance.project_tmp_expire_days', group: 'maintenance', type: 'integer', min: 1, max: 365, default: DEFAULT_MAINTENANCE.project_tmp_expire_days, unit: 'days', desc: '已登记 project_tmp_roots 下 .tmp/ 普通临时文件保留天数（默认 7 天）' },
   { key: 'maintenance.test_fixture_expire_hours', group: 'maintenance', type: 'integer', min: 1, max: 720, default: DEFAULT_MAINTENANCE.test_fixture_expire_hours, unit: 'h', desc: '本仓库 npm test 启动时自动回收超过 N 小时的旧 run-* 失败夹具（默认 24 小时）' },

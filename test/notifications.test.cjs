@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { Broker, save, read, publishNotification, notificationEvents, notificationSummary, commandPhase, dispatch, finalHandoff, executionBlock, takeFileClaim } = require('../src/server.cjs');
-const { deliver, watch, claimHost, recordedReceipt, createReceiptCache, createJobIndex, nativeSend, eventMessage, notificationPolicy, notificationHeading, auditNotifications } = require('../src/notifier.cjs');
+const { deliver, watch, claimHost, recordedReceipt, createReceiptCache, buildEventsStateToken, createJobIndex, nativeSend, agentCall, httpPreflightConversation, resolveExactLsHttpCredentials, isJobSettledForWatch, eventMessage, notificationPolicy, notificationHeading, auditNotifications } = require('../src/notifier.cjs');
 const chat = '11111111-1111-1111-1111-111111111111';
 const id = 'aaaaaaaaaaaaaaaaaaaaaaaa';
 
@@ -106,7 +106,7 @@ test('review feedback reports the issue and resumes contextual checks while pres
 function fixture(t, status = 'running', schema = 2) {
   const base = fs.realpathSync(process.env.CODEX_EXECUTOR_TEST_ROOT);
   const root = fs.mkdtempSync(path.join(base, 'notices-'));
-  t.after(() => { const real = fs.realpathSync(root); assert.ok(real.startsWith(base + path.sep)); fs.rmSync(real, { recursive: true, force: true }); });
+  t.after(() => { const real = fs.realpathSync(root); assert.ok(real.startsWith(base + path.sep)); fs.rmSync(real, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); });
   const broker = new Broker({ data: root }), file = broker.jobPath(id); fs.mkdirSync(path.dirname(file));
   const job = { job_id: id, status, notification_schema: schema, conversation_id: chat, topic_id: id, topic: 'fixture task', thread_id: '22222222-2222-2222-2222-222222222222', created_at: new Date().toISOString(), worker_pid: process.pid, loop_guard: { failures: 0, consecutive_no_progress: 0 } };
   save(file, job); return { root, broker, job, file, emit: (key, kind, detail) => publishNotification(file, read(file), key, kind, detail) };
@@ -1382,4 +1382,712 @@ test('chat-lifecycle job dir deletion enforces active/non-terminal/fail-closed g
   assert.equal(localSnap.source, 'local_antigravity_store');
   assert.deepEqual(localSnap.activeIds, [activeChat]);
   assert.deepEqual(localSnap.archivedIds, [archivedChat]);
+});
+
+test('nativeSend uses fast HTTP preflight when available, marks 404/network as not_sent, and falls back to agentapi on auth/schema mismatch', async t => {
+  const f = fixture(t);
+  const daemonDir = path.join(f.root, 'fake-appdata', 'daemon');
+  fs.mkdirSync(daemonDir, { recursive: true });
+  save(path.join(daemonDir, 'hub_55001.json'), { pid: process.pid, httpPort: 55001, csrfToken: 'tok-55001' });
+  save(path.join(daemonDir, 'hub_55002.json'), { pid: process.pid, httpPort: 55002, csrfToken: 'tok-55002' });
+
+  // Exact port matching only: never borrow CSRF token from another hub port.
+  const exact = resolveExactLsHttpCredentials({
+    env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:55002' },
+    appDataDir: path.join(f.root, 'fake-appdata')
+  });
+  assert.equal(exact?.csrfToken, 'tok-55002');
+  assert.equal(exact?.source, 'daemon_hub');
+  const wrongPort = resolveExactLsHttpCredentials({
+    env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:55999' },
+    appDataDir: path.join(f.root, 'fake-appdata')
+  });
+  assert.equal(wrongPort, null);
+
+  // 1) HTTP 200 with matching conversation id skips agentapi get-conversation-metadata entirely.
+  const cliCalls = [];
+  const resOk = await nativeSend(
+    'fixture-exe',
+    chat,
+    'hello',
+    async (_exe, args) => { cliCalls.push(args[0]); return { exit_code: 0, stdout: 'ok', stderr: '' }; },
+    {
+      preflight: recipient => httpPreflightConversation(recipient, {
+        lsAddress: '127.0.0.1:55002',
+        csrfToken: 'tok-55002',
+        fetchImpl: async (url, init) => {
+          assert.equal(url, 'http://127.0.0.1:55002/product.v1.ConversationService/GetConversation');
+          assert.equal(init.headers['x-antigravity-csrf-token'], 'tok-55002');
+          return { ok: true, status: 200, async text() { return JSON.stringify({ id: recipient }); } };
+        }
+      })
+    }
+  );
+  assert.equal(resOk.exit_code, 0);
+  assert.deepEqual(cliCalls, ['send-message']);
+
+  // 2) HTTP 404 or ECONNREFUSED fails fast with not_sent=true without spawning agentapi.
+  cliCalls.length = 0;
+  await assert.rejects(
+    nativeSend(
+      'fixture-exe',
+      chat,
+      'hello',
+      async (_exe, args) => { cliCalls.push(args[0]); return { exit_code: 0 }; },
+      {
+        preflight: recipient => httpPreflightConversation(recipient, {
+          lsAddress: '127.0.0.1:55002',
+          csrfToken: 'tok-55002',
+          fetchImpl: async () => ({ ok: false, status: 404, async text() { return '{"code":"not_found"}'; } })
+        })
+      }
+    ),
+    err => err.not_sent === true && /not_found/i.test(err.message)
+  );
+  assert.deepEqual(cliCalls, []);
+
+  await assert.rejects(
+    nativeSend(
+      'fixture-exe',
+      chat,
+      'hello',
+      async (_exe, args) => { cliCalls.push(args[0]); return { exit_code: 0 }; },
+      {
+        preflight: recipient => httpPreflightConversation(recipient, {
+          lsAddress: '127.0.0.1:55002',
+          csrfToken: 'tok-55002',
+          fetchImpl: async () => { throw Object.assign(new Error('fetch failed'), { cause: { code: 'ECONNREFUSED' } }); }
+        })
+      }
+    ),
+    err => err.not_sent === true && /ECONNREFUSED/.test(err.message)
+  );
+  assert.deepEqual(cliCalls, []);
+
+  // 3) HTTP 401, Connect unimplemented 404, plain-text 404, and mismatched id transparently fall back to CLI preflight.
+  for (const scenario of [
+    { status: 401, ok: false, body: 'unauthorized' },
+    { status: 404, ok: false, body: '{"code":"unimplemented","message":"unknown method"}' },
+    { status: 404, ok: false, body: '404 page not found' },
+    { status: 200, ok: true, body: JSON.stringify({ id: '99999999-9999-4999-8999-999999999999' }) }
+  ]) {
+    cliCalls.length = 0;
+    await nativeSend(
+      'fixture-exe',
+      chat,
+      'hello',
+      async (_exe, args) => { cliCalls.push(args[0]); return { exit_code: 0, stdout: '', stderr: '' }; },
+      {
+        preflight: recipient => httpPreflightConversation(recipient, {
+          lsAddress: '127.0.0.1:55002',
+          csrfToken: 'tok-55002',
+          fetchImpl: async () => ({ ok: scenario.ok, status: scenario.status, async text() { return scenario.body; } })
+        })
+      }
+    );
+    assert.deepEqual(cliCalls, ['get-conversation-metadata', 'send-message']);
+  }
+
+  // 4) AbortError timeout fails fast with not_sent=true without spawning agentapi.
+  cliCalls.length = 0;
+  await assert.rejects(
+    nativeSend(
+      'fixture-exe',
+      chat,
+      'hello',
+      async (_exe, args) => { cliCalls.push(args[0]); return { exit_code: 0 }; },
+      {
+        preflight: recipient => httpPreflightConversation(recipient, {
+          lsAddress: '127.0.0.1:55002',
+          csrfToken: 'tok-55002',
+          fetchImpl: async () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }); }
+        })
+      }
+    ),
+    err => err.not_sent === true && /timed out/i.test(err.message)
+  );
+  assert.deepEqual(cliCalls, []);
+
+  // 5) Dead direct hub_<port>.json falls through to another hub_*.json matching the same port and live PID.
+  save(path.join(daemonDir, 'hub_55003.json'), { pid: 2147483647, httpPort: 55003, csrfToken: 'stale-dead' });
+  save(path.join(daemonDir, 'hub_alt.json'), { pid: process.pid, httpPort: 55003, csrfToken: 'live-fallback' });
+  const liveAfterDead = resolveExactLsHttpCredentials({
+    env: { ANTIGRAVITY_LS_ADDRESS: 'http://localhost:55003/' },
+    appDataDir: path.join(f.root, 'fake-appdata')
+  });
+  assert.equal(liveAfterDead?.csrfToken, 'live-fallback');
+
+  // 6) Nested { conversation: { id } } shape and trailing-slash bare host:port normalize RPC URL cleanly.
+  cliCalls.length = 0;
+  const resNested = await nativeSend(
+    'fixture-exe',
+    chat,
+    'hello',
+    async (_exe, args) => { cliCalls.push(args[0]); return { exit_code: 0, stdout: 'ok', stderr: '' }; },
+    {
+      preflight: recipient => httpPreflightConversation(recipient, {
+        lsAddress: '127.0.0.1:55002/',
+        csrfToken: 'tok-55002',
+        fetchImpl: async url => {
+          assert.equal(url, 'http://127.0.0.1:55002/product.v1.ConversationService/GetConversation');
+          return { ok: true, status: 200, async text() { return JSON.stringify({ conversation: { id: recipient } }); } };
+        }
+      })
+    }
+  );
+  assert.equal(resNested.exit_code, 0);
+  assert.deepEqual(cliCalls, ['send-message']);
+  assert.equal(resolveExactLsHttpCredentials({ lsAddress: 'test.invalid', csrfToken: 'tok' }), null);
+  assert.equal(resolveExactLsHttpCredentials({ lsAddress: '   ', csrfToken: 'tok' }), null);
+});
+
+test('agentCall honors configurable timeoutMs and CODEX_EXECUTOR_AGENTAPI_TIMEOUT_MS env and reports subcommand on timeout', async t => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.root, 'agentapi'), 'setTimeout(() => {}, 10000);\n', 'utf8');
+  await assert.rejects(
+    agentCall(process.execPath, ['send-message'], { cwd: f.root, timeoutMs: 1000 }),
+    /agentapi send-message timed out after 1000ms/
+  );
+  const prevEnv = process.env.CODEX_EXECUTOR_AGENTAPI_TIMEOUT_MS;
+  process.env.CODEX_EXECUTOR_AGENTAPI_TIMEOUT_MS = '1050';
+  t.after(() => {
+    if (prevEnv === undefined) delete process.env.CODEX_EXECUTOR_AGENTAPI_TIMEOUT_MS;
+    else process.env.CODEX_EXECUTOR_AGENTAPI_TIMEOUT_MS = prevEnv;
+  });
+  await assert.rejects(
+    agentCall(process.execPath, ['get-conversation-metadata'], { cwd: f.root }),
+    /agentapi get-conversation-metadata timed out after 1050ms/
+  );
+  // Allow Windows to release the terminated child's cwd handle before fixture cleanup.
+  await sleep(150);
+});
+
+test('recordedReceipt lazily indexes only timestamped event files within the event date window while still catching live replays', t => {
+  const f = fixture(t, 'completed');
+  const nowMs = Date.now();
+  const dayStamp = ms => {
+    const d = new Date(ms);
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}_${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}.000`;
+  };
+  const oldMs = nowMs - 20 * 86400000;
+  const freshEvent = f.emit('fresh', 'terminal');
+  save(freshEvent.file, { ...freshEvent, created_at: new Date(nowMs).toISOString() });
+  const freshLoaded = read(freshEvent.file);
+
+  const receiptsDir = path.join(f.root, 'dated-receipts');
+  fs.mkdirSync(receiptsDir);
+  for (let i = 0; i < 20; i++) {
+    save(path.join(receiptsDir, `${dayStamp(oldMs - i * 3600000)}_old-${i}.json`), {
+      error: '',
+      payload: { sendMessage: { recipientId: '33333333-3333-3333-3333-333333333333', content: 'old unrelated' } }
+    });
+  }
+  const todayFile = path.join(receiptsDir, `${dayStamp(nowMs)}_today-0.json`);
+  save(todayFile, {
+    error: '',
+    payload: { sendMessage: { recipientId: '33333333-3333-3333-3333-333333333333', content: 'today unrelated' } }
+  });
+
+  const origRead = fs.readFileSync;
+  let readFiles = [];
+  fs.readFileSync = (file, ...args) => {
+    const s = String(file);
+    if (s.startsWith(receiptsDir)) readFiles.push(path.basename(s));
+    return origRead(file, ...args);
+  };
+  t.after(() => { fs.readFileSync = origRead; });
+
+  const cache = createReceiptCache();
+  assert.equal(recordedReceipt(receiptsDir, freshLoaded, cache), false);
+  assert.equal(readFiles.length, 1, 'must only read today-window file and skip all 20 old files');
+  assert.ok(readFiles[0].endsWith('_today-0.json'));
+
+  // A brand-new receipt written after initialization is immediately detected even for an older uncertain event.
+  const oldEvent = { ...freshLoaded, event_id: `${id}:99`, created_at: new Date(oldMs).toISOString() };
+  const liveReplayFile = path.join(receiptsDir, `${dayStamp(nowMs + 5000)}_live-replay.json`);
+  save(liveReplayFile, {
+    error: '',
+    payload: { sendMessage: { recipientId: chat, content: eventMessage(f.job, oldEvent) } }
+  });
+  const bumpedMtime = new Date(Date.now() + 2000);
+  fs.utimesSync(receiptsDir, bumpedMtime, bumpedMtime);
+  readFiles = [];
+  assert.equal(recordedReceipt(receiptsDir, oldEvent, cache, { deliveryCreatedAt: new Date(oldMs).toISOString(), uncertain: true }), true);
+  assert.deepEqual(readFiles, [path.basename(liveReplayFile)], 'newly appended receipt must match immediately without rescanning old days');
+});
+
+test('corrupt job dir missing job.json retires after grace period without Unknown job_id spam, while fresh dir still delivers once job.json arrives', async t => {
+  const f = fixture(t, 'completed');
+  const baseNow = Date.now();
+  const brokenId = 'f10000000000000000000001';
+  const brokenDir = path.dirname(f.broker.jobPath(brokenId));
+  fs.mkdirSync(path.join(brokenDir, 'notifications'), { recursive: true });
+  const oldTime = new Date(baseNow - 120000);
+  fs.utimesSync(brokenDir, oldTime, oldTime);
+
+  assert.equal(isJobSettledForWatch(f.broker, brokenId, { now: baseNow }), true);
+
+  const stderrLines = [];
+  const origStderr = process.stderr.write;
+  process.stderr.write = chunk => { stderrLines.push(String(chunk)); return true; };
+  t.after(() => { process.stderr.write = origStderr; });
+
+  const w = watch(f.broker, async () => ({ exit_code: 0 }), { reconcileMs: 60000, now: baseNow });
+  t.after(() => w.close());
+  w.reconcile();
+  w.reconcile();
+  await sleep(60);
+  w.close();
+  assert.equal(stderrLines.filter(l => l.includes('Unknown job_id')).length, 0, 'stale corrupt dir must not spam Unknown job_id');
+
+  // Fresh dir without job.json is NOT prematurely retired; once job.json + terminal arrive, it delivers cleanly.
+  const freshId = 'f20000000000000000000002';
+  const freshPath = f.broker.jobPath(freshId);
+  fs.mkdirSync(path.dirname(freshPath), { recursive: true });
+  assert.equal(isJobSettledForWatch(f.broker, freshId, { now: Date.now() }), false);
+  const delivered = [];
+  const w2 = watch(f.broker, async (_r, msg) => { delivered.push(msg); return { exit_code: 0 }; }, { reconcileMs: 40 });
+  t.after(() => w2.close());
+  await sleep(50);
+  const freshJob = { ...f.job, job_id: freshId, topic_id: freshId, status: 'completed' };
+  save(freshPath, freshJob);
+  publishNotification(freshPath, freshJob, 'terminal', 'terminal', 'arrived');
+  await changed(f.broker.jobs, () => {}, () => notificationSummary(freshPath).latest?.state === 'accepted');
+  assert.equal(delivered.length, 1);
+  assert.equal(stderrLines.filter(l => l.includes('Unknown job_id')).length, 0);
+});
+
+test('quiescent uncertain job skips redundant reconcile scans while events dir mtime is unchanged, and wakes immediately on change', async t => {
+  const f = fixture(t, 'completed');
+  const event = f.emit('terminal', 'terminal');
+  const dfile = event.file.replace(/\.json$/, '.delivery.json');
+  save(dfile, {
+    event_id: event.event_id,
+    job_id: id,
+    conversation_id: chat,
+    state: 'uncertain',
+    action_required: 'No positive host receipt. Inspect recipient history before explicitly replaying; automatic replay is disabled.',
+    created_at: new Date(Date.now() - 120000).toISOString()
+  });
+
+  let eventsMtime = 1000;
+  let reconcileCalls = 0;
+  let confirm = false;
+  const w = watch(f.broker, async (_r, msg) => {
+    if (msg.includes('事件=terminal')) throw new Error('must not replay uncertain');
+    return { exit_code: 0 };
+  }, {
+    reconcileMs: 60000,
+    eventsDirMtime: () => eventsMtime,
+    reconcile: async () => { reconcileCalls += 1; return confirm; }
+  });
+  t.after(() => w.close());
+
+  // Wait for initial boot + one reconcile pass to open alert and settle quiescent snapshot.
+  await sleep(80);
+  w.reconcile();
+  await sleep(120);
+  w.reconcile();
+  await sleep(120);
+  const callsAfterQuiescent = reconcileCalls;
+  w.reconcile();
+  await sleep(60);
+  w.reconcile();
+  await sleep(60);
+  assert.equal(reconcileCalls, callsAfterQuiescent, 'unchanged quiescent uncertain job must not re-run reconcile on every tick');
+
+  // Bump eventsDirMtime (new host receipt landed) -> must immediately wake and reconcile to accepted!
+  confirm = true;
+  eventsMtime = 2000;
+  w.reconcile();
+  await changed(f.broker.jobs, () => {}, () => read(dfile).state === 'accepted');
+  assert.ok(reconcileCalls > callsAfterQuiescent, 'changing eventsDirMtime must wake quiescent uncertain job');
+});
+
+test('slow send audited while sending still emits notification_alert after timing out into uncertain', async t => {
+  const f = fixture(t, 'completed');
+  const event = f.emit('terminal', 'terminal');
+  let releaseFail;
+  const alertsSent = [];
+  const origStderr = process.stderr.write;
+  process.stderr.write = () => true;
+  t.after(() => { process.stderr.write = origStderr; });
+
+  const w = watch(f.broker, async (_r, msg) => {
+    if (msg.includes('事件=terminal')) {
+      await new Promise(resolve => { releaseFail = resolve; });
+      throw new Error('simulated 75s agentapi timeout');
+    }
+    if (msg.includes('事件=notification_alert')) {
+      alertsSent.push(msg);
+      return { exit_code: 0 };
+    }
+    return { exit_code: 0 };
+  }, {
+    reconcileMs: 60000,
+    eventsDirMtime: () => '1000',
+    reconcile: async () => false
+  });
+  t.after(() => w.close());
+
+  // Wait until terminal send is in-flight (state=sending), then run reconcile (audit sees sending <90s, no alert yet).
+  const dfile = event.file.replace(/\.json$/, '.delivery.json');
+  await changed(f.broker.jobs, () => {}, () => fs.existsSync(dfile) && read(dfile).state === 'sending' && typeof releaseFail === 'function');
+  w.reconcile();
+  assert.equal(notificationEvents(f.file).filter(e => e.kind === 'notification_alert').length, 0);
+
+  // Now fail the slow send -> transitions to uncertain, queued deliverOne writes action_required.
+  releaseFail();
+  await changed(f.broker.jobs, () => {}, () => read(dfile).state === 'uncertain' && Boolean(read(dfile).action_required));
+  // Next reconcile MUST NOT have quiesced the job early; it MUST open and deliver notification_alert!
+  w.reconcile();
+  await changed(f.broker.jobs, () => {}, () => alertsSent.length === 1);
+  assert.equal(notificationEvents(f.file).filter(e => e.kind === 'notification_alert').length, 1);
+});
+
+test('quiescent uncertain job does not miss TOCTOU events change during deliver or in-place partial receipt completion', async t => {
+  // Part A: events token changes during await deliver() -> must not quiesce on stale baseline.
+  const f1 = fixture(t, 'completed');
+  const ev1 = f1.emit('terminal', 'terminal');
+  const df1 = ev1.file.replace(/\.json$/, '.delivery.json');
+  save(df1, {
+    event_id: ev1.event_id,
+    job_id: id,
+    conversation_id: chat,
+    state: 'uncertain',
+    action_required: 'No positive host receipt. Inspect recipient history before explicitly replaying; automatic replay is disabled.',
+    created_at: new Date(Date.now() - 120000).toISOString()
+  });
+  // Pre-seed an open alert group whose alert is already accepted so auditNotifications emits nothing new
+  // and deliver() returns delivered=false; quiescence eligibility then depends strictly on eventsTokenBefore === eventsTokenAfter.
+  const alert1 = f1.emit('alert-toctou', 'notification_alert', 'alert');
+  save(alert1.file.replace(/\.json$/, '.delivery.json'), { state: 'accepted', event_id: alert1.event_id });
+  save(path.join(f1.root, 'notification-alerts.json'), {
+    schema: 1,
+    groups: {
+      [`${chat}:notification_delivery`]: {
+        state: 'open',
+        reason: 'notification_delivery',
+        reasons: ['outcome_unknown'],
+        episode: 1,
+        opened_at: new Date(Date.now() - 120000).toISOString(),
+        jobs: [id],
+        alert_job_id: id,
+        alert_event: alert1.file
+      }
+    }
+  });
+
+  let token = 'T1';
+  let recCalls = 0;
+  let sendCalls = 0;
+  let acceptOnNext = false;
+  const w1 = watch(f1.broker, async () => { sendCalls += 1; return { exit_code: 0 }; }, {
+    reconcileMs: 60000,
+    eventsDirMtime: () => token,
+    reconcile: async () => {
+      recCalls += 1;
+      if (recCalls === 2) {
+        // Simulate host writing receipt mid-deliver after this reconcile returned false.
+        token = 'T2';
+        acceptOnNext = true;
+        return false;
+      }
+      return acceptOnNext;
+    }
+  });
+  t.after(() => w1.close());
+  await sleep(80);
+  w1.reconcile();
+  await sleep(100);
+  assert.equal(sendCalls, 0);
+  assert.equal(notificationEvents(f1.file).filter(e => e.kind === 'notification_alert').length, 1);
+  w1.reconcile();
+  await changed(f1.broker.jobs, () => {}, () => read(df1).state === 'accepted');
+  assert.equal(sendCalls, 0);
+
+  // Part B: partial.json completed in-place (parent dir mtime unchanged) wakes quiescent job via buildEventsStateToken.
+  const f2 = fixture(t, 'completed');
+  const ev2 = f2.emit('terminal', 'terminal');
+  const df2 = ev2.file.replace(/\.json$/, '.delivery.json');
+  save(df2, {
+    event_id: ev2.event_id,
+    job_id: id,
+    conversation_id: chat,
+    state: 'uncertain',
+    action_required: 'No positive host receipt. Inspect recipient history before explicitly replaying; automatic replay is disabled.',
+    created_at: new Date(Date.now() - 120000).toISOString()
+  });
+  const evDir = path.join(f2.root, 'host-events');
+  fs.mkdirSync(evDir);
+  const partialFile = path.join(evDir, 'partial.json');
+  fs.writeFileSync(partialFile, '{"incomplete":', 'utf8');
+  const receiptCache = createReceiptCache();
+  const w2 = watch(f2.broker, async () => ({ exit_code: 0 }), {
+    reconcileMs: 60000,
+    eventsDirMtime: () => buildEventsStateToken(evDir, receiptCache),
+    reconcile: (event, meta) => recordedReceipt(evDir, event, receiptCache, meta)
+  });
+  t.after(() => w2.close());
+  await sleep(80);
+  w2.reconcile();
+  await sleep(100);
+  w2.reconcile();
+  await sleep(100);
+  assert.equal(read(df2).state, 'uncertain');
+  // Overwrite partial.json IN PLACE (preserving parent directory mtime) with full matching receipt.
+  const dirStatBefore = fs.statSync(evDir);
+  fs.writeFileSync(partialFile, JSON.stringify({ error: '', payload: { sendMessage: { recipientId: chat, content: eventMessage(f2.job, ev2) } } }), 'utf8');
+  fs.utimesSync(evDir, dirStatBefore.atime, dirStatBefore.mtime);
+  w2.reconcile();
+  await changed(f2.broker.jobs, () => {}, () => read(df2).state === 'accepted');
+});
+
+test('new same-topic job wakes quiescent retry_exhausted job to mark superseded and resolve open alert group', async t => {
+  const f = fixture(t, 'completed');
+  const ev = f.emit('terminal', 'terminal');
+  const dfile = ev.file.replace(/\.json$/, '.delivery.json');
+  save(dfile, {
+    event_id: ev.event_id,
+    job_id: id,
+    conversation_id: chat,
+    state: 'not_sent',
+    generation: 'gen-1',
+    attempts: 4,
+    next_attempt_at: null,
+    created_at: new Date(Date.now() - 120000).toISOString()
+  });
+  const w = watch(f.broker, async (_r, msg) => {
+    if (msg.includes('事件=notification_alert')) return { exit_code: 0 };
+    return { exit_code: 0 };
+  }, { generation: 'gen-1', reconcileMs: 60000 });
+  t.after(() => w.close());
+
+  // Open retry_exhausted alert, settle alert, and let job1 enter quiescentJobs.
+  await sleep(80);
+  w.reconcile();
+  await sleep(100);
+  w.reconcile();
+  await sleep(100);
+  const alertsBefore = read(path.join(f.root, 'notification-alerts.json'));
+  assert.equal(Object.values(alertsBefore.groups)[0].state, 'open');
+
+  // Arrive newer job in same topic_id & conversation_id -> must wake job1, mark superseded, and resolve alert group.
+  const nextId = 'b'.repeat(24);
+  const nextPath = f.broker.jobPath(nextId);
+  fs.mkdirSync(path.dirname(nextPath), { recursive: true });
+  save(nextPath, { ...f.job, job_id: nextId, topic_id: f.job.topic_id, status: 'running', created_at: new Date(Date.now() + 5000).toISOString() });
+  w.reconcile();
+  await changed(f.broker.jobs, () => {}, () => read(dfile).state === 'superseded');
+  w.reconcile();
+  const alertsAfter = read(path.join(f.root, 'notification-alerts.json'));
+  assert.equal(Object.values(alertsAfter.groups)[0].state, 'resolved');
+});
+
+test('multi-job open alert group resolves when sibling recovers after alert_job_id notification_alert exhausted retries, and avoids settled-cache churn when alert_job_id is settled', async t => {
+  // Part A (P1): jobA (alert_job_id) has terminal=accepted + notification_alert=not_sent(attempts=4),
+  // jobB has terminal=uncertain(action_required). When jobB recovers in the same drain after jobA ran first,
+  // the next reconcile MUST resolve the open alert group and supersede jobA's stale notification_alert.
+  const f = fixture(t, 'completed');
+  const jobAId = id;
+  const jobBId = 'b'.repeat(24);
+  const jobBFile = f.broker.jobPath(jobBId);
+  fs.mkdirSync(path.dirname(jobBFile), { recursive: true });
+  const jobB = { ...f.job, job_id: jobBId, topic_id: jobBId, status: 'completed', created_at: new Date(Date.now() - 120000).toISOString() };
+  save(jobBFile, jobB);
+
+  const termA = f.emit('term-a', 'terminal', 'done a');
+  save(termA.file.replace(/\.json$/, '.delivery.json'), { state: 'accepted', event_id: termA.event_id });
+  const alertA = f.emit('alert-a', 'notification_alert', 'alert');
+  const alertADelivery = alertA.file.replace(/\.json$/, '.delivery.json');
+  save(alertADelivery, {
+    event_id: alertA.event_id,
+    job_id: jobAId,
+    conversation_id: chat,
+    state: 'not_sent',
+    generation: 'gen-1',
+    attempts: 4,
+    next_attempt_at: null,
+    created_at: new Date(Date.now() - 120000).toISOString()
+  });
+
+  const termB = publishNotification(jobBFile, jobB, 'term-b', 'terminal', 'done b');
+  const termBDelivery = termB.file.replace(/\.json$/, '.delivery.json');
+  save(termBDelivery, {
+    event_id: termB.event_id,
+    job_id: jobBId,
+    conversation_id: chat,
+    state: 'uncertain',
+    action_required: 'No positive host receipt. Inspect recipient history before explicitly replaying; automatic replay is disabled.',
+    created_at: new Date(Date.now() - 120000).toISOString()
+  });
+
+  const alertFile = path.join(f.root, 'notification-alerts.json');
+  save(alertFile, {
+    schema: 1,
+    groups: {
+      [`${chat}:notification_delivery`]: {
+        state: 'open',
+        reason: 'notification_delivery',
+        reasons: ['outcome_unknown'],
+        episode: 1,
+        opened_at: new Date(Date.now() - 120000).toISOString(),
+        jobs: [jobAId, jobBId],
+        alert_job_id: jobAId,
+        alert_event: alertA.file
+      }
+    }
+  });
+
+  let token = 'T1';
+  let acceptB = false;
+  let recBCount = 0;
+  const w = watch(f.broker, async () => ({ exit_code: 0 }), {
+    generation: 'gen-1',
+    reconcileMs: 60000,
+    eventsDirMtime: () => token,
+    reconcile: async event => {
+      if (event.job_id === jobBId) {
+        recBCount += 1;
+        return acceptB;
+      }
+      return false;
+    }
+  });
+  t.after(() => w.close());
+
+  await sleep(100);
+  w.reconcile();
+  await sleep(120);
+  // Both jobs are now quiescent while jobB is still uncertain -> repeated reconcile with same token must stay quiet.
+  const callsWhileStuck = recBCount;
+  w.reconcile();
+  await sleep(80);
+  assert.equal(recBCount, callsWhileStuck);
+  assert.equal(read(alertFile).groups[`${chat}:notification_delivery`].state, 'open');
+
+  // Now jobB receives a receipt (token T1 -> T2). In the resulting serial drain, jobA runs BEFORE jobB
+  // (so jobA sees outstanding=true and re-enters quiescentJobs with holdsOpenAlert=false), then jobB settles.
+  acceptB = true;
+  token = 'T2';
+  w.reconcile();
+  await changed(f.broker.jobs, () => {}, () => read(termBDelivery).state === 'accepted');
+  await sleep(80);
+
+  // Even with token STILL at 'T2', next reconcile MUST resolve the open group and supersede alertA (no deadlock!).
+  w.reconcile();
+  await changed(f.broker.jobs, () => {}, () => read(alertADelivery).state === 'superseded');
+  assert.equal(read(alertFile).groups[`${chat}:notification_delivery`].state, 'resolved');
+
+  // Part B (P2): alert_job_id (jobC) is already fully settled in settledCache while sibling jobD is quiescent.
+  // Repeated reconcile must NOT evict jobC from settledCache or rewrite settled-watch-cache.json.
+  const f2 = fixture(t, 'completed');
+  const jobCId = id;
+  const jobDId = 'c'.repeat(24);
+  const jobDFile = f2.broker.jobPath(jobDId);
+  fs.mkdirSync(path.dirname(jobDFile), { recursive: true });
+  const jobD = { ...f2.job, job_id: jobDId, topic_id: jobDId, status: 'completed', created_at: new Date(Date.now() - 120000).toISOString() };
+  save(jobDFile, jobD);
+
+  const termC = f2.emit('term-c', 'terminal', 'done c');
+  save(termC.file.replace(/\.json$/, '.delivery.json'), { state: 'accepted', event_id: termC.event_id });
+  const alertC = f2.emit('alert-c', 'notification_alert', 'alert c');
+  save(alertC.file.replace(/\.json$/, '.delivery.json'), { state: 'accepted', event_id: alertC.event_id });
+
+  const termD = publishNotification(jobDFile, jobD, 'term-d', 'terminal', 'done d');
+  save(termD.file.replace(/\.json$/, '.delivery.json'), {
+    event_id: termD.event_id,
+    job_id: jobDId,
+    conversation_id: chat,
+    state: 'uncertain',
+    action_required: 'No positive host receipt. Inspect recipient history before explicitly replaying; automatic replay is disabled.',
+    created_at: new Date(Date.now() - 120000).toISOString()
+  });
+  save(path.join(f2.root, 'notification-alerts.json'), {
+    schema: 1,
+    groups: {
+      [`${chat}:notification_delivery`]: {
+        state: 'open',
+        reason: 'notification_delivery',
+        reasons: ['outcome_unknown'],
+        episode: 1,
+        opened_at: new Date(Date.now() - 120000).toISOString(),
+        jobs: [jobCId, jobDId],
+        alert_job_id: jobCId,
+        alert_event: alertC.file
+      }
+    }
+  });
+
+  let rec2Calls = 0;
+  let send2Calls = 0;
+  const w2 = watch(f2.broker, async () => { send2Calls += 1; return { exit_code: 0 }; }, {
+    reconcileMs: 60000,
+    eventsDirMtime: () => 'STATIC-TOKEN',
+    reconcile: async () => { rec2Calls += 1; return false; }
+  });
+  t.after(() => w2.close());
+  await sleep(100);
+  w2.reconcile();
+  await sleep(120);
+  // Second reconcile flushes jobC's markSettled to disk while keeping the open group quiescent (no eviction of jobC).
+  w2.reconcile();
+  await sleep(80);
+  const cacheFile = path.join(f2.root, 'settled-watch-cache.json');
+  assert.ok(fs.existsSync(cacheFile));
+  assert.ok(read(cacheFile).entries[jobCId]);
+  const cacheBefore = fs.readFileSync(cacheFile, 'utf8');
+  const recBefore = rec2Calls;
+  await sleep(30);
+  w2.reconcile();
+  await sleep(80);
+  w2.reconcile();
+  await sleep(80);
+  assert.equal(rec2Calls, recBefore);
+  assert.equal(send2Calls, 0);
+  assert.ok(read(cacheFile).entries[jobCId]);
+  assert.equal(fs.readFileSync(cacheFile, 'utf8'), cacheBefore);
+});
+
+test('delayed job.json creation after mkdirSync still wakes quiescent retry_exhausted job to supersede and resolve alert', async t => {
+  const f = fixture(t, 'completed');
+  const ev = f.emit('terminal', 'terminal');
+  const dfile = ev.file.replace(/\.json$/, '.delivery.json');
+  save(dfile, {
+    event_id: ev.event_id,
+    job_id: id,
+    conversation_id: chat,
+    state: 'not_sent',
+    generation: 'gen-1',
+    attempts: 4,
+    next_attempt_at: null,
+    created_at: new Date(Date.now() - 120000).toISOString()
+  });
+  const w = watch(f.broker, async () => ({ exit_code: 0 }), { generation: 'gen-1', reconcileMs: 60000 });
+  t.after(() => w.close());
+
+  await sleep(80);
+  w.reconcile();
+  await sleep(100);
+  w.reconcile();
+  await sleep(100);
+  const alertsBefore = read(path.join(f.root, 'notification-alerts.json'));
+  assert.equal(Object.values(alertsBefore.groups)[0].state, 'open');
+
+  // Step 1: Create empty job directory BEFORE job.json is written, and let reconcile observe the empty directory.
+  const nextId = 'd'.repeat(24);
+  const nextPath = f.broker.jobPath(nextId);
+  fs.mkdirSync(path.dirname(nextPath), { recursive: true });
+  w.reconcile();
+  await sleep(100);
+  assert.equal(read(dfile).state, 'not_sent');
+
+  // Step 2: Now write job.json (same topic_id & conversation_id, newer created_at); reconcile/onChange must wake job1!
+  save(nextPath, { ...f.job, job_id: nextId, topic_id: f.job.topic_id, status: 'running', created_at: new Date(Date.now() + 5000).toISOString() });
+  w.reconcile();
+  await changed(f.broker.jobs, () => {}, () => read(dfile).state === 'superseded');
+  w.reconcile();
+  const alertsAfter = read(path.join(f.root, 'notification-alerts.json'));
+  assert.equal(Object.values(alertsAfter.groups)[0].state, 'resolved');
 });

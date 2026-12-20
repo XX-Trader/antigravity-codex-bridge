@@ -405,6 +405,9 @@ function parsePolicy(raw) {
     if (typeof raw.maintenance.auto_prune_interval_hours === 'number' && Number.isFinite(raw.maintenance.auto_prune_interval_hours) && raw.maintenance.auto_prune_interval_hours >= 1 && raw.maintenance.auto_prune_interval_hours <= 720) {
       mt.auto_prune_interval_hours = round2(raw.maintenance.auto_prune_interval_hours);
     }
+    if (raw.maintenance.auto_prune_missing_projects !== undefined) {
+      mt.auto_prune_missing_projects = Boolean(raw.maintenance.auto_prune_missing_projects);
+    }
     if (Array.isArray(raw.maintenance.project_tmp_roots)) {
       const seenTmpRoots = new Set();
       const cleanedRoots = [];
@@ -529,7 +532,9 @@ function parsePolicy(raw) {
 function defaultPolicyPath(settings, env = process.env) {
   const explicit = settings?.routing_config_file || env?.CODEX_EXECUTOR_ROUTING_CONFIG;
   if (explicit) return path.resolve(explicit);
-  const dataRoot = settings?.data || settings?.projects?.[0]?.data;
+  const dataRoot = settings?.data
+    || settings?.projects?.[0]?.data
+    || settings?.skipped_projects?.find(p => p?.data && fs.existsSync(p.data))?.data;
   if (!dataRoot) return null;
   const parent = path.dirname(path.resolve(dataRoot));
   const shared = path.join(parent, 'routing-policy.json');
@@ -4811,7 +4816,7 @@ function pruneBridgeRuntimeCache(options = {}) {
 }
 
 function isScheduledBridgeMaintenanceDue({ dataRoots = [], policy = null, policyPath = null, nowMs = Date.now() } = {}) {
-  const effectivePolicy = policy || (policyPath ? loadRoutingPolicy(policyPath) : defaultPolicy());
+  const effectivePolicy = policy || (policyPath ? loadRoutingPolicy(policyPath, { nowMs }) : defaultPolicy());
   const mt = { ...DEFAULT_MAINTENANCE, ...(effectivePolicy?.maintenance || {}) };
   if (mt.auto_prune_enabled === false) {
     return { due: false, reason: 'disabled', state_file: null };
@@ -4835,8 +4840,8 @@ function isScheduledBridgeMaintenanceDue({ dataRoots = [], policy = null, policy
   return { due: true, reason: 'due', state_file: stateFile };
 }
 
-function runScheduledBridgeMaintenanceIfDue({ dataRoots = [], policy = null, policyPath = null, nowMs = Date.now(), apply = true, conversationLifecycle = null } = {}) {
-  const effectivePolicy = policy || (policyPath ? loadRoutingPolicy(policyPath) : defaultPolicy());
+function runScheduledBridgeMaintenanceIfDue({ dataRoots = [], policy = null, policyPath = null, mcpConfigPath = null, sidecarPath = null, bridgeRoot = path.resolve(__dirname, '..'), nowMs = Date.now(), apply = true, conversationLifecycle = null } = {}) {
+  const effectivePolicy = policy || (policyPath ? loadRoutingPolicy(policyPath, { nowMs, forceReload: true }) : defaultPolicy());
   const mt = { ...DEFAULT_MAINTENANCE, ...(effectivePolicy?.maintenance || {}) };
   if (mt.auto_prune_enabled === false) {
     return { skipped: true, reason: 'disabled' };
@@ -4877,6 +4882,24 @@ function runScheduledBridgeMaintenanceIfDue({ dataRoots = [], policy = null, pol
       apply,
       nowMs
     });
+    let prunedProjects = null;
+    if (mt.auto_prune_missing_projects !== false && mcpConfigPath && fs.existsSync(mcpConfigPath)) {
+      try {
+        const { pruneRegisteredProjects } = require('./project-registry.cjs');
+        prunedProjects = pruneRegisteredProjects({
+          mcpConfigPath,
+          sidecarPath,
+          policyPath,
+          bridgeRoot,
+          apply,
+          includeOffline: false,
+          nowMs
+        });
+      } catch (err) {
+        prunedProjects = { error: err?.message || String(err) };
+      }
+    }
+    if (prunedProjects) report.pruned_projects = prunedProjects;
     if (apply && stateFile) {
       try {
         saveAtomic(stateFile, {
@@ -4893,7 +4916,8 @@ function runScheduledBridgeMaintenanceIfDue({ dataRoots = [], policy = null, pol
             deleted_handoffs: report.handoffs?.deleted_archived_handoffs || 0,
             deleted_reviews: report.handoffs?.deleted_review_packets || 0
           },
-          project_tmp_deleted: report.project_tmp?.deleted_files || 0
+          project_tmp_deleted: report.project_tmp?.deleted_files || 0,
+          pruned_missing_projects: Array.isArray(prunedProjects?.removed_projects) ? prunedProjects.removed_projects.length : 0
         });
       } catch {}
     }

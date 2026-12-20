@@ -79,6 +79,7 @@
     "index_wal_compact_kb": 64,
     "auto_prune_enabled": true,
     "auto_prune_interval_hours": 24,
+    "auto_prune_missing_projects": true,
     "project_tmp_roots": [],
     "project_tmp_expire_days": 7,
     "test_fixture_expire_hours": 24

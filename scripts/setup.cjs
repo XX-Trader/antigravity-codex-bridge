@@ -6,6 +6,7 @@ const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { config, save, inside } = require('../src/server.cjs');
 const { hookMatcher } = require('../src/router.cjs');
+const { inspectProjectEntry, hasActiveCodexTaskInData, normalizePathKey, pruneRegisteredProjects } = require('../src/project-registry.cjs');
 const root = path.resolve(__dirname, '..');
 const key = 'codex-executor';
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -27,7 +28,12 @@ function target(file) {
   const absolute = path.resolve(file);
   if (fs.existsSync(absolute)) return fs.realpathSync(absolute);
   let parent = path.dirname(absolute), suffix = path.basename(absolute);
-  while (!fs.existsSync(parent)) { suffix = path.join(path.basename(parent), suffix); parent = path.dirname(parent); }
+  while (!fs.existsSync(parent)) {
+    const nextParent = path.dirname(parent);
+    if (nextParent === parent) return absolute;
+    suffix = path.join(path.basename(parent), suffix);
+    parent = nextParent;
+  }
   return path.join(fs.realpathSync(parent), suffix);
 }
 function getAt(doc, parts) {
@@ -66,12 +72,38 @@ function buildPlan(options) {
   const env = { ...(previous.env || {}) };
   const codex = executable(options.codex || env.CODEX_EXECUTOR_ENTRY, ['codex.exe', 'codex.ps1', 'codex.cmd']);
   const pwsh = executable(options.pwsh || env.CODEX_EXECUTOR_PWSH, ['pwsh.exe']);
-  const projects = env.CODEX_EXECUTOR_PROJECTS ? JSON.parse(env.CODEX_EXECUTOR_PROJECTS) : env.CODEX_EXECUTOR_PROJECT && env.CODEX_EXECUTOR_DATA ? [{ project: env.CODEX_EXECUTOR_PROJECT, data: env.CODEX_EXECUTOR_DATA }] : [];
+  const rawProjects = env.CODEX_EXECUTOR_PROJECTS ? JSON.parse(env.CODEX_EXECUTOR_PROJECTS) : env.CODEX_EXECUTOR_PROJECT && env.CODEX_EXECUTOR_DATA ? [{ project: env.CODEX_EXECUTOR_PROJECT, data: env.CODEX_EXECUTOR_DATA }] : [];
   const same = p => process.platform === 'win32' ? p.toLowerCase() : p;
-  const found = projects.find(p => same(fs.realpathSync(p.project)) === same(project));
-  if (found && same(fs.realpathSync(found.data)) !== same(data)) throw new Error('Project already has a different runtime directory; migrate the complete unit before changing it');
+  const projects = [];
+  const activeExisting = [];
+  const prunedMissingProjects = [];
+  for (const p of rawProjects) {
+    const check = inspectProjectEntry(p, env.CODEX_EXECUTOR_REVIEW_CATEGORY || 'general');
+    if (check.prune_eligible && !hasActiveCodexTaskInData(check.data)) {
+      prunedMissingProjects.push({ project: check.project || p.project, data: check.data || p.data, reason: check.reason });
+      continue;
+    }
+    projects.push(p);
+    if (check.active) activeExisting.push(p);
+  }
+  const found = projects.find(p => {
+    try { return same(fs.realpathSync(p.project)) === same(project); }
+    catch { return normalizePathKey(p.project) === normalizePathKey(project); }
+  });
+  if (found) {
+    let foundData;
+    try { foundData = fs.realpathSync(found.data); } catch { foundData = target(found.data); }
+    if (same(foundData) !== same(data)) throw new Error('Project already has a different runtime directory; migrate the complete unit before changing it');
+  }
   if (!found) projects.push({ project, data });
-  Object.assign(env, { CODEX_EXECUTOR_PROJECT: env.CODEX_EXECUTOR_PROJECT || project, CODEX_EXECUTOR_DATA: env.CODEX_EXECUTOR_DATA || data, CODEX_EXECUTOR_PROJECTS: JSON.stringify(projects), CODEX_EXECUTOR_ENTRY: codex, CODEX_EXECUTOR_PWSH: pwsh, CODEX_EXECUTOR_REASONING_EFFORT: env.CODEX_EXECUTOR_REASONING_EFFORT || 'medium', CODEX_EXECUTOR_REVIEW_CONFIG: mcp, CODEX_EXECUTOR_BUILD: digest(['server.cjs', 'router.cjs', 'notifier.cjs', 'loop-guard.cjs', 'model-policy.cjs', 'param-catalog.cjs', 'routing-policy.cjs', 'agy-guard.cjs', 'stop-guard.cjs', 'context-guard.cjs', 'handoff.cjs', 'diff-review-guard.cjs', 'invoke-codex.ps1', 'background.cjs', 'process-query.cjs', 'usage.cjs'].map(n => fs.readFileSync(path.join(root, 'src', n), 'utf8'))) });
+  const defaultProjectKey = normalizePathKey(env.CODEX_EXECUTOR_PROJECT);
+  const matchedDefault = defaultProjectKey
+    ? activeExisting.find(p => normalizePathKey(p.project) === defaultProjectKey) || (normalizePathKey(project) === defaultProjectKey ? { project, data } : null)
+    : null;
+  const fallbackDefault = activeExisting[0] || { project, data };
+  const effectiveDefaultProject = matchedDefault ? matchedDefault.project : fallbackDefault.project;
+  const effectiveDefaultData = matchedDefault ? matchedDefault.data : fallbackDefault.data;
+  Object.assign(env, { CODEX_EXECUTOR_PROJECT: effectiveDefaultProject, CODEX_EXECUTOR_DATA: effectiveDefaultData, CODEX_EXECUTOR_PROJECTS: JSON.stringify(projects), CODEX_EXECUTOR_ENTRY: codex, CODEX_EXECUTOR_PWSH: pwsh, CODEX_EXECUTOR_REASONING_EFFORT: env.CODEX_EXECUTOR_REASONING_EFFORT || 'medium', CODEX_EXECUTOR_REVIEW_CONFIG: mcp, CODEX_EXECUTOR_BUILD: digest(['server.cjs', 'router.cjs', 'notifier.cjs', 'codex-prompt.cjs', 'app-server-pool.cjs', 'project-registry.cjs', 'loop-guard.cjs', 'model-policy.cjs', 'param-catalog.cjs', 'routing-policy.cjs', 'agy-guard.cjs', 'stop-guard.cjs', 'context-guard.cjs', 'handoff.cjs', 'diff-review-guard.cjs', 'invoke-codex.ps1', 'background.cjs', 'process-query.cjs', 'usage.cjs'].map(n => fs.readFileSync(path.join(root, 'src', n), 'utf8'))) });
   if (options.model) env.CODEX_EXECUTOR_MODEL = options.model;
   if (options.aliases) env.CODEX_EXECUTOR_MODEL_ALIASES = options.aliases;
   if (options.tier && !['default', 'fast'].includes(options.tier)) throw new Error('service tier must be default; fast is disabled');
@@ -84,12 +116,29 @@ function buildPlan(options) {
   };
   change(mcp, ['mcpServers', key], entry);
   const hooksFile = target(path.join(configDir, 'hooks.json'));
+  const oldHooks = document(hooksFile)['codex-executor-origin'];
+  const existingHookCmd = oldHooks?.PreToolUse?.[0]?.hooks?.[0]?.command || '';
+  const detectedExistingShim = (() => {
+    if (!existingHookCmd || /\binvoke-codex\.ps1\b/i.test(existingHookCmd)) return null;
+    const firstToken = existingHookCmd.split(/\s+/)[0];
+    if (!firstToken || !fs.existsSync(firstToken)) return null;
+    let resolved = firstToken;
+    try { resolved = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native(firstToken) : fs.realpathSync(firstToken); } catch {}
+    return /bridge-hook\.exe$/i.test(resolved) ? resolved : null;
+  })();
+  const hookShim = options.hookShim === 'pwsh'
+    ? null
+    : (options.hookShim ? executable(options.hookShim, []) : detectedExistingShim);
   // No quotes anywhere: the Go host escapes embedded quotes incompatibly with CMD.
-  // Node's (possibly spaced) executable is read inside PowerShell from MCP config.
-  const command = barePath(pwsh) + ' -NoProfile -NonInteractive -File ' + barePath(path.join(root, 'src', 'invoke-codex.ps1')) + ' -OriginHook -McpConfigPath ' + barePath(mcp);
-  const contextCommand = barePath(pwsh) + ' -NoProfile -NonInteractive -File ' + barePath(path.join(root, 'src', 'invoke-codex.ps1')) + ' -ContextHook -McpConfigPath ' + barePath(mcp);
-  const postToolCommand = barePath(pwsh) + ' -NoProfile -NonInteractive -File ' + barePath(path.join(root, 'src', 'invoke-codex.ps1')) + ' -PostToolHook -McpConfigPath ' + barePath(mcp);
-  const stopCommand = barePath(pwsh) + ' -NoProfile -NonInteractive -File ' + barePath(path.join(root, 'src', 'invoke-codex.ps1')) + ' -StopHook -McpConfigPath ' + barePath(mcp);
+  // When a native Rust bridge-hook.exe shim is configured, invoke it directly (warm IPC <100ms, cold fallback direct node.exe);
+  // pass -NotifierScript explicitly so bridge self-maintenance fuse still works even if mcp_config.json is corrupted.
+  const hookPrefix = hookShim
+    ? `${barePath(hookShim)} -NotifierScript ${barePath(path.join(root, 'src', 'notifier.cjs'))}`
+    : `${barePath(pwsh)} -NoProfile -NonInteractive -File ${barePath(path.join(root, 'src', 'invoke-codex.ps1'))}`;
+  const command = `${hookPrefix} -OriginHook -McpConfigPath ${barePath(mcp)}`;
+  const contextCommand = `${hookPrefix} -ContextHook -McpConfigPath ${barePath(mcp)}`;
+  const postToolCommand = `${hookPrefix} -PostToolHook -McpConfigPath ${barePath(mcp)}`;
+  const stopCommand = `${hookPrefix} -StopHook -McpConfigPath ${barePath(mcp)}`;
   change(hooksFile, ['codex-executor-origin'], {
     PreToolUse: [{ matcher: hookMatcher, hooks: [{ type: 'command', command, timeout: 30 }] }],
     PostToolUse: [{ matcher: hookMatcher, hooks: [{ type: 'command', command: postToolCommand, timeout: 30 }] }],
@@ -102,7 +151,8 @@ function buildPlan(options) {
   const agentapi = options.agentapi || oldSidecar.env?.CODEX_EXECUTOR_AGENTAPI;
   if (agentapi) {
     const native = executable(agentapi, []);
-    change(sidecarFile, [], { command: pwsh, args: ['-NoProfile', '-NonInteractive', '-File', path.join(root, 'src', 'invoke-codex.ps1'), '-Notify', '-NodeEntry', process.execPath], restart_policy: 'on-failure', description: 'Durable Codex progress and result events; host ownership, delivery recovery and no model polling', display_name: 'Codex task progress', env: { ...Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith('CODEX_EXECUTOR_'))), CODEX_EXECUTOR_AGENTAPI: native } });
+    // Launch notifier.cjs directly with Node instead of keeping an idle pwsh.exe wrapper alive 24/7.
+    change(sidecarFile, [], { command: process.execPath, args: [path.join(root, 'src', 'notifier.cjs')], restart_policy: 'on-failure', description: 'Durable Codex progress and result events; host ownership, delivery recovery and no model polling', display_name: 'Codex task progress', env: { ...Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith('CODEX_EXECUTOR_'))), CODEX_EXECUTOR_AGENTAPI: native } });
     const globalFile = target(path.join(configDir, 'config.json'));
     const old = document(globalFile).sidecars?.[key] || {};
     change(globalFile, ['sidecars', key], { ...old, enabled: true });
@@ -115,7 +165,7 @@ function buildPlan(options) {
     if (!entries.some(e => e.path && same(path.resolve(e.path)) === same(rulesDir))) entries.push({ path: rulesDir.replace(/\\/g, '/'), include_only: ['antigravity-codex.md'] });
     change(rulesFile, ['entries'], entries);
   }
-  return { project, data, mcp, entry, documents, changes, sidecar: !!agentapi };
+  return { project, data, mcp, entry, documents, changes, sidecar: !!agentapi, pruned_missing_projects: prunedMissingProjects };
 }
 function writeDocument(file, doc) { fs.mkdirSync(path.dirname(file), { recursive: true }); save(file, doc); }
 function restore(journalFile) {
@@ -162,27 +212,40 @@ function apply(plan) {
     }
     save(journalFile, { schema: 1, state: 'failed', entries, error: error.message }); throw error;
   }
-  return { state: 'applied', project: plan.project, data: plan.data, changes: plan.changes.length, sidecar: plan.sidecar, journal: journalFile, next: 'Refresh codex-executor in Antigravity and reload workspace rules. Running Codex jobs are not restarted.' };
+  return { state: 'applied', project: plan.project, data: plan.data, changes: plan.changes.length, sidecar: plan.sidecar, ...(plan.pruned_missing_projects?.length ? { pruned_missing_projects: plan.pruned_missing_projects } : {}), journal: journalFile, next: 'Refresh codex-executor in Antigravity and reload workspace rules. Running Codex jobs are not restarted.' };
 }
 function parse(argv) {
   const result = {};
-  const keys = { '--project': 'project', '--data': 'data', '--codex': 'codex', '--pwsh': 'pwsh', '--config': 'config', '--agentapi': 'agentapi', '--model': 'model', '--model-aliases': 'aliases', '--service-tier': 'tier', '--home': 'home', '--restore': 'restore' };
+  const keys = { '--project': 'project', '--data': 'data', '--codex': 'codex', '--pwsh': 'pwsh', '--config': 'config', '--agentapi': 'agentapi', '--hook-shim': 'hookShim', '--model': 'model', '--model-aliases': 'aliases', '--service-tier': 'tier', '--home': 'home', '--restore': 'restore', '--remove-project': 'removeProject', '--policy': 'policy', '--sidecar': 'sidecar' };
   for (let i = 0; i < argv.length; i++) {
-    if (['--apply', '--trust-full-access', '--help'].includes(argv[i])) { result[argv[i].slice(2)] = true; continue; }
+    if (['--apply', '--trust-full-access', '--prune-missing', '--include-offline', '--help'].includes(argv[i])) { result[argv[i].slice(2)] = true; continue; }
     if (!keys[argv[i]] || !argv[i + 1] || argv[i + 1].startsWith('--')) throw new Error('Unknown option or missing value: ' + argv[i]);
     result[keys[argv[i]]] = argv[++i];
   }
   return result;
 }
-module.exports = { buildPlan, apply, restore, getAt, digest, target, parse };
+module.exports = { buildPlan, apply, restore, getAt, digest, target, parse, pruneRegisteredProjects };
 if (require.main === module) {
   try {
     const options = parse(process.argv.slice(2));
-    if (options.help) console.log('pwsh -NoProfile -File scripts/Setup.ps1 --project ABS_PROJECT --data ABS_RUNTIME --codex ABS_CODEX [--pwsh ABS_PWSH] [--agentapi ABS_LANGUAGE_SERVER] [--model MODEL] [--model-aliases JSON] [--service-tier default] [--apply --trust-full-access]\nRestore: pwsh -NoProfile -File scripts/Setup.ps1 --restore INSTALL_STATE_JSON');
+    if (options.help) console.log('pwsh -NoProfile -File scripts/Setup.ps1 --project ABS_PROJECT --data ABS_RUNTIME --codex ABS_CODEX [--pwsh ABS_PWSH] [--agentapi ABS_LANGUAGE_SERVER] [--hook-shim ABS_BRIDGE_HOOK_EXE|pwsh] [--model MODEL] [--model-aliases JSON] [--service-tier default] [--apply --trust-full-access]\nPrune/Remove: pwsh -NoProfile -File scripts/Setup.ps1 (--prune-missing | --remove-project ABS_PROJECT) [--include-offline] [--config MCP_JSON] [--apply]\nRestore: pwsh -NoProfile -File scripts/Setup.ps1 --restore INSTALL_STATE_JSON');
     else if (options.restore) console.log(JSON.stringify(restore(path.resolve(options.restore)), null, 2));
-    else {
+    else if (options['prune-missing'] || options.removeProject) {
+      const home = options.home || os.homedir();
+      const mcpConfigPath = options.config ? path.resolve(options.config) : path.join(home, '.gemini', 'config', 'mcp_config.json');
+      const report = pruneRegisteredProjects({
+        mcpConfigPath,
+        sidecarPath: options.sidecar ? path.resolve(options.sidecar) : null,
+        policyPath: options.policy ? path.resolve(options.policy) : null,
+        bridgeRoot: root,
+        apply: options.apply === true,
+        includeOffline: options['include-offline'] === true,
+        removeProject: options.removeProject || null
+      });
+      console.log(JSON.stringify(report, null, 2));
+    } else {
       const plan = buildPlan(options);
-      if (!options.apply) console.log(JSON.stringify({ state: 'preview', project: plan.project, data: plan.data, files: [...new Set(plan.changes.map(c => c.file))], sidecar: plan.sidecar, next: 'Review paths, then rerun with --apply --trust-full-access. No configuration was written.' }, null, 2));
+      if (!options.apply) console.log(JSON.stringify({ state: 'preview', project: plan.project, data: plan.data, files: [...new Set(plan.changes.map(c => c.file))], sidecar: plan.sidecar, ...(plan.pruned_missing_projects?.length ? { pruned_missing_projects: plan.pruned_missing_projects } : {}), next: 'Review paths, then rerun with --apply --trust-full-access. No configuration was written.' }, null, 2));
       else {
         if (!options['trust-full-access']) throw new Error('This bridge defaults to full filesystem/network access with automatic review of eligible approval requests; pass --trust-full-access only for trusted local projects');
         if (process.platform !== 'win32') throw new Error('Automatic installation is currently tested on native Windows only');

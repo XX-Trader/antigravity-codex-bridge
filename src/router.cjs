@@ -35,6 +35,7 @@ const {
   buildSubagentCleanupReminder,
   evaluateSubagentCleanupStopGate
 } = require('./subagent-cleanup-guard.cjs');
+const { normalizePathKey } = require('./project-registry.cjs');
 
 const real = p => fs.realpathSync(p);
 const same = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
@@ -46,12 +47,50 @@ const readOnlySubagentType = args => String(args?.TypeName || args?.typeName || 
 const isolatedWorkspace = args => ['share', 'branch'].includes(String(args?.Workspace || args?.workspace || '').trim().toLowerCase());
 
 function scopesFor(workspaces, projects) {
-  return projects.filter(p => workspaces.some(w => {
+  return (projects || []).filter(p => p && p.project && (workspaces || []).some(w => {
     try {
       const root = real(w);
-      return same(root, p.project) || inside(root, p.project) || inside(p.project, root) || withinProjectOrWorktree(p.project, root);
+      const proj = real(p.project);
+      return same(root, proj) || inside(root, proj) || inside(proj, root) || withinProjectOrWorktree(proj, root);
     } catch { return false; }
   }));
+}
+
+function findMatchedSkippedProject(workspaces, skippedProjects) {
+  if (!Array.isArray(skippedProjects) || !skippedProjects.length || !Array.isArray(workspaces) || !workspaces.length) return null;
+  const wsKeys = workspaces.map(w => normalizePathKey(w)).filter(Boolean);
+  if (!wsKeys.length) return null;
+  return skippedProjects.find(sp => {
+    const spKey = normalizePathKey(sp?.project);
+    if (!spKey) return false;
+    return wsKeys.some(wk => wk === spKey || wk.startsWith(spKey + path.sep) || spKey.startsWith(wk + path.sep));
+  }) || null;
+}
+
+function isCodexToolCall(payload) {
+  const codexToolRe = /(?:^|[_/.:-])codex_(?:run|start|continue|status|sessions|list|wait|result|cancel|quota)$/i;
+  const name = payload?.toolCall?.name || '';
+  if (/(?:^|[_/.:-])call_mcp_tool$/i.test(name)) {
+    const outer = payload?.toolCall?.args || {};
+    const innerName = String(outer.ToolName || outer.toolName || outer.tool_name || '');
+    const serverName = String(outer.ServerName || outer.serverName || outer.server_name || '');
+    return codexToolRe.test(innerName) || /^codex-executor(?:[-_].*)?$/i.test(serverName.trim());
+  }
+  return codexToolRe.test(name);
+}
+
+function isStrictBridgeOnlyWorkspace(workspaces, options = {}) {
+  if (!Array.isArray(workspaces) || !workspaces.length) return false;
+  const bridgeRoot = (() => {
+    try { return real(options.bridgeRoot || path.resolve(__dirname, '..')); }
+    catch { return path.resolve(options.bridgeRoot || path.resolve(__dirname, '..')); }
+  })();
+  return workspaces.every(w => {
+    try {
+      const root = real(w);
+      return same(root, bridgeRoot) || inside(bridgeRoot, root);
+    } catch { return false; }
+  });
 }
 
 function isBridgeSelfWorkspace(workspaces, options = {}) {
@@ -205,7 +244,13 @@ function bindOrigin(payload, projects, options = {}) {
   }
   const tool = match[1], args = payload.toolCall.args || {};
   const scopes = scopesFor(payload.workspacePaths || [], projects);
-  if (!scopes.length) return { decision: 'deny', reason: '当前 Antigravity 项目没有已登记的 Codex 执行根；不能误用其他项目。' };
+  if (!scopes.length) {
+    const shielded = findMatchedSkippedProject(payload.workspacePaths || [], options.skippedProjects);
+    if (shielded) {
+      return { decision: 'deny', reason: `当前项目目录不存在或暂不可用，已被自动屏蔽（${shielded.project}：${shielded.reason || shielded.status}）；未执行 Codex 任务。` };
+    }
+    return { decision: 'deny', reason: '当前 Antigravity 项目没有已登记的 Codex 执行根；不能误用其他项目。' };
+  }
   if (['codex_wait', 'codex_result', 'codex_cancel'].includes(tool)) {
     if (!/^[a-f0-9]{24}$/.test(args.job_id || '')) return { decision: 'deny', reason: '需要真实 job_id。' };
     const owner = projects.find(p => p.data && fs.existsSync(path.join(p.data, 'jobs', args.job_id, 'job.json')));
@@ -580,10 +625,15 @@ function stopHook(payload, projects, options = {}) {
 class ProjectRouter {
   constructor(settings) {
     this.settings = settings;
-    this.brokers = settings.projects.map(p => new Broker(p));
+    this.brokers = (settings.projects || []).map(p => new Broker(p));
+    this.skippedProjects = Array.isArray(settings.skipped_projects) ? settings.skipped_projects : [];
   }
   forCwd(cwd) {
-    const target = real(cwd || this.settings.project);
+    if (!this.brokers.length) throw new Error('No active registered projects available (all registered project directories are missing or shielded)');
+    const rawTarget = cwd || this.settings.project;
+    if (!rawTarget) throw new Error('cwd is outside registered projects');
+    let target;
+    try { target = real(rawTarget); } catch { throw new Error('cwd does not exist or is shielded'); }
     const matches = this.brokers.filter(b => withinProjectOrWorktree(b.settings.project, target));
     matches.sort((a, b) => b.settings.project.length - a.settings.project.length);
     if (!matches.length) throw new Error('cwd is outside registered projects');
@@ -614,7 +664,19 @@ class ProjectRouter {
   cancel(id) { return this.forJob(id).cancel(id); }
   async sessions(input = {}) { return this.forCwd(input.cwd).sessions(input); }
   async quota(input = {}) {
-    const broker = input.cwd ? this.forCwd(input.cwd) : this.brokers[0];
+    const broker = input.cwd
+      ? this.forCwd(input.cwd)
+      : (this.brokers[0] || (this.settings.data && fs.existsSync(this.settings.data)
+        ? new Broker({ ...this.settings, project: this.settings.project || this.settings.data })
+        : null));
+    if (!broker) {
+      return {
+        available: false,
+        reason: 'no_active_projects',
+        projects: [],
+        ...(this.skippedProjects.length ? { skipped_projects: this.skippedProjects } : {})
+      };
+    }
     const report = await broker.quota(input);
     return {
       ...report,
@@ -622,13 +684,15 @@ class ProjectRouter {
         project: b.settings.project,
         review_category: b.settings.review_category || 'general',
         active_codex_tasks: activeCodexTasks(b.settings).count
-      }))
+      })),
+      ...(this.skippedProjects.length ? { skipped_projects: this.skippedProjects } : {})
     };
   }
   list(limit = 20, cwd, activeOnly = false) {
     if (cwd) return this.forCwd(cwd).list(limit, undefined, activeOnly);
+    if (!this.brokers.length) return [];
     return this.brokers.flatMap(b => b.list(limit, undefined, activeOnly)).filter(j => !activeOnly || !terminal.has(j.status)).sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, activeOnly ? Number.MAX_SAFE_INTEGER : limit);
   }
 }
 
-module.exports = { ProjectRouter, bindOrigin, contextHook, postToolHook, stopHook, hookMatcher };
+module.exports = { ProjectRouter, bindOrigin, contextHook, postToolHook, stopHook, hookMatcher, isBridgeSelfWorkspace, isStrictBridgeOnlyWorkspace, isCodexToolCall };

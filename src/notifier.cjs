@@ -2,51 +2,211 @@
 // Native sidecar: filesystem hints + local durable-outbox reconciliation. No model polling.
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
+const net = require('node:net');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { Broker, config, terminal, read, save, alive, notificationEvents, publishNotification, latestProgress, chatAccess, commandPhase, takeFileClaim: takeClaim } = require('./server.cjs');
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
+function normalizeHookProjects(project) {
+  if (typeof project === 'string') {
+    try { return [{ project: fs.realpathSync(project) }]; }
+    catch { return []; }
+  }
+  if (!Array.isArray(project)) return [];
+  return project.filter(p => {
+    if (!p || typeof p.project !== 'string') return false;
+    try { return fs.statSync(p.project).isDirectory(); }
+    catch { return false; }
+  });
+}
 function originHook(payload, project, options) {
-  const projects = typeof project === 'string' ? [{ project: fs.realpathSync(project) }] : project;
-  return require('./router.cjs').bindOrigin(payload, projects, options);
+  return require('./router.cjs').bindOrigin(payload, normalizeHookProjects(project), options);
 }
 function contextHook(payload, project, options) {
-  const projects = typeof project === 'string' ? [{ project: fs.realpathSync(project) }] : project;
-  return require('./router.cjs').contextHook(payload, projects, options);
+  return require('./router.cjs').contextHook(payload, normalizeHookProjects(project), options);
 }
 function postToolHook(payload, project, options) {
-  const projects = typeof project === 'string' ? [{ project: fs.realpathSync(project) }] : project;
-  return require('./router.cjs').postToolHook(payload, projects, options);
+  return require('./router.cjs').postToolHook(payload, normalizeHookProjects(project), options);
 }
 function stopHook(payload, project, options) {
-  const projects = typeof project === 'string' ? [{ project: fs.realpathSync(project) }] : project;
-  return require('./router.cjs').stopHook(payload, projects, options);
+  return require('./router.cjs').stopHook(payload, normalizeHookProjects(project), options);
 }
 
-function agentCall(executable, args) {
+const DEFAULT_AGENTAPI_TIMEOUT_MS = 75000;
+const DEFAULT_PREFLIGHT_HTTP_TIMEOUT_MS = 10000;
+const RECEIPT_WINDOW_PAD_MS = 48 * 3600 * 1000;
+const MISSING_JOB_GRACE_MS = 60000;
+
+function resolveAgentApiTimeoutMs(options = {}) {
+  const raw = options?.timeoutMs ?? process.env.CODEX_EXECUTOR_AGENTAPI_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed >= 1000 && parsed <= 300000) return Math.floor(parsed);
+  return DEFAULT_AGENTAPI_TIMEOUT_MS;
+}
+
+function agentCall(executable, args, options = {}) {
+  const timeoutMs = resolveAgentApiTimeoutMs(options);
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, ['agentapi', ...args], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(executable, ['agentapi', ...args], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], ...(options.cwd ? { cwd: options.cwd } : {}) });
     let stdout = '', stderr = '', settled = false;
     const finish = (error, result) => { if (settled) return; settled = true; clearTimeout(timer); error ? reject(error) : resolve(result); };
     // Reject at the deadline even if an inherited pipe delays the child's close event.
-    const timer = setTimeout(() => { child.kill(); finish(new Error('agentapi timed out after 30000ms')); }, 30000);
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      finish(new Error(`agentapi ${args[0] || 'call'} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
     child.stdout.on('data', data => { stdout = (stdout + data).slice(-2000); });
     child.stderr.on('data', data => { stderr = (stderr + data).slice(-2000); });
     child.once('error', error => finish(error));
     child.once('close', code => finish(null, { stdout, stderr, exit_code: code }));
   });
 }
-async function nativeSend(executable, recipient, message, call = agentCall) {
+
+function resolveExactLsHttpCredentials(options = {}) {
+  const env = options.env || process.env;
+  const lsAddress = String(options.lsAddress ?? env?.ANTIGRAVITY_LS_ADDRESS ?? '').trim().replace(/\/+$/, '');
+  if (!lsAddress || lsAddress === 'test.invalid') return null;
+  const explicitCsrf = options.csrfToken !== undefined ? String(options.csrfToken).trim() : '';
+  if (options.lsAddress !== undefined && explicitCsrf) {
+    return { lsAddress, csrfToken: explicitCsrf, source: 'explicit' };
+  }
+  const envCsrf = String(options.csrfToken ?? env?.ANTIGRAVITY_CSRF_TOKEN ?? '').trim();
+  if (envCsrf) return { lsAddress, csrfToken: envCsrf, source: 'env' };
+  const portMatch = lsAddress.match(/:(\d+)$/);
+  const targetPort = portMatch ? Number(portMatch[1]) : 0;
+  if (!targetPort) return null;
+  const isNodeTestRuntime = Boolean(env?.NODE_TEST_CONTEXT || process.env.NODE_TEST_CONTEXT || process.execArgv?.includes('--test'));
+  if (!options.appDataDir && isNodeTestRuntime) return null;
+  const appDataDir = options.appDataDir || String(env?.ANTIGRAVITY_APP_DATA_DIR || '').trim() || path.join(os.homedir(), '.gemini', 'antigravity');
+  const daemonDir = path.join(appDataDir, 'daemon');
+  const directHub = path.join(daemonDir, `hub_${targetPort}.json`);
+  const scannedHubs = (() => {
+    try {
+      return fs.readdirSync(daemonDir)
+        .filter(f => /^hub_.*\.json$/i.test(f))
+        .map(f => path.join(daemonDir, f));
+    } catch { return []; }
+  })();
+  const candidates = [];
+  if (fs.existsSync(directHub)) candidates.push(directHub);
+  for (const f of scannedHubs) {
+    if (!candidates.includes(f)) candidates.push(f);
+  }
+  for (const file of candidates) {
+    try {
+      const doc = read(file);
+      const httpPort = Number(doc?.httpPort || doc?.port) || 0;
+      const pid = Number(doc?.pid) || 0;
+      const tok = String(doc?.csrfToken || doc?.csrf_token || '').trim();
+      if (httpPort === targetPort && tok && alive(pid)) {
+        return { lsAddress, csrfToken: tok, source: 'daemon_hub' };
+      }
+    } catch {}
+  }
+  return null;
+}
+
+async function httpPreflightConversation(recipient, options = {}) {
+  const creds = resolveExactLsHttpCredentials(options);
+  if (!creds) return { ok: false, fallback: true, reason: 'missing_credentials' };
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
+  if (typeof fetchImpl !== 'function') return { ok: false, fallback: true, reason: 'fetch_unavailable' };
+  const rawAddr = String(creds.lsAddress || '').trim().replace(/\/+$/, '');
+  const baseUrl = /^https?:\/\//i.test(rawAddr) ? rawAddr : `http://${rawAddr}`;
+  const httpTimeoutMs = Math.max(1000, Number(options.httpTimeoutMs) || DEFAULT_PREFLIGHT_HTTP_TIMEOUT_MS);
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = null;
+  try {
+    if (controller) {
+      timer = setTimeout(() => { try { controller.abort(); } catch {} }, httpTimeoutMs);
+      timer.unref?.();
+    }
+    const res = await fetchImpl(`${baseUrl}/product.v1.ConversationService/GetConversation`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': creds.csrfToken
+      },
+      body: JSON.stringify({ conversationId: recipient }),
+      ...(controller ? { signal: controller.signal } : {})
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    if (res.ok) {
+      const conv = (json?.conversation && typeof json.conversation === 'object') ? json.conversation : json;
+      if (conv?.id === recipient) return { ok: true, mode: 'http' };
+      return { ok: false, fallback: true, reason: 'unexpected_response_shape' };
+    }
+    if (json?.code === 'not_found') {
+      return { ok: false, fallback: false, error: new Error(`Host HTTP preflight not_found (${res.status}): ${text.slice(0, 200)}`) };
+    }
+    return { ok: false, fallback: true, reason: json?.code ? `connect_${json.code}` : `http_${res.status}` };
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      return { ok: false, fallback: false, error: new Error(`Host HTTP preflight timed out after ${httpTimeoutMs}ms`) };
+    }
+    const code = error?.cause?.code || error?.code || '';
+    if (['ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH'].includes(code)) {
+      return { ok: false, fallback: false, error: new Error(`Host HTTP preflight unreachable (${code}): ${error.message}`) };
+    }
+    return { ok: false, fallback: true, reason: error?.message || 'http_error' };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function nativeSend(executable, recipient, message, call = agentCall, options = {}) {
   // A failed preflight is definitely before sending; a failed send is not.
-  let check;
-  try { check = await call(executable, ['get-conversation-metadata', recipient]); }
-  catch (error) { error.not_sent = true; throw error; }
-  if (check.exit_code !== 0) throw Object.assign(new Error(`Host preflight exit=${check.exit_code}: ${check.stderr || check.stdout}`), { not_sent: true });
-  const result = await call(executable, ['send-message', recipient, message]);
+  let preflightDone = false;
+  const useCustomPreflight = typeof options.preflight === 'function';
+  const tryHttpPreflight = useCustomPreflight || (call === agentCall && options.preflight !== false);
+  if (tryHttpPreflight) {
+    const pre = useCustomPreflight
+      ? await options.preflight(recipient)
+      : await httpPreflightConversation(recipient, options);
+    if (pre?.ok) {
+      preflightDone = true;
+    } else if (pre && pre.fallback === false) {
+      const err = pre.error instanceof Error ? pre.error : new Error(String(pre.error || 'Host preflight failed'));
+      err.not_sent = true;
+      throw err;
+    }
+  }
+  if (!preflightDone) {
+    let check;
+    try { check = await call(executable, ['get-conversation-metadata', recipient], options); }
+    catch (error) { error.not_sent = true; throw error; }
+    if (check.exit_code !== 0) throw Object.assign(new Error(`Host preflight exit=${check.exit_code}: ${check.stderr || check.stdout}`), { not_sent: true });
+  }
+  const result = await call(executable, ['send-message', recipient, message], options);
   if (result.exit_code === 0) return result;
   throw new Error(`agentapi exit=${result.exit_code}: ${result.stderr || result.stdout}`);
 }
 const SETTLED_DELIVERY_STATES = new Set(['sent', 'accepted', 'superseded', 'suppressed']);
+
+function parseEventFilenameDayMs(name) {
+  const m = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:\.\d+)?(?:[_-].*)?\.json$/i.exec(name);
+  if (!m) return null;
+  const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return Date.UTC(year, month - 1, day);
+}
+
+function receiptWindowForEvent(event, meta = null) {
+  const eventMs = Date.parse(event?.created_at || '');
+  if (!Number.isFinite(eventMs)) return { minDayMs: -Infinity, maxDayMs: Infinity };
+  const deliveryMs = Date.parse(meta?.deliveryCreatedAt || '');
+  const anchorMin = Number.isFinite(deliveryMs) ? Math.min(eventMs, deliveryMs) : eventMs;
+  const minDayMs = anchorMin - RECEIPT_WINDOW_PAD_MS;
+  if (meta?.uncertain && Number.isFinite(deliveryMs)) {
+    const anchorMax = Math.max(eventMs, deliveryMs);
+    return { minDayMs, maxDayMs: anchorMax + RECEIPT_WINDOW_PAD_MS };
+  }
+  return { minDayMs, maxDayMs: Infinity };
+}
 
 function parseReceiptRecord(file) {
   try {
@@ -68,13 +228,30 @@ function parseReceiptRecord(file) {
 }
 
 function createReceiptCache() {
-  return { dir: null, dirMtimeMs: null, entryCount: null, hasUnparsed: false, files: new Map(), byKey: new Set(), byLegacyKey: new Set() };
+  return {
+    dir: null,
+    dirMtimeMs: null,
+    entryCount: null,
+    hasUnparsed: false,
+    initialized: false,
+    knownNames: new Set(),
+    pendingNonDated: new Set(),
+    pendingByDay: new Map(),
+    unparsedNames: new Set(),
+    files: new Map(),
+    byKey: new Set(),
+    byLegacyKey: new Set()
+  };
 }
 
-function recordedReceipt(directory, event, cache = null) {
+function recordedReceipt(directory, event, cache = null, meta = null) {
   if (!directory || !fs.existsSync(directory)) return false;
+  const window = receiptWindowForEvent(event, meta);
   if (!cache) {
-    for (const name of fs.readdirSync(directory).filter(n => n.endsWith('.json'))) {
+    const names = fs.readdirSync(directory).filter(n => n.endsWith('.json')).sort().reverse();
+    for (const name of names) {
+      const dayMs = parseEventFilenameDayMs(name);
+      if (dayMs !== null && (dayMs < window.minDayMs || dayMs > window.maxDayMs)) continue;
       try {
         const receipt = read(path.join(directory, name)), message = receipt.payload?.sendMessage;
         if (!receipt.error && message?.recipientId === event.conversation_id && message.content?.includes(`[CODEX_EVENT ${event.job_id}]`) && (event.schema !== 2 || message.content.includes(`event_id=${event.event_id} `))) return true;
@@ -83,27 +260,82 @@ function recordedReceipt(directory, event, cache = null) {
     return false;
   }
   if (cache.dir !== directory) {
-    cache.dir = directory; cache.dirMtimeMs = null; cache.entryCount = null; cache.hasUnparsed = false;
-    cache.files.clear(); cache.byKey.clear(); cache.byLegacyKey.clear();
+    cache.dir = directory;
+    cache.dirMtimeMs = null;
+    cache.entryCount = null;
+    cache.hasUnparsed = false;
+    cache.initialized = false;
+    cache.knownNames.clear();
+    cache.pendingNonDated.clear();
+    cache.pendingByDay.clear();
+    cache.unparsedNames.clear();
+    cache.files.clear();
+    cache.byKey.clear();
+    cache.byLegacyKey.clear();
   }
+  const indexParsedRecord = (name, rec) => {
+    cache.files.set(name, rec);
+    cache.unparsedNames.delete(name);
+    if (rec.valid && rec.recipientId && rec.jobId) {
+      cache.byLegacyKey.add(`${rec.recipientId}|${rec.jobId}`);
+      if (rec.eventId) cache.byKey.add(`${rec.recipientId}|${rec.jobId}|${rec.eventId}`);
+    }
+  };
+  const parseAndStore = name => {
+    if (cache.files.has(name)) return;
+    const rec = parseReceiptRecord(path.join(directory, name));
+    // Only cache successfully parsed host receipts; partially written files retry on next check.
+    if (!rec.parsed) {
+      cache.unparsedNames.add(name);
+      return;
+    }
+    indexParsedRecord(name, rec);
+  };
+  const addPending = name => {
+    const dayMs = parseEventFilenameDayMs(name);
+    if (dayMs === null) {
+      cache.pendingNonDated.add(name);
+      return;
+    }
+    let bucket = cache.pendingByDay.get(dayMs);
+    if (!bucket) { bucket = new Set(); cache.pendingByDay.set(dayMs, bucket); }
+    bucket.add(name);
+  };
+  const removePending = name => {
+    cache.pendingNonDated.delete(name);
+    const dayMs = parseEventFilenameDayMs(name);
+    if (dayMs !== null) {
+      const bucket = cache.pendingByDay.get(dayMs);
+      if (bucket) {
+        bucket.delete(name);
+        if (bucket.size === 0) cache.pendingByDay.delete(dayMs);
+      }
+    }
+  };
+
   let dirMtimeMs = null;
   try { dirMtimeMs = fs.statSync(directory).mtimeMs; } catch { return false; }
-  if (cache.dirMtimeMs !== dirMtimeMs || cache.hasUnparsed) {
+  if (cache.dirMtimeMs !== dirMtimeMs) {
     const names = fs.readdirSync(directory).filter(n => n.endsWith('.json'));
     const present = new Set(names);
-    let pruned = false, unparsed = false;
-    for (const existing of cache.files.keys()) {
-      if (!present.has(existing)) { cache.files.delete(existing); pruned = true; }
+    let pruned = false;
+    for (const existing of Array.from(cache.knownNames)) {
+      if (!present.has(existing)) {
+        cache.knownNames.delete(existing);
+        cache.unparsedNames.delete(existing);
+        removePending(existing);
+        if (cache.files.delete(existing)) pruned = true;
+      }
     }
+    const newlyAdded = [];
     for (const name of names) {
-      if (cache.files.has(name)) continue;
-      const rec = parseReceiptRecord(path.join(directory, name));
-      // Only cache successfully parsed host receipts; partially written files retry on next check.
-      if (!rec.parsed) { unparsed = true; continue; }
-      cache.files.set(name, rec);
-      if (rec.valid && rec.recipientId && rec.jobId) {
-        cache.byLegacyKey.add(`${rec.recipientId}|${rec.jobId}`);
-        if (rec.eventId) cache.byKey.add(`${rec.recipientId}|${rec.jobId}|${rec.eventId}`);
+      if (cache.knownNames.has(name)) continue;
+      cache.knownNames.add(name);
+      if (!cache.initialized) {
+        addPending(name);
+      } else {
+        // Brand-new receipts arriving after initialization are always indexed immediately (even for manual replays of older events).
+        newlyAdded.push(name);
       }
     }
     if (pruned) {
@@ -115,12 +347,76 @@ function recordedReceipt(directory, event, cache = null) {
         }
       }
     }
+    for (const name of newlyAdded) parseAndStore(name);
+    cache.initialized = true;
     cache.dirMtimeMs = dirMtimeMs;
     cache.entryCount = names.length;
-    cache.hasUnparsed = unparsed;
   }
-  if (event.schema === 2) return cache.byKey.has(`${event.conversation_id}|${event.job_id}|${event.event_id}`);
-  return cache.byLegacyKey.has(`${event.conversation_id}|${event.job_id}`);
+
+  // Retry any previously partially written files before checking match.
+  if (cache.unparsedNames.size > 0) {
+    for (const name of Array.from(cache.unparsedNames)) {
+      parseAndStore(name);
+    }
+  }
+  const hasMatch = () => (event.schema === 2
+    ? cache.byKey.has(`${event.conversation_id}|${event.job_id}|${event.event_id}`)
+    : cache.byLegacyKey.has(`${event.conversation_id}|${event.job_id}`));
+  if (hasMatch()) {
+    cache.hasUnparsed = cache.unparsedNames.size > 0;
+    return true;
+  }
+
+  // Always index non-timestamped files (e.g. legacy or test fixture receipt names).
+  if (cache.pendingNonDated.size > 0) {
+    for (const name of Array.from(cache.pendingNonDated)) {
+      cache.pendingNonDated.delete(name);
+      parseAndStore(name);
+    }
+    if (hasMatch()) {
+      cache.hasUnparsed = cache.unparsedNames.size > 0;
+      return true;
+    }
+  }
+  // Lazily index only timestamped day buckets overlapping this event's +/-48h window.
+  if (cache.pendingByDay.size > 0) {
+    const matchedDays = [];
+    for (const dayMs of cache.pendingByDay.keys()) {
+      if (dayMs >= window.minDayMs && dayMs <= window.maxDayMs) matchedDays.push(dayMs);
+    }
+    matchedDays.sort((a, b) => b - a);
+    for (const dayMs of matchedDays) {
+      const bucket = cache.pendingByDay.get(dayMs);
+      cache.pendingByDay.delete(dayMs);
+      if (!bucket) continue;
+      for (const name of bucket) parseAndStore(name);
+      if (hasMatch()) {
+        cache.hasUnparsed = cache.unparsedNames.size > 0;
+        return true;
+      }
+    }
+  }
+  cache.hasUnparsed = cache.unparsedNames.size > 0;
+  return hasMatch();
+}
+
+function buildEventsStateToken(directory, cache = null) {
+  if (!directory) return null;
+  let dirMtimeMs;
+  try { dirMtimeMs = fs.statSync(directory).mtimeMs; } catch { return null; }
+  if (!cache || !cache.unparsedNames || cache.unparsedNames.size === 0) {
+    return String(dirMtimeMs);
+  }
+  const parts = [String(dirMtimeMs)];
+  for (const name of Array.from(cache.unparsedNames).sort()) {
+    try {
+      const st = fs.statSync(path.join(directory, name));
+      parts.push(`${name}:${Math.round(st.mtimeMs * 1000)}:${st.size}`);
+    } catch {
+      parts.push(`${name}:missing`);
+    }
+  }
+  return parts.join('|');
 }
 
 function createJobIndex(broker) {
@@ -309,14 +605,14 @@ async function deliverEvent(job, event, deliveryFile, send, options) {
   const fastPrev = fs.existsSync(deliveryFile) ? (() => { try { return read(deliveryFile); } catch { return null; } })() : null;
   if (SETTLED_DELIVERY_STATES.has(fastPrev?.state)) return false;
   if (fastPrev?.state === 'uncertain' && fastPrev.action_required) {
-    if (!(await options.reconcile?.(event))) return false;
+    if (!(await options.reconcile?.(event, { deliveryCreatedAt: fastPrev.created_at || null, uncertain: true }))) return false;
   }
   const release = takeClaim(deliveryFile + '.claim'); if (!release) return false;
   try {
     const previous = fs.existsSync(deliveryFile) ? read(deliveryFile) : null;
     if (SETTLED_DELIVERY_STATES.has(previous?.state)) return false;
     if (['sending', 'uncertain'].includes(previous?.state)) {
-      if (await options.reconcile?.(event)) { save(deliveryFile, { ...previous, state: 'accepted', reconciled_at: new Date().toISOString() }); return false; }
+      if (await options.reconcile?.(event, { deliveryCreatedAt: previous.created_at || null, uncertain: previous.state === 'uncertain' })) { save(deliveryFile, { ...previous, state: 'accepted', reconciled_at: new Date().toISOString() }); return false; }
       const action = 'No positive host receipt. Inspect recipient history before explicitly replaying; automatic replay is disabled.';
       if (previous.state !== 'uncertain' || previous.action_required !== action) {
         save(deliveryFile, { ...previous, state: 'uncertain', action_required: action });
@@ -343,7 +639,7 @@ async function deliverEvent(job, event, deliveryFile, send, options) {
       const result = await send(job.conversation_id, message);
       save(deliveryFile, { ...state, state: 'accepted', result }); return true;
     } catch (error) {
-      if (await options.reconcile?.(event)) { save(deliveryFile, { ...state, state: 'accepted', reconciled_at: new Date().toISOString(), warning: error.message }); return true; }
+      if (await options.reconcile?.(event, { deliveryCreatedAt: state.created_at, uncertain: false })) { save(deliveryFile, { ...state, state: 'accepted', reconciled_at: new Date().toISOString(), warning: error.message }); return true; }
       const delays = options.retryDelays || [2000, 10000, 30000];
       const next = error.not_sent === true && attempts < delays.length ? new Date(Date.now() + delays[attempts]).toISOString() : null;
       save(deliveryFile, { ...state, state: error.not_sent === true ? 'not_sent' : 'uncertain', error: error.message, next_attempt_at: next });
@@ -495,18 +791,28 @@ function auditNotifications(broker, ids, options = {}) {
       }
     }
     if (changed) save(file, ledger);
+    if (typeof options.onAudited === 'function') options.onAudited(ids);
     return ledger;
   } finally {
     release();
   }
 }
-function isJobSettledForWatch(broker, id) {
+function isJobSettledForWatch(broker, id, options = {}) {
+  const jobPath = broker.jobPath(id);
+  const dir = path.dirname(jobPath);
+  if (!fs.existsSync(jobPath)) {
+    try {
+      const st = fs.statSync(dir);
+      const now = options.now ?? Date.now();
+      return (now - st.mtimeMs) >= MISSING_JOB_GRACE_MS;
+    } catch {
+      return true;
+    }
+  }
   let job;
   try { job = broker.get(id); } catch { return false; }
   // Non-terminal jobs (queued/running/waiting_capacity/waiting_background) are NEVER retired regardless of elapsed duration (>24h/72h+).
   if (!job || !terminal.has(job.status)) return false;
-  const jobPath = broker.jobPath(id);
-  const dir = path.dirname(jobPath);
   const rows = notificationEvents(jobPath);
   if (job.status === 'orphaned' && job.conversation_id && !rows.some(e => e.kind === 'execution_alert')) {
     return false;
@@ -537,6 +843,81 @@ function isJobSettledForWatch(broker, id) {
     if (!fs.existsSync(f)) return false;
     try { return SETTLED_DELIVERY_STATES.has(read(f).state); } catch { return false; }
   });
+}
+
+function readJobAuditStateKey(broker, id) {
+  let job;
+  try { job = broker.get(id); } catch { return null; }
+  if (!job) return null;
+  const jobPath = broker.jobPath(id);
+  const rows = notificationEvents(jobPath);
+  const parts = [String(job.status || '')];
+  for (const e of rows) {
+    const f = e.file.replace(/\.json$/, '.delivery.json');
+    if (!fs.existsSync(f)) {
+      parts.push(`${e.event_id}:pending:0:0`);
+      continue;
+    }
+    try {
+      const d = read(f);
+      parts.push(`${e.event_id}:${d.state || 'pending'}:${d.attempts || 0}:${d.action_required ? 1 : 0}:${d.generation || ''}`);
+    } catch {
+      parts.push(`${e.event_id}:unreadable:0:0`);
+    }
+  }
+  return parts.join('|');
+}
+
+function classifyJobQuiescence(broker, id, generation = null) {
+  let job;
+  try { job = broker.get(id); } catch { return { quiescent: false, hasNotSent: false, holdsOpenAlert: false, stateKey: null }; }
+  if (!job || !terminal.has(job.status)) return { quiescent: false, hasNotSent: false, holdsOpenAlert: false, stateKey: null };
+  const jobPath = broker.jobPath(id);
+  const notifDir = path.join(path.dirname(jobPath), 'notifications');
+  try {
+    if (fs.existsSync(notifDir) && fs.readdirSync(notifDir).some(n => n.endsWith('.claim'))) {
+      return { quiescent: false, hasNotSent: false, holdsOpenAlert: false, stateKey: null };
+    }
+  } catch {
+    return { quiescent: false, hasNotSent: false, holdsOpenAlert: false, stateKey: null };
+  }
+  const rows = notificationEvents(jobPath);
+  if (job.status === 'orphaned' && job.conversation_id && !rows.some(e => e.kind === 'execution_alert')) {
+    return { quiescent: false, hasNotSent: false, holdsOpenAlert: false, stateKey: null };
+  }
+  if (rows.length === 0) return { quiescent: false, hasNotSent: false, holdsOpenAlert: false, stateKey: null };
+  if (job.notification_schema === 2 && !rows.some(e => e.kind === 'terminal') && job.status !== 'orphaned') {
+    return { quiescent: false, hasNotSent: false, holdsOpenAlert: false, stateKey: null };
+  }
+  let hasNotSent = false;
+  let holdsOpenAlert = false;
+  const parts = [String(job.status || '')];
+  for (const e of rows) {
+    const f = e.file.replace(/\.json$/, '.delivery.json');
+    if (!fs.existsSync(f)) return { quiescent: false, hasNotSent: false, holdsOpenAlert: false, stateKey: null };
+    try {
+      const d = read(f);
+      parts.push(`${e.event_id}:${d.state || 'pending'}:${d.attempts || 0}:${d.action_required ? 1 : 0}:${d.generation || ''}`);
+      if (SETTLED_DELIVERY_STATES.has(d.state)) continue;
+      if (d.state === 'uncertain' && Boolean(d.action_required)) {
+        if (['terminal', 'execution_alert', 'notification_alert'].includes(e.kind)) holdsOpenAlert = true;
+        continue;
+      }
+      if (d.state === 'not_sent' && (d.generation || null) === (generation || null) && (d.attempts || 0) >= 4) {
+        hasNotSent = true;
+        if (['terminal', 'execution_alert'].includes(e.kind)) holdsOpenAlert = true;
+        continue;
+      }
+      return { quiescent: false, hasNotSent: false, holdsOpenAlert: false, stateKey: null };
+    } catch {
+      return { quiescent: false, hasNotSent: false, holdsOpenAlert: false, stateKey: null };
+    }
+  }
+  return { quiescent: true, hasNotSent, holdsOpenAlert, stateKey: parts.join('|') };
+}
+
+function isJobQuiescentForWatch(broker, id, generation = null) {
+  return classifyJobQuiescence(broker, id, generation).quiescent;
 }
 
 const SETTLED_WATCH_CACHE_SCHEMA = 1;
@@ -672,6 +1053,17 @@ function createBootstrapScheduler(options = {}) {
 
 function watch(broker, send, options = {}) {
   const pendingByRecipient = new Map(), recipientByJob = new Map(), timers = new Map(), offsets = new Map(), known = new Set(), tracked = new Set(), schema2Jobs = new Set(), orphanedPublished = new Set();
+  const quiescentJobs = new Map(), auditedStateKeys = new Map(), awaitingJobJson = new Set();
+  const canQuiesceUncertain = !options.reconcile || typeof options.eventsDirMtime === 'function';
+  const currentEventsToken = () => (typeof options.eventsDirMtime === 'function' ? options.eventsDirMtime() : null);
+  const wakeNotSentQuiescent = () => {
+    for (const [qid, q] of quiescentJobs) {
+      if (q.hasNotSent) {
+        quiescentJobs.delete(qid);
+        auditedStateKeys.delete(qid);
+      }
+    }
+  };
   const bootstrapQueue = [];
   let draining = false, drainScheduled = false, reconcileTimer = null, closed = false, interval, watcher;
   const bootstrapBatchSize = Math.max(1, Number(options.bootstrapBatchSize) || 12);
@@ -734,6 +1126,7 @@ function watch(broker, send, options = {}) {
   };
   const enqueue = id => {
     if (closed) return;
+    if (!fs.existsSync(broker.jobPath(id))) return;
     let recipient;
     try { recipient = recipientOf(id); }
     catch (error) { process.stderr.write(`${id}: ${error.message}\n`); return; }
@@ -758,10 +1151,13 @@ function watch(broker, send, options = {}) {
       // Signature changed or disappeared: fall through to full inspection.
       unmarkSettled(id);
     }
-    if (isJobSettledForWatch(broker, id)) {
+    if (isJobSettledForWatch(broker, id, options)) {
+      awaitingJobJson.delete(id);
       markSettled(id, sigBefore);
       return;
     }
+    if (!fs.existsSync(broker.jobPath(id))) awaitingJobJson.add(id);
+    else awaitingJobJson.delete(id);
     unmarkSettled(id);
     tracked.add(id);
     enqueue(id);
@@ -827,16 +1223,35 @@ function watch(broker, send, options = {}) {
     }
   };
   const deliverOne = async id => {
+    const eventsTokenBefore = currentEventsToken();
     try {
       adaptLegacy(id);
-      if (await deliver(broker, id, send, deliverOptions)) health.last_delivery_at = new Date().toISOString();
+      const delivered = await deliver(broker, id, send, deliverOptions);
+      if (delivered) health.last_delivery_at = new Date().toISOString();
       const sigBefore = readSettledSignature(broker, id);
       const job = broker.get(id);
       if (job.notification_schema === 2) schema2Jobs.add(id);
-      if (isJobSettledForWatch(broker, id)) markSettled(id, sigBefore);
-      else { unmarkSettled(id); tracked.add(id); }
+      if (isJobSettledForWatch(broker, id, options)) {
+        quiescentJobs.delete(id);
+        auditedStateKeys.delete(id);
+        markSettled(id, sigBefore);
+      } else {
+        unmarkSettled(id);
+        tracked.add(id);
+        const eventsTokenAfter = currentEventsToken();
+        const qInfo = (!delivered && canQuiesceUncertain && sigBefore && eventsTokenAfter === eventsTokenBefore)
+          ? classifyJobQuiescence(broker, id, options.generation || null)
+          : { quiescent: false, hasNotSent: false, holdsOpenAlert: false, stateKey: null };
+        if (qInfo.quiescent && qInfo.stateKey && auditedStateKeys.get(id) === qInfo.stateKey) {
+          quiescentJobs.set(id, { sig: sigBefore, eventsToken: eventsTokenBefore, hasNotSent: qInfo.hasNotSent, holdsOpenAlert: qInfo.holdsOpenAlert });
+        } else {
+          quiescentJobs.delete(id);
+        }
+      }
     }
     catch (error) {
+      quiescentJobs.delete(id);
+      auditedStateKeys.delete(id);
       unmarkSettled(id);
       tracked.add(id);
       process.stderr.write(`${id}: ${error.message}\n`);
@@ -868,19 +1283,48 @@ function watch(broker, send, options = {}) {
       // Read directory names for discovery, not every historical receipt every fifteen seconds.
       const diskNames = fs.readdirSync(broker.jobs).filter(id => /^[a-f0-9]{24}$/.test(id));
       const diskSet = new Set(diskNames);
+      let discoveredNewJob = false;
       for (const id of diskNames) {
         if (!known.has(id)) {
           known.add(id);
+          const hasJobFile = fs.existsSync(broker.jobPath(id));
+          if (hasJobFile) {
+            discoveredNewJob = true;
+            jobIndex.invalidate(id);
+          } else {
+            awaitingJobJson.add(id);
+          }
           const sigBefore = readSettledSignature(broker, id);
-          if (isJobSettledForWatch(broker, id)) markSettled(id, sigBefore);
-          else { unmarkSettled(id); tracked.add(id); }
+          if (isJobSettledForWatch(broker, id, options)) {
+            awaitingJobJson.delete(id);
+            markSettled(id, sigBefore);
+          } else {
+            unmarkSettled(id);
+            tracked.add(id);
+          }
         }
       }
+      for (const id of Array.from(awaitingJobJson)) {
+        if (!diskSet.has(id)) {
+          awaitingJobJson.delete(id);
+          continue;
+        }
+        if (fs.existsSync(broker.jobPath(id))) {
+          awaitingJobJson.delete(id);
+          discoveredNewJob = true;
+          jobIndex.invalidate(id);
+          recipientByJob.delete(id);
+        }
+      }
+      if (discoveredNewJob) wakeNotSentQuiescent();
       // Clean up deleted job directories from in-memory state and persistent settled cache.
       for (const id of Array.from(known)) {
         if (!diskSet.has(id)) {
           known.delete(id);
           tracked.delete(id);
+          quiescentJobs.delete(id);
+          auditedStateKeys.delete(id);
+          awaitingJobJson.delete(id);
           recipientByJob.delete(id);
           schema2Jobs.delete(id);
           orphanedPublished.delete(id);
@@ -891,34 +1335,82 @@ function watch(broker, send, options = {}) {
       for (const id of Array.from(settledCache.keys())) {
         if (!diskSet.has(id)) unmarkSettled(id);
       }
+      const evToken = currentEventsToken();
+      const isStillQuiescent = (id, sig) => {
+        if (!canQuiesceUncertain) return false;
+        const q = quiescentJobs.get(id);
+        if (!q || !sig) return false;
+        if (q.eventsToken === evToken && settledSignatureMatches(q.sig, sig)) return true;
+        quiescentJobs.delete(id);
+        return false;
+      };
       const ids = new Set();
       for (const id of Array.from(tracked)) {
         if (!diskSet.has(id)) {
           tracked.delete(id);
+          quiescentJobs.delete(id);
+          auditedStateKeys.delete(id);
           continue;
         }
         const sigBefore = readSettledSignature(broker, id);
-        if (isJobSettledForWatch(broker, id)) {
+        if (isStillQuiescent(id, sigBefore)) continue;
+        if (isJobSettledForWatch(broker, id, options)) {
+          quiescentJobs.delete(id);
+          auditedStateKeys.delete(id);
+          awaitingJobJson.delete(id);
           markSettled(id, sigBefore);
         } else {
           unmarkSettled(id);
           ids.add(id);
         }
       }
+      const isQuietInOpenGroup = id => {
+        if (!diskSet.has(id)) return false;
+        const sig = readSettledSignature(broker, id);
+        if (!sig) return false;
+        if (isStillQuiescent(id, sig)) {
+          return quiescentJobs.get(id)?.holdsOpenAlert ? 'quiescent_root' : 'quiescent';
+        }
+        const cached = settledCache.get(id);
+        if (cached && settledSignatureMatches(cached, sig)) return 'settled';
+        return false;
+      };
       const alertFile = path.join(dataRoot, 'notification-alerts.json');
       if (fs.existsSync(alertFile)) {
         for (const g of Object.values(read(alertFile).groups)) {
           if (g.state === 'open') {
+            let hasAlertRoot = false;
+            const checkQuiet = id => {
+              const kind = isQuietInOpenGroup(id);
+              if (kind === 'quiescent_root') hasAlertRoot = true;
+              return Boolean(kind);
+            };
+            const allQuiet = g.jobs.length > 0 && g.jobs.every(checkQuiet) && (!g.alert_job_id || checkQuiet(g.alert_job_id));
+            if (allQuiet && hasAlertRoot) continue;
             for (const id of g.jobs) {
+              quiescentJobs.delete(id);
               ids.add(id);
               if (diskSet.has(id)) unmarkSettled(id);
+            }
+            if (g.alert_job_id && !g.jobs.includes(g.alert_job_id)) {
+              quiescentJobs.delete(g.alert_job_id);
+              if (diskSet.has(g.alert_job_id)) unmarkSettled(g.alert_job_id);
             }
           }
         }
       }
-      const ledger = auditNotifications(broker, ids, options);
+      const ledger = auditNotifications(broker, ids, {
+        ...options,
+        onAudited: auditedIds => {
+          for (const id of auditedIds) {
+            const key = readJobAuditStateKey(broker, id);
+            if (key) auditedStateKeys.set(id, key);
+          }
+        }
+      });
       for (const g of Object.values(ledger.groups)) {
         if (g.state === 'open') {
+          if (g.alert_job_id && Boolean(isQuietInOpenGroup(g.alert_job_id))) continue;
           ids.add(g.alert_job_id);
           if (diskSet.has(g.alert_job_id)) unmarkSettled(g.alert_job_id);
         }
@@ -939,10 +1431,22 @@ function watch(broker, send, options = {}) {
     if (!name) { scheduleReconcile(); return; }
     const parts = String(name).split(/[\\/]/);
     if (/^[a-f0-9]{24}$/.test(parts[0]) && ((parts.length === 2 && ['notice.json', 'job.json', 'events.jsonl'].includes(parts[1])) || (parts.length === 3 && parts[1] === 'notifications' && /^\d{8}\.json$/.test(parts[2])))) {
-      if (parts.length === 2 && parts[1] === 'job.json') { jobIndex.invalidate(parts[0]); recipientByJob.delete(parts[0]); }
+      const isJobJson = parts.length === 2 && parts[1] === 'job.json';
+      if (isJobJson) {
+        jobIndex.invalidate(parts[0]);
+        recipientByJob.delete(parts[0]);
+        awaitingJobJson.delete(parts[0]);
+      }
       // Modern schema-2 jobs emit explicit outbox files under notifications/ and do not consume events.jsonl.
       if (parts.length === 2 && parts[1] === 'events.jsonl' && schema2Jobs.has(parts[0])) return;
+      const isNewJob = !known.has(parts[0]);
+      if (isNewJob || isJobJson) {
+        jobIndex.invalidate(parts[0]);
+        wakeNotSentQuiescent();
+      }
       unmarkSettled(parts[0]);
+      quiescentJobs.delete(parts[0]);
+      auditedStateKeys.delete(parts[0]);
       known.add(parts[0]); tracked.add(parts[0]);
       let urgent = parts[1] === 'notice.json';
       if (parts[1] === 'notifications') { try { urgent = read(path.join(broker.jobs, String(name))).kind === 'terminal'; } catch {} }
@@ -1193,7 +1697,15 @@ function startQuotaSyncLoop(broker, options = {}) {
                 .then(() => (closed
                   ? { ok: true }
                   : runMaint(
-                      { dataRoots, policy, policyPath, nowMs, apply: true },
+                      {
+                        dataRoots,
+                        policy,
+                        policyPath,
+                        mcpConfigPath: options.mcpConfigPath || null,
+                        sidecarPath: options.sidecarPath || null,
+                        nowMs,
+                        apply: true
+                      },
                       {
                         maintenanceTimeoutMs: options.maintenanceTimeoutMs,
                         onChild: c => {
@@ -1243,7 +1755,213 @@ function startQuotaSyncLoop(broker, options = {}) {
   timer.unref?.();
   return { close, tick };
 }
-module.exports = { originHook, contextHook, postToolHook, stopHook, deliver, watch, startQuotaSyncLoop, notifyAgyHealthIfNeeded, notifyAgyQuotaUsageIfNeeded, nativeSend, agentCall, recordedReceipt, createReceiptCache, createJobIndex, createBootstrapScheduler, readSettledSignature, isJobSettledForWatch, claimHost, eventMessage, notificationPolicy, notificationHeading, auditNotifications };
+const HOOK_IPC_MAX_LINE_BYTES = 16 * 1024 * 1024 + 16384;
+
+function loadHookConfigFromMcp(configPath, configCache = null) {
+  const st = fs.statSync(configPath);
+  const cached = configCache?.get(configPath);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached;
+  }
+  const entry = JSON.parse(fs.readFileSync(configPath, 'utf8')).mcpServers['codex-executor'];
+  const cleanProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('CODEX_EXECUTOR_')));
+  const settings = config({ ...cleanProcessEnv, ...(entry?.env || {}) }, { tolerateMissingProject: true });
+  const projects = Array.isArray(settings.projects) ? settings.projects : (settings.project ? [settings] : []);
+  const { defaultPolicyPath } = require('./routing-policy.cjs');
+  const hookOptions = {
+    policyPath: defaultPolicyPath(settings) || undefined,
+    skippedProjects: settings.skipped_projects || []
+  };
+  const next = { mtimeMs: st.mtimeMs, size: st.size, projects, hookOptions };
+  if (configCache) configCache.set(configPath, next);
+  return next;
+}
+
+function normalizeHookMode(mode) {
+  const m = String(mode || '').trim().toLowerCase();
+  if (m === 'origin' || m === '--origin-hook' || m === '-originhook') return '--origin-hook';
+  if (m === 'context' || m === '--context-hook' || m === '-contexthook') return '--context-hook';
+  if (m === 'post_tool' || m === '--post-tool-hook' || m === '-posttoolhook') return '--post-tool-hook';
+  if (m === 'stop' || m === '--stop-hook' || m === '-stophook') return '--stop-hook';
+  return null;
+}
+
+function executeHookInvocation({ mode, configPath = null, projectRoot = null, rawPayload = '', configCache = null } = {}) {
+  const normalizedMode = normalizeHookMode(mode);
+  if (!normalizedMode) throw new Error(`Unknown hook mode: ${mode}`);
+  const failOpen = normalizedMode !== '--origin-hook';
+  let payload = {};
+  try {
+    const text = typeof rawPayload === 'string' ? rawPayload : '';
+    payload = text.trim() ? JSON.parse(text) : {};
+    let project = projectRoot;
+    let hookOptions;
+    if (configPath) {
+      const loaded = loadHookConfigFromMcp(configPath, configCache);
+      project = loaded.projects;
+      hookOptions = loaded.hookOptions;
+    }
+    const reply = normalizedMode === '--context-hook'
+      ? contextHook(payload, project, hookOptions)
+      : normalizedMode === '--post-tool-hook'
+        ? postToolHook(payload, project, hookOptions)
+        : normalizedMode === '--stop-hook'
+          ? stopHook(payload, project, hookOptions)
+          : originHook(payload, project, hookOptions);
+    return { stdout: JSON.stringify(reply) + '\n', exit_code: 0 };
+  } catch (error) {
+    if (failOpen) {
+      return { stdout: '{}\n', exit_code: 0 };
+    }
+    try {
+      const { isStrictBridgeOnlyWorkspace, isCodexToolCall } = require('./router.cjs');
+      if (!isCodexToolCall(payload) && isStrictBridgeOnlyWorkspace(payload?.workspacePaths || [])) {
+        return { stdout: JSON.stringify({ decision: 'allow' }) + '\n', exit_code: 0 };
+      }
+    } catch {}
+    return {
+      stdout: JSON.stringify({ decision: 'deny', reason: `无法验证当前项目及任务身份，未执行：${error.message}` }) + '\n',
+      exit_code: 0
+    };
+  }
+}
+
+function timingSafeTokenEqual(expected, actual) {
+  if (typeof expected !== 'string' || typeof actual !== 'string' || !expected || !actual) return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(actual, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function startHookIpcServer({ dataRoot, build = null, owns = null, host = '127.0.0.1', port = 0, descriptorName = 'hook-ipc.json' } = {}) {
+  if (!dataRoot || !fs.existsSync(dataRoot)) return null;
+  const token = crypto.randomBytes(32).toString('hex');
+  const descriptorFile = path.join(dataRoot, descriptorName);
+  const configCache = new Map();
+  let closed = false;
+  let boundPort = 0;
+
+  const cleanupDescriptor = () => {
+    try {
+      if (!fs.existsSync(descriptorFile)) return;
+      const cur = read(descriptorFile);
+      if (cur && cur.pid === process.pid && cur.token === token) {
+        fs.unlinkSync(descriptorFile);
+      }
+    } catch {}
+  };
+
+  const server = net.createServer({ allowHalfOpen: false }, socket => {
+    if (closed) { socket.destroy(); return; }
+    socket.setNoDelay(true);
+    socket.setTimeout(15000, () => { socket.destroy(); });
+    const chunks = [];
+    let totalBytes = 0;
+    let handled = false;
+    const handleLine = line => {
+      if (handled) return;
+      handled = true;
+      try {
+        if (owns && !owns()) {
+          socket.end(JSON.stringify({ ok: false, error: 'ownership_lost' }) + '\n');
+          close();
+          return;
+        }
+        const req = JSON.parse(line);
+        if (!req || !timingSafeTokenEqual(token, req.token)) {
+          socket.destroy();
+          return;
+        }
+        const res = executeHookInvocation({
+          mode: req.mode,
+          configPath: typeof req.config_path === 'string' && req.config_path ? req.config_path : null,
+          projectRoot: typeof req.project_root === 'string' && req.project_root ? req.project_root : null,
+          rawPayload: typeof req.payload === 'string' ? req.payload : '',
+          configCache
+        });
+        socket.end(JSON.stringify({ ok: true, stdout: res.stdout, exit_code: res.exit_code }) + '\n');
+      } catch (error) {
+        try { socket.end(JSON.stringify({ ok: false, error: error.message }) + '\n'); } catch { socket.destroy(); }
+      }
+    };
+    socket.on('data', chunk => {
+      if (handled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > HOOK_IPC_MAX_LINE_BYTES) {
+        handled = true;
+        socket.destroy();
+        return;
+      }
+      chunks.push(chunk);
+      const nl = chunk.indexOf(10);
+      if (nl !== -1) {
+        const buf = Buffer.concat(chunks);
+        const lineEnd = buf.indexOf(10);
+        handleLine(buf.subarray(0, lineEnd).toString('utf8'));
+      }
+    });
+    socket.on('end', () => {
+      if (!handled && totalBytes > 0) {
+        handleLine(Buffer.concat(chunks).toString('utf8'));
+      }
+    });
+    socket.on('error', () => { socket.destroy(); });
+  });
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    cleanupDescriptor();
+    try { server.close(); } catch {}
+  };
+
+  server.on('error', error => {
+    process.stderr.write(`Hook IPC server error: ${error.message}\n`);
+    close();
+  });
+
+  const ready = new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => {
+      server.removeListener('error', reject);
+      if (closed) {
+        try { server.close(); } catch {}
+        resolve({ port: 0, descriptorFile, token });
+        return;
+      }
+      const addr = server.address();
+      boundPort = typeof addr === 'object' && addr ? addr.port : 0;
+      try {
+        save(descriptorFile, {
+          schema: 1,
+          pid: process.pid,
+          host,
+          port: boundPort,
+          token,
+          build: build || null,
+          started_at: new Date().toISOString()
+        }, { compact: true });
+      } catch (error) {
+        close();
+        reject(error);
+        return;
+      }
+      server.unref();
+      resolve({ port: boundPort, descriptorFile, token });
+    });
+  });
+  ready.catch(() => {});
+
+  return {
+    ready,
+    descriptorFile,
+    get port() { return boundPort; },
+    close
+  };
+}
+
+module.exports = { originHook, contextHook, postToolHook, stopHook, executeHookInvocation, startHookIpcServer, deliver, watch, startQuotaSyncLoop, notifyAgyHealthIfNeeded, notifyAgyQuotaUsageIfNeeded, nativeSend, agentCall, httpPreflightConversation, resolveExactLsHttpCredentials, recordedReceipt, createReceiptCache, buildEventsStateToken, createJobIndex, createBootstrapScheduler, readSettledSignature, isJobSettledForWatch, isJobQuiescentForWatch, claimHost, eventMessage, notificationPolicy, notificationHeading, auditNotifications };
 if (require.main === module) {
   if (process.argv[2] === '--run-scheduled-maintenance') {
     let input = '';
@@ -1263,6 +1981,8 @@ if (require.main === module) {
           dataRoots: Array.isArray(payload.dataRoots) ? payload.dataRoots : [],
           policy: payload.policy || null,
           policyPath: payload.policyPath || null,
+          mcpConfigPath: payload.mcpConfigPath || null,
+          sidecarPath: payload.sidecarPath || null,
           nowMs: Number.isFinite(payload.nowMs) ? payload.nowMs : Date.now(),
           apply: payload.apply !== false,
           conversationLifecycle
@@ -1274,48 +1994,58 @@ if (require.main === module) {
     });
   } else if (['--origin-hook', '--context-hook', '--post-tool-hook', '--stop-hook'].includes(process.argv[2])) {
     const mode = process.argv[2];
-    const failOpen = mode !== '--origin-hook';
     let input = '';
     process.stdin.setEncoding('utf8'); process.stdin.on('data', data => { input += data; });
     process.stdin.on('end', () => {
-      try {
-        let project = process.argv[3];
-        if (project === '--config') {
-          const entry = JSON.parse(fs.readFileSync(process.argv[4], 'utf8')).mcpServers['codex-executor'];
-          const settings = config({ ...process.env, ...entry.env }); project = settings.projects || [settings];
-        }
-        const payload = input.trim() ? JSON.parse(input) : {};
-        const reply = mode === '--context-hook' ? contextHook(payload, project) : mode === '--post-tool-hook' ? postToolHook(payload, project) : mode === '--stop-hook' ? stopHook(payload, project) : originHook(payload, project);
-        process.stdout.write(JSON.stringify(reply) + '\n');
-      }
-      catch (error) {
-        if (failOpen) process.stdout.write('{}\n');
-        else process.stdout.write(JSON.stringify({ decision: 'deny', reason: `无法验证当前项目及任务身份，未执行：${error.message}` }) + '\n');
-      }
+      const configPath = process.argv[3] === '--config' ? process.argv[4] : null;
+      const projectRoot = process.argv[3] === '--config' ? null : (process.argv[3] || null);
+      const res = executeHookInvocation({ mode, configPath, projectRoot, rawPayload: input });
+      process.stdout.write(res.stdout);
+      if (res.exit_code) process.exitCode = res.exit_code;
     });
   } else {
     try {
       if (!process.env.ANTIGRAVITY_LS_ADDRESS) throw new Error('Native sidecar host address is required; run through Antigravity, not a guessed endpoint');
       const executable = process.env.CODEX_EXECUTOR_AGENTAPI;
       if (!executable || !fs.existsSync(executable)) throw new Error('CODEX_EXECUTOR_AGENTAPI must identify the installed native language_server.exe');
-      const settings = config(), projects = settings.projects || [settings];
+      const settings = config(process.env, { tolerateMissingProject: true });
+      const projects = Array.isArray(settings.projects) ? settings.projects : (settings.project ? [settings] : []);
+      if (settings.skipped_projects?.length) {
+        process.stderr.write(`Sidecar shielded missing/unavailable registered projects: ${settings.skipped_projects.map(p => `${p.project} (${p.reason || p.status})`).join(', ')}\n`);
+      }
+      if (!settings.data || !fs.existsSync(settings.data)) throw new Error('No accessible runtime data directory for notification host');
       const generation = crypto.createHash('sha256').update(process.env.ANTIGRAVITY_LS_ADDRESS + '|' + (process.env.CODEX_EXECUTOR_BUILD || '')).digest('hex');
       const owner = claimHost(settings.data, generation);
       const eventDirectory = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ? path.resolve(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR, '../events') : null;
       const receiptCache = createReceiptCache();
       const bootstrapScheduler = createBootstrapScheduler({ budgetMs: 80, yieldMs: 25 });
-      const watchers = projects.map(p => watch(new Broker(p), (recipient, message) => nativeSend(executable, recipient, message), { generation, owns: owner.owns, bootstrapScheduler, reconcile: event => recordedReceipt(eventDirectory, event, receiptCache) }));
-      const quotaSync = projects[0]
-        ? startQuotaSyncLoop(new Broker(projects[0]), {
-            owns: owner.owns,
-            dataRoots: projects.map(p => p.data).filter(Boolean),
-            enableAutoPrune: true
-          })
-        : null;
-      save(path.join(settings.data, 'notification-host.json'), { ...owner.host, projects: projects.map(p => p.project), watcher_count: watchers.length, shared_quota_sync: Boolean(quotaSync) });
-      const ownership = fs.watch(settings.data, (_event, name) => { if (String(name) === 'notification-host.json' && !owner.owns()) { quotaSync?.close(); for (const w of watchers) w.close(); ownership.close(); } });
+      const eventsDirMtime = () => buildEventsStateToken(eventDirectory, receiptCache);
+      const watchers = projects.map(p => watch(new Broker(p), (recipient, message) => nativeSend(executable, recipient, message), { generation, owns: owner.owns, bootstrapScheduler, eventsDirMtime, reconcile: (event, meta) => recordedReceipt(eventDirectory, event, receiptCache, meta) }));
+      const quotaBrokerSettings = projects[0] || { ...settings, project: settings.project || settings.data };
+      const dataRoots = [...new Set([...projects.map(p => p.data), settings.data].filter(Boolean))];
+      const quotaSync = startQuotaSyncLoop(new Broker(quotaBrokerSettings), {
+        owns: owner.owns,
+        dataRoots,
+        mcpConfigPath: process.env.CODEX_EXECUTOR_REVIEW_CONFIG || null,
+        enableAutoPrune: true
+      });
+      const hookIpc = startHookIpcServer({
+        dataRoot: settings.data,
+        build: process.env.CODEX_EXECUTOR_BUILD || null,
+        owns: owner.owns
+      });
+      save(path.join(settings.data, 'notification-host.json'), {
+        ...owner.host,
+        projects: projects.map(p => p.project),
+        skipped_projects: (settings.skipped_projects || []).map(p => ({ project: p.project, status: p.status, reason: p.reason })),
+        watcher_count: watchers.length,
+        shared_quota_sync: Boolean(quotaSync),
+        hook_ipc: Boolean(hookIpc)
+      });
+      const shutdownAll = () => { hookIpc?.close(); quotaSync?.close(); for (const w of watchers) w.close(); ownership.close(); };
+      const ownership = fs.watch(settings.data, (_event, name) => { if (String(name) === 'notification-host.json' && !owner.owns()) shutdownAll(); });
       ownership.on('error', error => { process.stderr.write(`Ownership watcher degraded; periodic fencing remains active: ${error.message}\n`); ownership.close(); });
-      for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { quotaSync?.close(); for (const w of watchers) w.close(); ownership.close(); });
+      for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, shutdownAll);
     } catch (error) { process.stderr.write(error.message + '\n'); process.exitCode = error.duplicate ? 0 : 1; }
   }
 }

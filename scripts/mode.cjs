@@ -37,6 +37,12 @@ const {
 const { defaultGuardStatePath, resetAgyGuard, readGuardQuotaCooldown } = require('../src/agy-guard.cjs');
 const { executeHandoff, recallHistory, cleanupConsumedEphemeralPromptFile, resolveHandoffDir, fetchConversationLifecycleSnapshot } = require('../src/handoff.cjs');
 const { buildReviewDiffPacket } = require('../src/diff-review-guard.cjs');
+const {
+  inspectRegisteredProjects,
+  parseConfiguredProjectsFromEnv,
+  findBridgeServerKeys,
+  pruneRegisteredProjects
+} = require('../src/project-registry.cjs');
 
 function usage() {
   return [
@@ -44,6 +50,8 @@ function usage() {
     '',
     'Commands:',
     '  status [--refresh] [--project ABS_PATH] [--config MCP_JSON]',
+    '  projects [--config MCP_JSON]',
+    '  prune-projects [--remove-project ABS_PATH] [--include-offline] [--apply] [--config MCP_JSON] [--sidecar SIDECAR_JSON] [--policy POLICY_JSON]',
     '  agy-login [--timeout-ms N] [--config MCP_JSON] [--policy POLICY_JSON]',
     '  probe-home [--path ABS_ASCII_DIR | --clear] [--policy POLICY_JSON]',
     '  prune-cache [--older-than-days N] [--deleted-chat-days N] [--archived-chat-days N] [--no-delete-old-jobs] [--keep-probe-logs N] [--handoffs-only] [--storage-dir DIR] [--project ABS_PATH] [--tmp-root DIR] [--all] [--clean-merged-worktrees] [--apply] [--config MCP_JSON] [--policy POLICY_JSON]',
@@ -75,7 +83,7 @@ function parseArgs(argv) {
   const command = argv[0] && !argv[0].startsWith('--') ? argv[0] : 'status';
   const rest = argv[0] && !argv[0].startsWith('--') ? argv.slice(1) : argv;
   const opts = { command };
-  const flags = new Set(['--refresh', '--clear', '--clear-snapshot', '--remove', '--force', '--apply', '--handoffs-only', '--clean-merged-worktrees', '--all', '--deep', '--dry-run', '--mark-reviewed', '--archive-old', '--no-archive-old', '--help', '-h']);
+  const flags = new Set(['--refresh', '--clear', '--clear-snapshot', '--remove', '--include-offline', '--force', '--apply', '--handoffs-only', '--clean-merged-worktrees', '--all', '--deep', '--dry-run', '--mark-reviewed', '--archive-old', '--no-archive-old', '--help', '-h']);
   let startIdx = 0;
   if (command === 'params' && rest[0] && !rest[0].startsWith('--')) {
     opts.action = rest[0];
@@ -96,7 +104,7 @@ function loadSettings(opts) {
   const doc = JSON.parse(fs.readFileSync(mcpPath, 'utf8'));
   const entry = doc.mcpServers?.['codex-executor'];
   if (!entry?.env) return { settings: null, mcpPath };
-  return { settings: config({ ...process.env, ...entry.env }), mcpPath };
+  return { settings: config({ ...process.env, ...entry.env }, { tolerateMissingProject: true }), mcpPath };
 }
 
 function pathWithinScope(targetCwd, projectRoot) {
@@ -134,6 +142,54 @@ function resolvePolicyFile(opts, settings) {
 async function run(argv) {
   const opts = parseArgs(argv);
   if (opts.help || opts.h || opts.command === 'help') return usage();
+  const mcpPath = path.resolve(opts.config || path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json'));
+
+  if (opts.command === 'projects') {
+    if (!fs.existsSync(mcpPath)) {
+      return JSON.stringify({ mcp_config_path: mcpPath, exists: false, active_count: 0, shielded_count: 0, prune_eligible_count: 0, projects: [] }, null, 2);
+    }
+    const doc = JSON.parse(fs.readFileSync(mcpPath, 'utf8'));
+    const serverKeys = findBridgeServerKeys(doc, path.resolve(__dirname, '..'));
+    const primaryKey = serverKeys.includes('codex-executor') ? 'codex-executor' : serverKeys[0];
+    const entry = primaryKey ? doc.mcpServers?.[primaryKey] : doc.mcpServers?.['codex-executor'];
+    const rawProjects = parseConfiguredProjectsFromEnv(entry?.env || {});
+    const inspected = inspectRegisteredProjects(rawProjects, entry?.env?.CODEX_EXECUTOR_REVIEW_CATEGORY || 'general');
+    return JSON.stringify({
+      mcp_config_path: mcpPath,
+      servers: serverKeys,
+      active_count: inspected.active.length,
+      shielded_count: inspected.skipped.length,
+      prune_eligible_count: inspected.skipped.filter(p => p.prune_eligible).length,
+      projects: inspected.all.map(item => ({
+        project: item.project || item.configured_project,
+        data: item.data || item.configured_data,
+        review_category: item.review_category,
+        active: item.active,
+        status: item.status,
+        reason: item.reason,
+        drive_online: item.drive_online,
+        prune_eligible: item.prune_eligible
+      }))
+    }, null, 2);
+  }
+
+  if (opts.command === 'prune-projects') {
+    let settings = null;
+    try { settings = loadSettings(opts).settings; } catch {}
+    const policyHint = opts.policy ? path.resolve(opts.policy) : (defaultPolicyPath(settings) || null);
+    const removeTarget = typeof opts['remove-project'] === 'string' ? opts['remove-project'] : (typeof opts.project === 'string' ? opts.project : null);
+    const report = pruneRegisteredProjects({
+      mcpConfigPath: mcpPath,
+      sidecarPath: opts.sidecar ? path.resolve(opts.sidecar) : null,
+      policyPath: policyHint,
+      bridgeRoot: path.resolve(__dirname, '..'),
+      apply: opts.apply === true,
+      includeOffline: opts['include-offline'] === true,
+      removeProject: removeTarget
+    });
+    return JSON.stringify(report, null, 2);
+  }
+
   const { settings } = loadSettings(opts);
   const policyFile = resolvePolicyFile(opts, settings);
 
@@ -142,13 +198,14 @@ async function run(argv) {
       const policy = loadRoutingPolicy(policyFile, { forceReload: opts.refresh === true });
       return JSON.stringify({ policy_path: policyFile, policy }, null, 2);
     }
-    const runtime = settings.projects ? new ProjectRouter(settings) : new Broker(settings);
+    const runtime = Array.isArray(settings.projects) ? new ProjectRouter(settings) : new Broker(settings);
     const report = await runtime.quota({
       ...(opts.project ? { cwd: path.resolve(opts.project) } : {}),
       refresh: opts.refresh === true
     });
     const policy = loadRoutingPolicy(policyFile, { forceReload: opts.refresh === true });
-    const projects = (settings.projects || [settings]).map(p => {
+    const activeScopes = Array.isArray(settings.projects) ? settings.projects : (settings.project ? [settings] : []);
+    const projects = activeScopes.map(p => {
       const eff = resolveProjectPolicy(policy, p);
       return {
         project: p.project,
@@ -159,7 +216,11 @@ async function run(argv) {
         active_codex_tasks: activeCodexTasks(p).count
       };
     });
-    return JSON.stringify({ ...report, projects }, null, 2);
+    return JSON.stringify({
+      ...report,
+      projects,
+      ...(settings.skipped_projects?.length ? { skipped_projects: settings.skipped_projects } : {})
+    }, null, 2);
   }
 
   if (opts.command === 'agy-login') {
