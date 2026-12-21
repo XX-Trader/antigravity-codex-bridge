@@ -1063,7 +1063,11 @@ class Broker {
     const isRefresh = input.refresh === true;
     const isBackground = input.background === true;
     const policyPath = defaultPolicyPath(this.settings);
-    const policy = loadRoutingPolicy(policyPath, { nowMs, forceReload: isRefresh });
+    const policy = loadRoutingPolicy(policyPath, {
+      nowMs,
+      forceReload: isRefresh,
+      ...(!isBackground ? { reloadIntervalSeconds: 0 } : {})
+    });
     const guardStateFile = defaultGuardStatePath(policyPath, this.settings);
     const guardCooldown = readGuardQuotaCooldown(guardStateFile, nowMs);
     let projectPolicy = { ...resolveProjectPolicy(policy, this.settings), ...(guardCooldown ? { guard_quota_cooldown: guardCooldown } : {}) };

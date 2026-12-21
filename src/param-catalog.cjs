@@ -84,7 +84,7 @@ const DEFAULT_PACING = Object.freeze({
   ahead_max_concurrent: 3,
   high_max_concurrent: 2,
   protect_max_concurrent: 1,
-  enforce_codex_priority: 'writes'
+  enforce_codex_priority: 'advisory'
 });
 
 const DEFAULT_AGY_PACING = Object.freeze({
@@ -187,7 +187,7 @@ const PARAM_CATALOG = Object.freeze([
   { key: 'apply_to_unregistered_projects', group: 'routing', type: 'boolean', default: false, unit: '', desc: '是否对未登记 Codex 执行根的项目启用本机 AGY 灵活护栏（桥接仓库自身始终豁免）' },
   { key: 'enforce_subagent_low_cost', group: 'routing', type: 'boolean', default: true, unit: '', desc: '未显式指定子代理档位时是否自动应用低成本默认档' },
   { key: 'cache_ttl_seconds', group: 'routing', type: 'integer', min: 0, max: 3600, default: 300, unit: 's', desc: '共享配额快照缓存有效期（秒）' },
-  { key: 'policy_reload_interval_seconds', group: 'routing', type: 'integer', min: 0, max: 3600, default: 1200, unit: 's', desc: '常驻进程检查 routing-policy.json 文件变更的最小间隔（秒，默认 1200=20 分钟；间隔内零 IO，到期先 stat 校验，文件未变不重读）' },
+  { key: 'policy_reload_interval_seconds', group: 'routing', type: 'integer', min: 0, max: 3600, default: 1200, unit: 's', desc: '后台定时轮询循环检查 routing-policy.json 文件变更的最小间隔（秒，默认 1200=20 分钟；间隔内零 IO，到期先 stat 校验；Hook IPC 与交互式 codex_quota 每次轻量 stat 校验以保证外部改盘即时生效，文件未变不重读）' },
   { key: 'agy_quota_hint', group: 'routing', type: 'enum', values: ['plenty', 'normal', 'low'], default: 'normal', unit: '', desc: '无官方探针时的 AGY 额度人工水位提示' },
 
   // 2. Codex pacing & concurrency
@@ -203,7 +203,7 @@ const PARAM_CATALOG = Object.freeze([
   { key: 'pacing.ahead_max_concurrent', group: 'pacing', type: 'integer', nullable: true, min: 1, max: 50, default: DEFAULT_PACING.ahead_max_concurrent, unit: 'tasks', desc: 'Codex 超前进度时的全局在途并发上限（null 为不限）' },
   { key: 'pacing.high_max_concurrent', group: 'pacing', type: 'integer', nullable: true, min: 1, max: 50, default: DEFAULT_PACING.high_max_concurrent, unit: 'tasks', desc: 'Codex 高水位（>=92%）时的全局在途并发上限（null 为不限）' },
   { key: 'pacing.protect_max_concurrent', group: 'pacing', type: 'integer', nullable: true, min: 1, max: 50, default: DEFAULT_PACING.protect_max_concurrent, unit: 'tasks', desc: 'Codex 保护线（>=97%）时的全局在途并发上限（null 为不限）' },
-  { key: 'pacing.enforce_codex_priority', group: 'pacing', type: 'enum', values: ['off', 'writes', 'strict'], default: DEFAULT_PACING.enforce_codex_priority, unit: '', desc: 'auto 模式路由为【优先 Codex】时对 AGY 写入/编码工具的硬导流强度（off 仅提醒 / writes 拦截写文件与编码子代理 / strict 同时拦截非只读命令）' },
+  { key: 'pacing.enforce_codex_priority', group: 'pacing', type: 'enum', values: ['off', 'advisory', 'writes', 'strict'], default: DEFAULT_PACING.enforce_codex_priority, unit: '', desc: 'auto 模式路由为【优先 Codex】时对 AGY 写入/编码工具的导流强度（advisory 默认仅提醒不硬拦 / off 完全关闭提醒与拦截 / writes 硬拦截写文件与编码子代理 / strict 同时拦截非只读命令）' },
 
   // 3. AGY pacing & buffer
   { key: 'agy_pacing.target_utilization', group: 'agy_pacing', type: 'number', min: 10, max: 100, default: DEFAULT_AGY_PACING.target_utilization, unit: '%', desc: 'AGY 平时 7 天线性消耗上限（默认 90%，留 10% 缓冲）' },

@@ -122,6 +122,7 @@ function defaultPolicy() {
     handoff: { ...DEFAULT_HANDOFF },
     diff_review: { ...DEFAULT_DIFF_REVIEW },
     subagent_cleanup: { enabled: true, max_pullbacks_per_set: 1 },
+    orphan_task_guard: { enabled: true, error_stall_seconds: 30, idle_stall_seconds: 900, max_pullbacks_per_set: 1 },
     agy_model_pools: {},
     subagent_default_model: 'flash',
     subagent_research_model: 'flash_lite',
@@ -215,7 +216,7 @@ function parsePolicy(raw) {
     }
     if (typeof raw.pacing.enforce_codex_priority === 'string') {
       const val = raw.pacing.enforce_codex_priority.trim().toLowerCase();
-      if (['off', 'writes', 'strict'].includes(val)) p.enforce_codex_priority = val;
+      if (['off', 'advisory', 'writes', 'strict'].includes(val)) p.enforce_codex_priority = val;
     }
     policy.pacing = p;
   }
@@ -519,6 +520,20 @@ function parsePolicy(raw) {
     }
     policy.subagent_cleanup = sc;
   }
+  if (raw.orphan_task_guard && typeof raw.orphan_task_guard === 'object' && !Array.isArray(raw.orphan_task_guard)) {
+    const og = { ...base.orphan_task_guard };
+    if (raw.orphan_task_guard.enabled !== undefined) og.enabled = Boolean(raw.orphan_task_guard.enabled);
+    if (typeof raw.orphan_task_guard.error_stall_seconds === 'number' && Number.isFinite(raw.orphan_task_guard.error_stall_seconds) && raw.orphan_task_guard.error_stall_seconds >= 5 && raw.orphan_task_guard.error_stall_seconds <= 600) {
+      og.error_stall_seconds = Math.floor(raw.orphan_task_guard.error_stall_seconds);
+    }
+    if (typeof raw.orphan_task_guard.idle_stall_seconds === 'number' && Number.isFinite(raw.orphan_task_guard.idle_stall_seconds) && raw.orphan_task_guard.idle_stall_seconds >= 60 && raw.orphan_task_guard.idle_stall_seconds <= 86400) {
+      og.idle_stall_seconds = Math.floor(raw.orphan_task_guard.idle_stall_seconds);
+    }
+    if (typeof raw.orphan_task_guard.max_pullbacks_per_set === 'number' && Number.isFinite(raw.orphan_task_guard.max_pullbacks_per_set) && raw.orphan_task_guard.max_pullbacks_per_set >= 1 && raw.orphan_task_guard.max_pullbacks_per_set <= 5) {
+      og.max_pullbacks_per_set = Math.floor(raw.orphan_task_guard.max_pullbacks_per_set);
+    }
+    policy.orphan_task_guard = og;
+  }
   if (raw.cooldowns && typeof raw.cooldowns === 'object' && !Array.isArray(raw.cooldowns)) {
     policy.cooldowns = {
       codex: parseCooldown(raw.cooldowns.codex),
@@ -636,6 +651,14 @@ function materializeCachedPolicy(entry, policyPath, fallbackMode) {
   };
 }
 
+function policyStatUnchanged(cached, st) {
+  return cached.source === 'file'
+    && cached.mtimeMs === st.mtimeMs
+    && cached.size === st.size
+    && (cached.ctimeMs ?? null) === (st.ctimeMs ?? null)
+    && (cached.ino ?? null) === (st.ino ?? null);
+}
+
 function loadRoutingPolicy(policyPath, options = {}) {
   const fallbackMode = options.defaultMode ? normalizeMode(options.defaultMode) : 'auto';
   if (!policyPath) {
@@ -661,18 +684,18 @@ function loadRoutingPolicy(policyPath, options = {}) {
     // Layer 2: interval elapsed -> lightweight statSync check; skip readFileSync + JSON.parse if unchanged.
     try {
       const st = fsImpl.statSync(policyPath);
-      if (cached.source === 'file' && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      if (policyStatUnchanged(cached, st)) {
         cached.checkedAtMs = nowMs;
         return materializeCachedPolicy(cached, policyPath, fallbackMode);
       }
       // File changed or appeared -> read and refresh cache below using already-fetched stat.
       try {
         const parsed = parsePolicy(JSON.parse(fsImpl.readFileSync(policyPath, 'utf8')));
-        const nextEntry = { policy: parsed, mtimeMs: st.mtimeMs, size: st.size, checkedAtMs: nowMs, source: 'file', load_error: null };
+        const nextEntry = { policy: parsed, mtimeMs: st.mtimeMs, size: st.size, ctimeMs: st.ctimeMs ?? null, ino: st.ino ?? null, checkedAtMs: nowMs, source: 'file', load_error: null };
         POLICY_CACHE.set(key, nextEntry);
         return materializeCachedPolicy(nextEntry, policyPath, fallbackMode);
       } catch (error) {
-        const errEntry = { policy: defaultPolicy(), mtimeMs: st.mtimeMs, size: st.size, checkedAtMs: nowMs, source: 'fallback_after_error', load_error: error.message };
+        const errEntry = { policy: defaultPolicy(), mtimeMs: st.mtimeMs, size: st.size, ctimeMs: st.ctimeMs ?? null, ino: st.ino ?? null, checkedAtMs: nowMs, source: 'fallback_after_error', load_error: error.message };
         POLICY_CACHE.set(key, errEntry);
         return materializeCachedPolicy(errEntry, policyPath, fallbackMode);
       }
@@ -682,11 +705,11 @@ function loadRoutingPolicy(policyPath, options = {}) {
           cached.checkedAtMs = nowMs;
           return materializeCachedPolicy(cached, policyPath, fallbackMode);
         }
-        const defEntry = { policy: defaultPolicy(), mtimeMs: null, size: null, checkedAtMs: nowMs, source: 'default', load_error: null };
+        const defEntry = { policy: defaultPolicy(), mtimeMs: null, size: null, ctimeMs: null, ino: null, checkedAtMs: nowMs, source: 'default', load_error: null };
         POLICY_CACHE.set(key, defEntry);
         return materializeCachedPolicy(defEntry, policyPath, fallbackMode);
       }
-      const errEntry = { policy: defaultPolicy(), mtimeMs: null, size: null, checkedAtMs: nowMs, source: 'fallback_after_error', load_error: statErr.message };
+      const errEntry = { policy: defaultPolicy(), mtimeMs: null, size: null, ctimeMs: null, ino: null, checkedAtMs: nowMs, source: 'fallback_after_error', load_error: statErr.message };
       POLICY_CACHE.set(key, errEntry);
       return materializeCachedPolicy(errEntry, policyPath, fallbackMode);
     }
@@ -698,21 +721,21 @@ function loadRoutingPolicy(policyPath, options = {}) {
     st = fsImpl.statSync(policyPath);
   } catch (statErr) {
     if (statErr && statErr.code === 'ENOENT') {
-      const defEntry = { policy: defaultPolicy(), mtimeMs: null, size: null, checkedAtMs: nowMs, source: 'default', load_error: null };
+      const defEntry = { policy: defaultPolicy(), mtimeMs: null, size: null, ctimeMs: null, ino: null, checkedAtMs: nowMs, source: 'default', load_error: null };
       POLICY_CACHE.set(key, defEntry);
       return materializeCachedPolicy(defEntry, policyPath, fallbackMode);
     }
-    const errEntry = { policy: defaultPolicy(), mtimeMs: null, size: null, checkedAtMs: nowMs, source: 'fallback_after_error', load_error: statErr.message };
+    const errEntry = { policy: defaultPolicy(), mtimeMs: null, size: null, ctimeMs: null, ino: null, checkedAtMs: nowMs, source: 'fallback_after_error', load_error: statErr.message };
     POLICY_CACHE.set(key, errEntry);
     return materializeCachedPolicy(errEntry, policyPath, fallbackMode);
   }
   try {
     const parsed = parsePolicy(JSON.parse(fsImpl.readFileSync(policyPath, 'utf8')));
-    const nextEntry = { policy: parsed, mtimeMs: st.mtimeMs, size: st.size, checkedAtMs: nowMs, source: 'file', load_error: null };
+    const nextEntry = { policy: parsed, mtimeMs: st.mtimeMs, size: st.size, ctimeMs: st.ctimeMs ?? null, ino: st.ino ?? null, checkedAtMs: nowMs, source: 'file', load_error: null };
     POLICY_CACHE.set(key, nextEntry);
     return materializeCachedPolicy(nextEntry, policyPath, fallbackMode);
   } catch (error) {
-    const errEntry = { policy: defaultPolicy(), mtimeMs: st.mtimeMs, size: st.size, checkedAtMs: nowMs, source: 'fallback_after_error', load_error: error.message };
+    const errEntry = { policy: defaultPolicy(), mtimeMs: st.mtimeMs, size: st.size, ctimeMs: st.ctimeMs ?? null, ino: st.ino ?? null, checkedAtMs: nowMs, source: 'fallback_after_error', load_error: error.message };
     POLICY_CACHE.set(key, errEntry);
     return materializeCachedPolicy(errEntry, policyPath, fallbackMode);
   }
@@ -729,6 +752,8 @@ function saveRoutingPolicy(policyPath, policy, options = {}) {
       policy: structuredClone(normalized),
       mtimeMs: st.mtimeMs,
       size: st.size,
+      ctimeMs: st.ctimeMs ?? null,
+      ino: st.ino ?? null,
       checkedAtMs: nowMs,
       source: 'file',
       load_error: null
@@ -766,6 +791,7 @@ function resolveProjectPolicy(policy, projectScope) {
     handoff: { ...base.handoff },
     diff_review: { ...base.diff_review },
     subagent_cleanup: { ...base.subagent_cleanup },
+    orphan_task_guard: { ...base.orphan_task_guard },
     agy_model_pools: Object.fromEntries(Object.entries(base.agy_model_pools || {}).map(([k, v]) => [k, { ...v }])),
     subagent_default_model: override?.subagent_default_model || base.subagent_default_model,
     subagent_research_model: base.subagent_research_model,
@@ -3475,16 +3501,281 @@ function evaluateCodexConcurrencyGate({ args = {}, projectPolicy, codexPacing, a
 }
 
 const FILE_WRITE_TOOL_RE = /(?:^|[_/.:-])(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|apply_patch)$/i;
-const EXPLICIT_AGY_REQUEST_RE = /(?:直接用|改用|就用|只用|交给|让|切换到?)\s*(?:本机\s*)?(?:agy|antigravity|本地|自己)(?:\s*(?:改|做|执行|写|修|跑|处理|完成))?|(?:不用|不要用|别用|别走|不走)\s*codex|\buse\s+agy\b|\bdon'?t\s+use\s+codex\b/i;
+const AGY_TOKEN = '(?<![a-z0-9_./\\\\-])(?:agy|antigravity)(?![a-z0-9_/\\\\-]|\\.[a-z0-9_])';
+const CODEX_TOKEN = '(?<![a-z0-9_./\\\\-])codex(?![a-z0-9_/\\\\-]|\\.[a-z0-9_])';
+const ENGINE_SUBFEATURE_EXCLUDE = '(?!\\s*(?:的|审核|核查|复核|审查|缓存|配置|参数|日志|数据|记录|并发|门禁|守卫|监控|任务|规则|配额|额度|窗口|池|接口|状态|脚本|进程|目录|路径|分支|限制|限流|冷却|缓冲|报错|错误|问题|失败|review|reviews|cache|config|log|logs|data|quota|limit|limits|guard|gate|hook|hooks|task|tasks|job|jobs|rule|rules|pool|api|status|script|branch|429|cooldown|error|errors|bug|bugs|issue|issues))';
+const AGY_ENGINE_TARGET = `${AGY_TOKEN}${ENGINE_SUBFEATURE_EXCLUDE}`;
+const CODEX_ENGINE_TARGET = `${CODEX_TOKEN}${ENGINE_SUBFEATURE_EXCLUDE}`;
+const ENGINE_ANY_TOKEN = `(?:${AGY_TOKEN}|${CODEX_TOKEN})`;
+const NEG_PREFIX_ZH = '(?:不要|不想|不能|不必|无需|无须|不用|不建议|不推荐|不需要|不应该|不应|不该|不宜|不可|不准|不得|不许|不打算|不准备|不希望|不倾向|没必要|别|不|勿|非|禁止|严禁|停止|切勿|避免|拒绝)';
+const FACTUAL_NEG_ZH = '(?:还没有|还没|还未|并未|尚未|没有|没|未|不是|并非)';
+const ZH_VERB_MOD = '(?:(?:直接|改|再|就|只|先|暂|暂时|继续|转|强行|优先)\\s*){0,2}';
+const ZH_NEG_VERB_MOD = '(?:(?:直接|改|再|就|只|先|暂|暂时|继续|转|强行|默认|自动|优先|随便|随意|擅自|盲目|乱|去|来)\\s*){0,2}';
+const ZH_SINGLE_VERB_LB = '(?:(?<=^|[\\s：:（(，,、；;「『"\'`])|(?<=请|直接|改|再|就|只|先|暂|暂时|继续|强行|优先|还是|仍|仍然|全部|统一|都|现在|本次|这次|临时|手动|干脆|索性|立即|马上|帮我|(?:不足|耗尽|受限|失败|报错|超限|触发)时|我要|想要|就要|想|可以|必须|只能|尽量|该))';
+const ENGINE_POS_VERBS_CORE_ZH = `(?:使用|交给|留在|切(?:换(?:到|至)?|回(?:到|至)?|到|至)|转(?:到|至|回)|${ZH_SINGLE_VERB_LB}(?:用|由|让|走))`;
+const ENGINE_ACTION_VERBS_ZH = `${ZH_VERB_MOD}(?<!(?:自动|默认|正在|已经|原本|本来)\\s*(?:直接|改|再|就|只|先|暂|暂时|继续|转|强行|优先)?\\s*)${ENGINE_POS_VERBS_CORE_ZH}`;
+const ENGINE_NEG_VERBS_ZH = `${ZH_NEG_VERB_MOD}(?:使用|用|交给|由|让|走|留在?|切(?:换(?:到|至)?|回(?:到|至)?|到|至)?|转(?:到|至|回)?)`;
+const ZH_EXEC_VERBS = '(?:改|做|执行|写|修|跑|处理|完成)';
+const SELF_LOCAL_ATTR_EXCLUDE = '(?!\\s*(?:(?:好|出来|完|过)?的|缓存|数据|分支|文件|日志|配置|测试|环境|服务|镜像|仓库|库|表))';
+const NEG_PREFIX_EN = "\\b(?:don'?t|do\\s+not|doesn'?t|does\\s+not|cannot|can'?t|can\\s+not|should\\s+not|shouldn'?t|must\\s+not|mustn'?t|will\\s+not|won'?t|would\\s+not|wouldn'?t|need\\s+not|needn'?t|no\\s+need\\s+to|never(?:\\s+to)?|not\\s+to|stop|avoid|no\\s+longer)";
+const FACTUAL_NEG_EN = "\\b(?:didn'?t|did\\s+not|haven'?t|have\\s+not|hasn'?t|has\\s+not|wasn'?t|was\\s+not|weren'?t|were\\s+not)";
+const EN_NEG_BRIDGE = '(?:(?:directly|just|ever|really|simply|always|automatically|accidentally|blindly|silently|have\\s+to|try\\s+to|want\\s+to|need\\s+to|plan\\s+to|intend\\s+to)\\s+){0,2}';
+const EN_USE_VERBS = '(?:use|using|switch(?:ing)?\\s+to|route(?:d)?\\s+to|run(?:ning)?\\s+(?:in|with|on)|stay(?:ing)?\\s+(?:in|on)|keep(?:ing)?\\s+(?:in|on))';
+const EN_MODE_VERBS = '(?:use|using|run(?:ning)?|execut(?:e|ing)|call(?:ing)?|invok(?:e|ing))';
+const MODE_SCRIPT_PREFIX = '(?:(?:pwsh|powershell)(?:\\.exe)?\\s+(?:-[a-z]+\\s+){0,3})?(?:[^\\s，。,；;]*[/\\\\])?';
+
+const DEFERRED_PAREN_RE = /[（(]\s*(?:后续|之后|完了|完成后|结束后|改完后|修完后|做完后|写完后|最后)[^）)]{0,32}(?:切回|恢复|换回|改回|切到|转回|交回)[^）)]*[）)]/g;
+const DEFERRED_CLAUSE_START_RE = /^(?:后续|之后|完了|完成后|结束后|改完后|修完后|做完后|写完后|最后)[^\r\n]{0,8}(?:再|自动)?(?:切回|恢复|换回|改回|切到|转回|交回)/;
+const DEFERRED_INLINE_TAIL_RE = /((?:(?:改|修|做|写|跑|处理|执行)完|完成|结束|搞定)[^\r\n，,。；;]{0,16}?)(?:(?:后|之后)\s*(?:再|自动|随后|然后|接着|就)?|\s*(?:再|自动|随后|然后|接着|就))\s*(?:自动\s*)?(?:切回|恢复(?:到|至)?|换回|改回|切到|转回|交回)[^\r\n]*$/;
+const COMPLETION_END_RE = /(?:(?:改|修|做|写|跑|处理|执行)完|完成|结束|搞定)[^\r\n]{0,12}$/;
+const DEFERRED_NEXT_SWITCH_RE = /^(?:再|自动|随后|然后|接着|之后|后续|最后)\s*(?:自动\s*)?(?:切回|恢复(?:到|至)?|换回|改回|切到|转回|交回)/;
+const CLAUSE_SPLIT_RE = /(?:[，,。；;！!？?\r\n]+|\.(?:\s+|$))/;
+
+const FACTUAL_NEG_CLAUSE_RE = new RegExp(
+  `${FACTUAL_NEG_ZH}\\s*(?:把[^\\s，。,；;]{1,10}\\s*)?(?:${ENGINE_NEG_VERBS_ZH}|${ZH_NEG_VERB_MOD}在)\\s*(?:本机\\s*)?${ENGINE_ANY_TOKEN}`
+  + `|${FACTUAL_NEG_ZH}\\s*${ZH_NEG_VERB_MOD}(?:本机\\s*)?${ENGINE_ANY_TOKEN}\\s*(?:直接|帮我|来|去|先)?${ZH_EXEC_VERBS}`
+  + `|${FACTUAL_NEG_ZH}\\s*${ZH_NEG_VERB_MOD}(?:使用|用|交给|让)?\\s*(?:本机\\s*)?(?:本地|自己)\\s*(?:直接|来|去)?${ZH_EXEC_VERBS}${SELF_LOCAL_ATTR_EXCLUDE}`
+  + `|${FACTUAL_NEG_ZH}\\s*(?:${ZH_NEG_VERB_MOD}(?:使用|用|执行|运行|跑|调用)\\s*)?${MODE_SCRIPT_PREFIX}\\bMode\\.ps1\\s+set\\b[^\\r\\n]{0,40}${ENGINE_ANY_TOKEN}`
+  + `|${FACTUAL_NEG_EN}\\s+${EN_NEG_BRIDGE}(?:${EN_USE_VERBS}\\s+${ENGINE_ANY_TOKEN}|(?:${EN_MODE_VERBS}\\s+)?${MODE_SCRIPT_PREFIX}\\bMode\\.ps1\\s+set\\b[^\\r\\n]{0,40}${ENGINE_ANY_TOKEN})`,
+  'i'
+);
+const CLAUSE_REJECT_AGY_RE = new RegExp(
+  `${NEG_PREFIX_ZH}\\s*(?:把[^\\s，。,；;]{1,10}\\s*)?${ENGINE_NEG_VERBS_ZH}\\s*(?:本机\\s*)?${AGY_ENGINE_TARGET}`
+  + `|(?:禁用|停用|弃用|取消(?:\\s*(?:使用|用|切(?:换)?(?:到|至)?))?)\\s*(?:本机\\s*)?${AGY_ENGINE_TARGET}`
+  + `|${NEG_PREFIX_ZH}\\s*${ZH_NEG_VERB_MOD}在\\s*(?:本机\\s*)?${AGY_TOKEN}\\s*(?:里|中|内|侧)?\\s*(?:直接|来|去)?${ZH_EXEC_VERBS}`
+  + `|${NEG_PREFIX_ZH}\\s*${ZH_NEG_VERB_MOD}(?:请\\s*)?(?:本机\\s*)?${AGY_TOKEN}\\s*(?:直接|帮我|来|去|先)?${ZH_EXEC_VERBS}`
+  + `|(?:${NEG_PREFIX_ZH}\\s*(?:${ZH_NEG_VERB_MOD}(?:使用|用|执行|运行|跑|调用)\\s*)?|${NEG_PREFIX_EN}\\s+${EN_NEG_BRIDGE}(?:${EN_MODE_VERBS}\\s+)?)${MODE_SCRIPT_PREFIX}\\bMode\\.ps1\\s+set\\b[^\\r\\n]{0,40}${AGY_TOKEN}`
+  + `|${NEG_PREFIX_ZH}\\s*${ZH_NEG_VERB_MOD}(?:使用|用|交给|让)?\\s*(?:本机\\s*)?(?:本地|自己)\\s*(?:直接|来|去)?${ZH_EXEC_VERBS}${SELF_LOCAL_ATTR_EXCLUDE}`
+  + `|${NEG_PREFIX_EN}\\s+${EN_NEG_BRIDGE}${EN_USE_VERBS}\\s+${AGY_ENGINE_TARGET}`
+  + `|\\b(?:avoid|skip(?:ping)?)\\s+${AGY_ENGINE_TARGET}`,
+  'i'
+);
+const CLAUSE_REJECT_CODEX_RE = new RegExp(
+  `(?:${NEG_PREFIX_ZH}\\s*(?:把[^\\s，。,；;]{1,10}\\s*)?${ENGINE_NEG_VERBS_ZH}|跳过|禁用|停用|弃用)\\s*${CODEX_ENGINE_TARGET}`
+  + `|${NEG_PREFIX_ZH}\\s*${ZH_NEG_VERB_MOD}在\\s*${CODEX_TOKEN}\\s*(?:里|中|内|侧)?\\s*(?:直接|来|去)?${ZH_EXEC_VERBS}`
+  + `|${NEG_PREFIX_ZH}\\s*${ZH_NEG_VERB_MOD}(?:请\\s*)?${CODEX_TOKEN}\\s*(?:直接|帮我|来|去|先)?${ZH_EXEC_VERBS}`
+  + `|(?:${NEG_PREFIX_ZH}\\s*(?:${ZH_NEG_VERB_MOD}(?:使用|用|执行|运行|跑|调用)\\s*)?|${NEG_PREFIX_EN}\\s+${EN_NEG_BRIDGE}(?:${EN_MODE_VERBS}\\s+)?)${MODE_SCRIPT_PREFIX}\\bMode\\.ps1\\s+set\\b[^\\r\\n]{0,40}${CODEX_TOKEN}`
+  + `|${NEG_PREFIX_EN}\\s+${EN_NEG_BRIDGE}${EN_USE_VERBS}\\s+${CODEX_ENGINE_TARGET}`
+  + `|\\b(?:avoid|skip(?:ping)?)\\s+${CODEX_ENGINE_TARGET}`,
+  'i'
+);
+const CLAUSE_USE_CODEX_RE = new RegExp(
+  `${ENGINE_ACTION_VERBS_ZH}\\s*${CODEX_ENGINE_TARGET}`
+  + `|(?:^|[\\s：:（(])(?:请|先|暂|直接)?${CODEX_TOKEN}\\s*(?:直接|帮我|来|去|先)${ZH_EXEC_VERBS}`
+  + `|在\\s*${CODEX_TOKEN}\\s*(?:里|中|内|侧)?\\s*(?:直接)?${ZH_EXEC_VERBS}`
+  + `|\\bMode\\.ps1\\s+set\\b[^\\r\\n]{0,40}${CODEX_TOKEN}`
+  + `|\\b(?:use|switch\\s+to|run\\s+(?:in|with|on))\\s+${CODEX_ENGINE_TARGET}`,
+  'i'
+);
+const CLAUSE_USE_AGY_RE = new RegExp(
+  `${ENGINE_ACTION_VERBS_ZH}\\s*(?:本机\\s*)?${AGY_ENGINE_TARGET}`
+  + `|(?:^|[\\s：:（(])(?:请|先|暂|直接)?${AGY_TOKEN}\\s*(?:直接|帮我|来|去|先)${ZH_EXEC_VERBS}`
+  + `|在\\s*(?:本机\\s*)?${AGY_TOKEN}\\s*(?:里|中|内|侧)?\\s*(?:直接)?${ZH_EXEC_VERBS}`
+  + `|\\bMode\\.ps1\\s+set\\b[^\\r\\n]{0,40}${AGY_TOKEN}`
+  + `|(?:直接用|改用|就用|只用|交给|让)\\s*(?:本机\\s*)?(?:本地|自己)\\s*(?:直接|来|去)?${ZH_EXEC_VERBS}${SELF_LOCAL_ATTR_EXCLUDE}`
+  + `|\\b(?:use|switch\\s+to|run\\s+(?:in|with|on))\\s+${AGY_ENGINE_TARGET}`,
+  'i'
+);
+const DIAGNOSTIC_OR_HISTORY_CLAUSE_RE = new RegExp(
+  `(?:为什么|为啥|为何|怎么|干嘛|是否|排查|检查|调查|解释|说明|介绍).*?${ENGINE_ANY_TOKEN}`
+  + `|(?:测试|验证|模拟|复现)[^\\r\\n]{0,10}${ENGINE_ANY_TOKEN}`
+  + `|(?:如果|假如|若|要是|一旦)[^\\r\\n]{0,12}${ENGINE_ANY_TOKEN}[^\\r\\n]{0,16}(?:会|就|报错|出错|失败|被拦|超额|触发|问题|bug|异常|超时|卡住)`
+  + `|${ENGINE_ANY_TOKEN}[^\\r\\n]{0,20}(?:会不会|是不是|有没有|行不行|好不好|可不可以|能不能|吗$|呢$)`
+  + `|(?:会不会|是不是|有没有|能不能)[^\\r\\n]{0,16}${ENGINE_ANY_TOKEN}`
+  + `|(?:修一下|修复|解决|优化|分析)\\s*(?:本机\\s*)?${AGY_TOKEN}\\s*(?:执行|写|处理|切换|路由|配额|缓存|慢|失败|报错|被拦|问题|bug)`
+  + `|(?:刚才|刚刚|之前|上次)[^\\r\\n]{0,40}(?:失败|报错|被拦|受阻|不行|卡住|没生效|不生效)`
+  + `|(?:刚才|刚刚|之前|上次)[^\\r\\n]{0,20}(?:执行了|运行了|跑了|试了|尝试)`
+  + `|\\b(?:why|how\\s+to|what\\s+if|should\\s+(?:we|i)|can\\s+(?:we|i)|could\\s+(?:we|i)|would\\s+(?:we|it)|if\\s+(?:we|i|it|you)|debug|debugging|investigate|troubleshoot|diagnose|explain)\\b[^\\r\\n]*${ENGINE_ANY_TOKEN}`
+  + `|\\b(?:earlier|previously|before|just\\s+now|last\\s+time)\\b[^\\r\\n]{0,40}\\b(?:fail(?:ed)?|error|blocked|stuck|didn'?t\\s+work)\\b`,
+  'i'
+);
 const CODEX_PRIORITY_ROUTE_REASONS = new Set([
   'dual_7d_codex_further_behind_pace',
   'codex_below_7d_pace',
   'codex_end_of_window_drain'
 ]);
+const ASK_QUESTION_TOOL_RE = /(?:^|[_/.:-])ask_question$/i;
+const ASK_QUESTION_ANSWER_PREFIX_RE = /^A\d+:\s*\S/;
+const ASK_QUESTION_QUESTION_PREFIX_RE = /^Q\d+:\s*/;
+const TOOL_STEP_ERROR_PREFIX_RE = /^(?:Encountered error|Error:|Tool call denied|User cancelled|Cancelled|Dismissed|已取消|用户取消)/i;
+const ASK_ANSWER_CACHE = new Map();
+const MAX_ASK_ANSWER_CACHE_ENTRIES = 16;
 
-function evaluateAgyQuotaGate({ toolName = '', args = {}, lastUserInput = '', projectPolicy, codexPacing, agyPacing, route = null, nowMs = Date.now() }) {
+function classifyExplicitEngineIntent(text) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const normalized = text.replace(DEFERRED_PAREN_RE, '');
+  const clauses = normalized.split(CLAUSE_SPLIT_RE).map(s => s.trim()).filter(Boolean);
+  let intent = null;
+  let prevEndedWithCompletion = false;
+  for (const rawClause of clauses) {
+    const clause = rawClause.replace(DEFERRED_INLINE_TAIL_RE, '$1').trim();
+    if (
+      !clause
+      || DEFERRED_CLAUSE_START_RE.test(clause)
+      || (prevEndedWithCompletion && DEFERRED_NEXT_SWITCH_RE.test(clause))
+      || DIAGNOSTIC_OR_HISTORY_CLAUSE_RE.test(clause)
+      || FACTUAL_NEG_CLAUSE_RE.test(clause)
+    ) {
+      prevEndedWithCompletion = false;
+      continue;
+    }
+    if (CLAUSE_REJECT_AGY_RE.test(clause)) { intent = 'codex'; }
+    else if (CLAUSE_REJECT_CODEX_RE.test(clause)) { intent = 'agy'; }
+    else if (CLAUSE_USE_CODEX_RE.test(clause)) { intent = 'codex'; }
+    else if (CLAUSE_USE_AGY_RE.test(clause)) { intent = 'agy'; }
+    prevEndedWithCompletion = Boolean(intent && COMPLETION_END_RE.test(clause));
+  }
+  return intent;
+}
+
+function matchesExplicitAgyRequest(text) {
+  return classifyExplicitEngineIntent(text) === 'agy';
+}
+
+function stripTranscriptToolHeaders(content) {
+  if (typeof content !== 'string' || !content.trim()) return '';
+  const lines = content.split(/\r?\n/);
+  let start = 0;
+  while (start < lines.length && /^(?:Created At|Completed At|Duration)\s*:/i.test(lines[start].trim())) {
+    start += 1;
+  }
+  return lines.slice(start).join('\n').trim();
+}
+
+function extractAskQuestionAnswerBody(content) {
+  const stripped = stripTranscriptToolHeaders(content);
+  if (!stripped || TOOL_STEP_ERROR_PREFIX_RE.test(stripped)) return null;
+  const lines = stripped.split(/\r?\n/);
+  let firstNonEmptyIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim()) { firstNonEmptyIdx = i; break; }
+  }
+  if (firstNonEmptyIdx < 0) return null;
+  const firstLine = lines[firstNonEmptyIdx].trim();
+  if (!ASK_QUESTION_ANSWER_PREFIX_RE.test(firstLine) && !ASK_QUESTION_QUESTION_PREFIX_RE.test(firstLine)) {
+    return null;
+  }
+  const answerLines = [];
+  let inAnswer = false;
+  for (let i = firstNonEmptyIdx; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (ASK_QUESTION_QUESTION_PREFIX_RE.test(trimmed)) {
+      inAnswer = false;
+      continue;
+    }
+    if (ASK_QUESTION_ANSWER_PREFIX_RE.test(trimmed)) {
+      inAnswer = true;
+      answerLines.push(trimmed);
+      continue;
+    }
+    if (inAnswer && trimmed) {
+      answerLines.push(trimmed);
+    }
+  }
+  const out = answerLines.join('\n').trim();
+  return out || null;
+}
+
+function extractCurrentTurnAskQuestionAnswerList(transcriptPath, options = {}) {
+  if (!transcriptPath || typeof transcriptPath !== 'string') return [];
+  let st;
+  try { st = fs.statSync(transcriptPath); } catch { return []; }
+  const maxTailBytes = options.maxTailBytes ?? (512 * 1024);
+  const cacheKey = `${policyCacheKey(transcriptPath)}|${maxTailBytes}`;
+  const cached = ASK_ANSWER_CACHE.get(cacheKey);
+  if (
+    cached
+    && cached.mtimeMs === st.mtimeMs
+    && cached.size === st.size
+    && (cached.ctimeMs ?? null) === (st.ctimeMs ?? null)
+    && (cached.ino ?? null) === (st.ino ?? null)
+  ) {
+    return cached.value.slice();
+  }
+  const cacheStore = value => {
+    if (ASK_ANSWER_CACHE.has(cacheKey)) ASK_ANSWER_CACHE.delete(cacheKey);
+    while (ASK_ANSWER_CACHE.size >= MAX_ASK_ANSWER_CACHE_ENTRIES) {
+      const oldestKey = ASK_ANSWER_CACHE.keys().next().value;
+      ASK_ANSWER_CACHE.delete(oldestKey);
+    }
+    ASK_ANSWER_CACHE.set(cacheKey, {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      ctimeMs: st.ctimeMs ?? null,
+      ino: st.ino ?? null,
+      value: value.slice()
+    });
+    return value.slice();
+  };
+  let text = '';
+  try { ({ text } = readTailUtf8(transcriptPath, maxTailBytes)); } catch { return []; }
+  if (!text || !/ask_question/i.test(text)) return cacheStore([]);
+  const rows = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try { rows.push(JSON.parse(line)); } catch {}
+  }
+  if (!rows.length) return cacheStore([]);
+  let lastUserIdx = -1;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i]?.type === 'USER_INPUT') { lastUserIdx = i; break; }
+  }
+  const turnRows = lastUserIdx >= 0 ? rows.slice(lastUserIdx + 1) : rows;
+  const answers = [];
+  for (let i = 0; i < turnRows.length; i++) {
+    const row = turnRows[i];
+    if (row?.type !== 'PLANNER_RESPONSE' || !Array.isArray(row.tool_calls) || !row.tool_calls.length) continue;
+    const askIndices = [];
+    for (let k = 0; k < row.tool_calls.length; k++) {
+      if (ASK_QUESTION_TOOL_RE.test(String(row.tool_calls[k]?.name || ''))) askIndices.push(k);
+    }
+    if (!askIndices.length) continue;
+    const batchSteps = [];
+    for (let j = i + 1; j < turnRows.length; j++) {
+      const next = turnRows[j];
+      if (next?.type === 'PLANNER_RESPONSE' || next?.type === 'USER_INPUT') break;
+      if (next?.type === 'SYSTEM_MESSAGE' || next?.type === 'CHECKPOINT') continue;
+      if (next?.source && next.source !== 'MODEL') continue;
+      batchSteps.push(next);
+    }
+    if (batchSteps.length !== row.tool_calls.length) continue;
+    for (const k of askIndices) {
+      if (k < 0 || k >= batchSteps.length) continue;
+      const g = batchSteps[k];
+      if (g?.type !== 'GENERIC') continue;
+      if (g?.status && g.status !== 'DONE') continue;
+      const body = extractAskQuestionAnswerBody(g?.content);
+      if (body) answers.push(body);
+    }
+  }
+  return cacheStore(answers);
+}
+
+function extractCurrentTurnAskQuestionAnswers(transcriptPath, options = {}) {
+  const list = extractCurrentTurnAskQuestionAnswerList(transcriptPath, options);
+  return list.length ? list[list.length - 1] : '';
+}
+
+function evaluateAgyQuotaGate({ toolName = '', args = {}, lastUserInput = '', transcriptPath = '', projectPolicy, codexPacing, agyPacing, route = null, nowMs = Date.now() }) {
   if (!projectPolicy || projectPolicy.mode !== 'auto') return { blocked: false };
   if (!HEAVY_AGY_EXEC_RE.test(toolName)) return { blocked: false };
+
+  let explicitAgyChecked = false;
+  let explicitAgyCached = false;
+  const hasExplicitAgyRequest = () => {
+    if (explicitAgyChecked) return explicitAgyCached;
+    explicitAgyChecked = true;
+    let intent = classifyExplicitEngineIntent(lastUserInput);
+    if (transcriptPath) {
+      const askList = extractCurrentTurnAskQuestionAnswerList(transcriptPath);
+      for (const ans of askList) {
+        const ansIntent = classifyExplicitEngineIntent(ans);
+        if (ansIntent) intent = ansIntent;
+      }
+    }
+    explicitAgyCached = intent === 'agy';
+    return explicitAgyCached;
+  };
 
   const isInvokeSubagent = /(?:^|[_/.:-])invoke_subagent$/i.test(toolName);
   const isSendMessage = /(?:^|[_/.:-])send_message$/i.test(toolName);
@@ -3542,26 +3833,28 @@ function evaluateAgyQuotaGate({ toolName = '', args = {}, lastUserInput = '', pr
     && codexPacing.band !== 'codex_protected'
     && ((codexPacing.used_percent ?? 0) < aheadUsedPct || codexPacing.band === 'codex_drain')
   );
-  if ((enforceMode === 'writes' || enforceMode === 'strict') && codexBehindOrHealthy) {
+  let advisoryCodexNote = null;
+  if ((enforceMode === 'advisory' || enforceMode === 'writes' || enforceMode === 'strict') && codexBehindOrHealthy) {
     const effectiveRoute = route || decideRoute({ projectPolicy, codexPacing, agyPacing, nowMs });
     const codexPreferred = effectiveRoute?.preferred_engine === 'codex' && CODEX_PRIORITY_ROUTE_REASONS.has(effectiveRoute.reason);
-    const userExplicitAgy = typeof lastUserInput === 'string' && EXPLICIT_AGY_REQUEST_RE.test(lastUserInput);
-    if (codexPreferred && !userExplicitAgy) {
-      const isFileWrite = FILE_WRITE_TOOL_RE.test(toolName);
-      const isCodingSubagent = isInvokeSubagent && !isReadOnlyResearch && !['browser', 'image-generator'].includes(subType);
-      const shouldBlock = isFileWrite || isCodingSubagent || isWorkflow || (enforceMode === 'strict' && isRunCommand);
-      if (shouldBlock) {
-        const targetPart = typeof codexPacing.target_used_percent === 'number' ? ` / 目标 ${codexPacing.target_used_percent}%` : '';
-        const deltaPart = typeof codexPacing.pacing_delta === 'number'
-          ? `，偏差 ${codexPacing.pacing_delta >= 0 ? '+' : ''}${codexPacing.pacing_delta}%`
-          : '';
-        const drainPart = effectiveRoute.reason === 'codex_end_of_window_drain' && typeof codexPacing.hours_until_reset === 'number'
-          ? `，距重置 ${codexPacing.hours_until_reset}h 到期清仓`
-          : '';
+    const isFileWrite = FILE_WRITE_TOOL_RE.test(toolName);
+    const isCodingSubagent = isInvokeSubagent && !isReadOnlyResearch && !['browser', 'image-generator'].includes(subType);
+    const shouldSteer = isFileWrite || isCodingSubagent || isWorkflow || (enforceMode === 'strict' && isRunCommand);
+    if (codexPreferred && shouldSteer && !hasExplicitAgyRequest()) {
+      const targetPart = typeof codexPacing.target_used_percent === 'number' ? ` / 目标 ${codexPacing.target_used_percent}%` : '';
+      const deltaPart = typeof codexPacing.pacing_delta === 'number'
+        ? `，偏差 ${codexPacing.pacing_delta >= 0 ? '+' : ''}${codexPacing.pacing_delta}%`
+        : '';
+      const drainPart = effectiveRoute.reason === 'codex_end_of_window_drain' && typeof codexPacing.hours_until_reset === 'number'
+        ? `，距重置 ${codexPacing.hours_until_reset}h 到期清仓`
+        : '';
+      if (enforceMode === 'advisory') {
+        advisoryCodexNote = `[优先 Codex 引导] 当前处于 auto 双引擎模式，路由建议【优先 Codex】（Codex 已用 ${codexPacing.used_percent}%${targetPart}${deltaPart}${drainPart}）。本次 AGY 操作已放行不拦截；后续常规改码或新批次建议优先调用 codex_run 分摊额度（如需强制导流可设 pacing.enforce_codex_priority=writes）。`;
+      } else {
         return {
           blocked: true,
           kind: 'codex_priority_route',
-          reason: `[CODEX_PRIORITY_ROUTE] 当前处于 auto 双引擎模式，路由为【优先 Codex】（Codex 已用 ${codexPacing.used_percent}%${targetPart}${deltaPart}${drainPart}）。请改为调用 codex_run 将代码修改与执行需求交给 Codex 处理（只读排查、research 子代理、git status 与用户显式点名用 AGY 仍放行；Codex 追平进度或达并发上限后将自动放开 AGY 协同；如需关闭可设 pacing.enforce_codex_priority=off 或切 Mode.ps1 set agy）。`
+          reason: `[CODEX_PRIORITY_ROUTE] 当前处于 auto 双引擎模式，路由为【优先 Codex】（Codex 已用 ${codexPacing.used_percent}%${targetPart}${deltaPart}${drainPart}）。请改为调用 codex_run 将代码修改与执行需求交给 Codex 处理（只读排查、research 子代理、git status 与用户显式点名/弹窗选择 AGY 仍放行；Codex 追平进度或达并发上限后将自动放开 AGY 协同；如需改为仅提醒不拦可设 pacing.enforce_codex_priority=advisory 或 off，或切 Mode.ps1 set --mode agy）。`
         };
       }
     }
@@ -3586,12 +3879,27 @@ function evaluateAgyQuotaGate({ toolName = '', args = {}, lastUserInput = '', pr
     const isBatchDelegation = (isInvokeSubagent && !isReadOnlyResearch && !['browser', 'image-generator'].includes(subType))
       || isWorkflow
       || (isSendMessage && !isHandoffReceiptMsg);
-    if (isBatchDelegation) {
+    if (isBatchDelegation && !hasExplicitAgyRequest()) {
+      const linearNote = `[线性额度提醒] AGY 7天额度已用 ${w7.used_percent}%（超出线性目标 +${w7.pacing_delta}% > ${linearAdvisoryDelta}%），而 Codex 当前仅用 ${codexPacing.used_percent}%；本次操作放行不拦截，建议后续新批次优先改用 codex_run 执行。`;
+      if (advisoryCodexNote) {
+        return {
+          blocked: false,
+          kind: 'codex_priority_advisory',
+          note: `${advisoryCodexNote} ${linearNote}`
+        };
+      }
       return {
         blocked: false,
-        note: `[线性额度提醒] AGY 7天额度已用 ${w7.used_percent}%（超出线性目标 +${w7.pacing_delta}% > ${linearAdvisoryDelta}%），而 Codex 当前仅用 ${codexPacing.used_percent}%；本次操作放行不拦截，建议后续新批次优先改用 codex_run 执行。`
+        note: linearNote
       };
     }
+  }
+  if (advisoryCodexNote) {
+    return {
+      blocked: false,
+      kind: 'codex_priority_advisory',
+      note: advisoryCodexNote
+    };
   }
 
   // 3. Codex is 100% exhausted AND AGY is using its reserved 10% emergency buffer (90%~99%):
@@ -4973,6 +5281,9 @@ module.exports = {
   evaluateAgyUsageAlert,
   evaluateCodexConcurrencyGate,
   evaluateAgyQuotaGate,
+  extractCurrentTurnAskQuestionAnswers,
+  classifyExplicitEngineIntent,
+  matchesExplicitAgyRequest,
   codexIsExhausted,
   normalizeOptionalResetIso,
   shouldPreferRolloutOverStale,

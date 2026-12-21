@@ -19,7 +19,7 @@
     "ahead_max_concurrent": 3,
     "high_max_concurrent": 2,
     "protect_max_concurrent": 1,
-    "enforce_codex_priority": "writes"
+    "enforce_codex_priority": "advisory"
   },
   "agy_pacing": {
     "target_utilization": 90,

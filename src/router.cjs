@@ -35,6 +35,10 @@ const {
   buildSubagentCleanupReminder,
   evaluateSubagentCleanupStopGate
 } = require('./subagent-cleanup-guard.cjs');
+const {
+  buildOrphanTaskReminder,
+  evaluateOrphanTaskStopGate
+} = require('./orphan-task-guard.cjs');
 const { normalizePathKey } = require('./project-registry.cjs');
 
 const real = p => fs.realpathSync(p);
@@ -111,7 +115,11 @@ function resolveUnregisteredContext(workspaces, projects, options = {}) {
   if (isBridgeSelfWorkspace(workspaces, options)) return null;
   const anchor = projects?.[0] || null;
   const policyPath = options.policyPath || defaultPolicyPath(anchor);
-  const rawPolicy = options.policy || loadRoutingPolicy(policyPath, { defaultMode: options.defaultMode || 'auto', nowMs: options.nowMs });
+  const rawPolicy = options.policy || loadRoutingPolicy(policyPath, {
+    defaultMode: options.defaultMode || 'auto',
+    nowMs: options.nowMs,
+    reloadIntervalSeconds: options.reloadIntervalSeconds ?? 0
+  });
   if (!rawPolicy?.apply_to_unregistered_projects) return null;
   let projectRoot;
   try { projectRoot = real(workspaces[0]); } catch { projectRoot = path.resolve(workspaces[0]); }
@@ -129,7 +137,11 @@ function resolveUnregisteredContext(workspaces, projects, options = {}) {
 function effectiveScopePolicy(scopes, options = {}) {
   const first = scopes[0];
   const policyPath = options.policyPath || defaultPolicyPath(first);
-  const policy = options.policy || loadRoutingPolicy(policyPath, { defaultMode: options.defaultMode || 'auto', nowMs: options.nowMs });
+  const policy = options.policy || loadRoutingPolicy(policyPath, {
+    defaultMode: options.defaultMode || 'auto',
+    nowMs: options.nowMs,
+    reloadIntervalSeconds: options.reloadIntervalSeconds ?? 0
+  });
   const resolved = scopes.map(scope => ({ scope, policy: resolveProjectPolicy(policy, scope) }));
   // If any matched workspace is locked to codex-only, keep the stricter lock.
   const locked = resolved.find(item => item.policy.mode === 'codex');
@@ -211,6 +223,7 @@ function bindOrigin(payload, projects, options = {}) {
       toolName: name,
       args,
       lastUserInput: payload?.lastUserInput || '',
+      transcriptPath: payload?.transcriptPath || '',
       projectPolicy: effPolicy,
       codexPacing,
       agyPacing,
@@ -354,6 +367,7 @@ function contextHook(payload, projects, options = {}) {
     bridgeRoot: options.bridgeRoot
   });
   const subagentCleanupReminder = buildSubagentCleanupReminder(payload?.transcriptPath, { ...options, projectPolicy });
+  const orphanTaskReminder = buildOrphanTaskReminder(payload?.transcriptPath, { ...options, projectPolicy });
   const fingerprint = JSON.stringify({
     mode: route.mode,
     preferred: route.preferred_engine,
@@ -363,6 +377,7 @@ function contextHook(payload, projects, options = {}) {
     auto_handoff_enabled: Boolean(ctxGuard.auto_handoff_enabled),
     diff_review_enabled: diffReviewGuidance.enabled,
     pending_review_subagents: subagentCleanupReminder.key || null,
+    stalled_bg_tasks: orphanTaskReminder.key || null,
     pool_linear_ok: Object.fromEntries(Object.entries(route.agy_model_pools || {}).map(([k, v]) => [k, Boolean(v?.linear_quota_available)])),
     quant_reminder: route.thinking_guidance?.matches_required === false ? route.thinking_guidance.required_thinking_model : null,
     pool_stopped: Boolean(route.thinking_guidance?.current_model_pool_stopped),
@@ -454,6 +469,7 @@ function contextHook(payload, projects, options = {}) {
   if (route.thinking_guidance?.reminder) lines.push(`${route.thinking_guidance.current_model_pool_stopped ? '[模型池硬停告警]' : '[思考模型提示]'} ${route.thinking_guidance.reminder}`);
   if (ctxGuard.should_notify && ctxGuard.notice) lines.push(ctxGuard.notice);
   if (subagentCleanupReminder.needed && subagentCleanupReminder.notice) lines.push(subagentCleanupReminder.notice);
+  if (orphanTaskReminder.needed && orphanTaskReminder.notice) lines.push(orphanTaskReminder.notice);
   if (active.count > 0) lines.push(`[并发防撞] 当前项目有 ${active.count} 个活跃 Codex 任务；AGY 写操作请避开重叠文件或使用 Workspace="share"。`);
 
   return {
@@ -469,7 +485,11 @@ function postToolHook(payload, projects, options = {}) {
     if (isBridgeSelfWorkspace(workspaces, options)) {
       const fallbackPolicyPath = options.policyPath || defaultPolicyPath(projects?.[0] || null);
       if (fallbackPolicyPath) {
-        const rawPolicy = options.policy || loadRoutingPolicy(fallbackPolicyPath, { defaultMode: options.defaultMode || 'auto', nowMs: options.nowMs });
+        const rawPolicy = options.policy || loadRoutingPolicy(fallbackPolicyPath, {
+          defaultMode: options.defaultMode || 'auto',
+          nowMs: options.nowMs,
+          reloadIntervalSeconds: options.reloadIntervalSeconds ?? 0
+        });
         let selfRoot;
         try { selfRoot = real(workspaces[0]); } catch { selfRoot = path.resolve(workspaces[0]); }
         const selfScope = { project: selfRoot, data: projects?.[0]?.data || null };
@@ -506,7 +526,11 @@ function stopHook(payload, projects, options = {}) {
     // honor per-conversation red-light auto-handoff and bridge-self strong-model diff review (never Codex recursion).
     const fallbackPolicyPath = options.policyPath || defaultPolicyPath(projects?.[0] || null);
     if (!fallbackPolicyPath) return {};
-    const rawPolicy = options.policy || loadRoutingPolicy(fallbackPolicyPath, { defaultMode: options.defaultMode || 'auto', nowMs: options.nowMs });
+    const rawPolicy = options.policy || loadRoutingPolicy(fallbackPolicyPath, {
+      defaultMode: options.defaultMode || 'auto',
+      nowMs: options.nowMs,
+      reloadIntervalSeconds: options.reloadIntervalSeconds ?? 0
+    });
     let excludedScopes = [];
     let excludedPolicy = rawPolicy;
     let excludedGuardFile = options.guardStateFile || defaultGuardStatePath(fallbackPolicyPath, null);
@@ -556,6 +580,12 @@ function stopHook(payload, projects, options = {}) {
       guardStateFile: excludedGuardFile
     });
     if (excludedCleanupReply?.decision === 'continue') return excludedCleanupReply;
+    const excludedOrphanReply = evaluateOrphanTaskStopGate(payload, excludedScopes, excludedPolicy, {
+      ...options,
+      policyPath: fallbackPolicyPath,
+      guardStateFile: excludedGuardFile
+    });
+    if (excludedOrphanReply?.decision === 'continue') return excludedOrphanReply;
     return evaluateContextStopAutoHandoff(payload, [], rawPolicy, {
       ...options,
       policyPath: fallbackPolicyPath,
@@ -615,6 +645,12 @@ function stopHook(payload, projects, options = {}) {
     guardStateFile: stopGuardFile
   });
   if (cleanupReply?.decision === 'continue') return cleanupReply;
+  const orphanReply = evaluateOrphanTaskStopGate(payload, activeScopes, stopProjectPolicy, {
+    ...options,
+    policyPath,
+    guardStateFile: stopGuardFile
+  });
+  if (orphanReply?.decision === 'continue') return orphanReply;
   return evaluateContextStopAutoHandoff(payload, activeScopes, selected.policy, {
     ...options,
     policyPath,

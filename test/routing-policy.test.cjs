@@ -2240,6 +2240,7 @@ test('normalized parameter catalog, config/bridge-params.default.json alignment,
   const repoDefault = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'config', 'bridge-params.default.json'), 'utf8'));
   assert.deepEqual(repoDefault, buildDefaultTemplate());
   assert.equal(repoDefault.policy_reload_interval_seconds, 1200);
+  assert.equal(repoDefault.pacing.enforce_codex_priority, 'advisory');
   assert.equal(repoDefault.pacing.drain_window_hours, 24);
   assert.equal(repoDefault.pacing.drain_min_remaining_percent, 1);
   assert.equal(repoDefault.agy_pacing.drain_window_hours, 24);
@@ -2362,6 +2363,90 @@ test('loadRoutingPolicy caches in memory for 20 minutes without IO and skips rea
   assert.equal(pDeleted.pacing.plan_days, 5);
   assert.equal(statCalls, 5);
   assert.equal(readCalls, 3);
+
+  // 9. ENOENT -> file created is picked up immediately under reloadIntervalSeconds: 0
+  saveRoutingPolicy(f.policyPath, { ...defaultPolicy(), default_mode: 'agy', pacing: { ...defaultPolicy().pacing, plan_days: 4 } }, { nowMs: t0 + 3900 * 1000 });
+  clearRoutingPolicyCache(f.policyPath);
+  fs.unlinkSync(f.policyPath);
+  const pMissing = loadRoutingPolicy(f.policyPath, { nowMs: t0 + 3950 * 1000, reloadIntervalSeconds: 0 });
+  assert.equal(pMissing.source, 'default');
+  const createdRaw = { ...defaultPolicy(), default_mode: 'agy', pacing: { ...defaultPolicy().pacing, plan_days: 4 } };
+  fs.writeFileSync(f.policyPath, JSON.stringify(createdRaw, null, 2) + '\n', 'utf8');
+  const pAppeared = loadRoutingPolicy(f.policyPath, { nowMs: t0 + 3951 * 1000, reloadIntervalSeconds: 0 });
+  assert.equal(pAppeared.source, 'file');
+  assert.equal(pAppeared.default_mode, 'agy');
+  assert.equal(pAppeared.pacing.plan_days, 4);
+
+  // 10. Corrupt JSON -> fallback_after_error -> repaired JSON self-heals immediately under reloadIntervalSeconds: 0
+  fs.writeFileSync(f.policyPath, '{corrupt-json', 'utf8');
+  const bumpedErr = Math.floor((t0 + 4000 * 1000) / 1000);
+  fs.utimesSync(f.policyPath, bumpedErr, bumpedErr);
+  const pCorrupt = loadRoutingPolicy(f.policyPath, { nowMs: t0 + 4001 * 1000, reloadIntervalSeconds: 0 });
+  assert.equal(pCorrupt.source, 'fallback_after_error');
+  assert.ok(pCorrupt.load_error);
+  fs.writeFileSync(f.policyPath, JSON.stringify({ ...defaultPolicy(), default_mode: 'codex' }, null, 2) + '\n', 'utf8');
+  const bumpedHeal = Math.floor((t0 + 4010 * 1000) / 1000);
+  fs.utimesSync(f.policyPath, bumpedHeal, bumpedHeal);
+  const pHealed = loadRoutingPolicy(f.policyPath, { nowMs: t0 + 4011 * 1000, reloadIntervalSeconds: 0 });
+  assert.equal(pHealed.source, 'file');
+  assert.equal(pHealed.default_mode, 'codex');
+
+  // 11. Same mtimeMs + size but different ctimeMs or ino triggers reload under reloadIntervalSeconds: 0
+  let fakeStat = { mtimeMs: 1000, size: 100, ctimeMs: 1000, ino: 10 };
+  let fakeBody = JSON.stringify({ ...defaultPolicy(), default_mode: 'auto' });
+  const fakeStatFs = {
+    statSync: () => ({ ...fakeStat }),
+    readFileSync: () => fakeBody
+  };
+  const fakePath = path.join(f.root, 'fake-stat-policy.json');
+  clearRoutingPolicyCache(fakePath);
+  assert.equal(loadRoutingPolicy(fakePath, { nowMs: t0, fs: fakeStatFs, reloadIntervalSeconds: 0 }).default_mode, 'auto');
+  fakeStat = { mtimeMs: 1000, size: 100, ctimeMs: 2000, ino: 11 };
+  fakeBody = JSON.stringify({ ...defaultPolicy(), default_mode: 'agy' });
+  assert.equal(loadRoutingPolicy(fakePath, { nowMs: t0 + 100, fs: fakeStatFs, reloadIntervalSeconds: 0 }).default_mode, 'agy');
+});
+
+test('Broker.quota keeps 1200s throttle in background mode and reloads immediately in interactive mode', async t => {
+  const { clearRoutingPolicyCache } = require('../src/routing-policy.cjs');
+  const f = fixture(t);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowMs = nowSec * 1000;
+  const futureResetIso = new Date((nowSec + 4 * 3600) * 1000).toISOString();
+  const probeScript = path.join(f.root, 'probe-bg-vs-fg.cjs');
+  fs.writeFileSync(probeScript, `console.log(JSON.stringify({ remaining_percent: 80, reset_at: ${JSON.stringify(futureResetIso)}, source: "fixture-probe" }));\n`, 'utf8');
+  saveRoutingPolicy(f.policyPath, { ...defaultPolicy(), default_mode: 'auto', policy_reload_interval_seconds: 1200, agy_quota_command: [process.execPath, probeScript] }, { nowMs });
+  clearRoutingPolicyCache(f.policyPath);
+
+  const mockMetadata = async () => ({
+    ordinaryUsageAllowed: true,
+    rateLimits: { planType: 'pro', primary: { usedPercent: 20, windowDurationMins: 10080, resetsAt: nowSec + 120 * 3600 } }
+  });
+  const broker = new Broker({ project: f.project, data: f.data, routing_config_file: f.policyPath }, mockMetadata);
+  const baseInput = {
+    brain_dir: path.join(f.root, 'empty-brain'),
+    codex_sessions_dir: path.join(f.root, 'empty-codex'),
+    cc_switch_accounts_file: path.join(f.root, 'missing-cc.json'),
+    keyring_last_written_ms: null
+  };
+
+  // Seed in-process POLICY_CACHE and quota cache
+  const initial = await broker.quota({ ...baseInput, refresh: true, nowMs });
+  assert.equal(initial.mode, 'auto');
+
+  // External disk write switching default_mode to 'agy' without clearing POLICY_CACHE
+  const ext = JSON.parse(fs.readFileSync(f.policyPath, 'utf8'));
+  ext.default_mode = 'agy';
+  fs.writeFileSync(f.policyPath, JSON.stringify(ext, null, 2) + '\n', 'utf8');
+  const bumped = nowSec + 20;
+  fs.utimesSync(f.policyPath, bumped, bumped);
+
+  // Background poll within 1200s window stays throttled (sees 'auto')
+  const bg = await broker.quota({ ...baseInput, background: true, nowMs: nowMs + 5000 });
+  assert.equal(bg.mode, 'auto');
+
+  // Interactive call validates statSync immediately (sees 'agy')
+  const fg = await broker.quota({ ...baseInput, background: false, nowMs: nowMs + 6000 });
+  assert.equal(fg.mode, 'agy');
 });
 
 test('cached codex_pacing recomputes purely in memory when pacing.plan_days changes without re-probing', async t => {
@@ -2496,10 +2581,19 @@ test('auto mode enforces Codex priority writes while preserving read-only, expli
     },
     fetched_at: new Date(now).toISOString()
   });
-  saveRoutingPolicy(f.policyPath, { ...defaultPolicy(), pacing: { ...defaultPolicy().pacing, plan_days: 0.5, enforce_codex_priority: 'writes' } });
+  // 0. Default auto mode (advisory) allows AGY execution with non-blocking guidance note
+  saveRoutingPolicy(f.policyPath, { ...defaultPolicy(), pacing: { ...defaultPolicy().pacing, plan_days: 0.5 } });
   const opts = { policyPath: f.policyPath, cachePath, nowMs: now };
+  const advisoryEdit = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(advisoryEdit.decision, 'allow');
+  assert.match(advisoryEdit.reason, /\[优先 Codex 引导\]/);
+  const advisorySub = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '写代码', toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Role: 'Coder', Prompt: 'edit' } } }, projects, opts);
+  assert.equal(advisorySub.decision, 'allow');
+  assert.match(advisorySub.reason, /\[优先 Codex 引导\]/);
 
-  // 1. AGY file edit / coding subagent / run_workflow are redirected to codex_run
+  // 1. Explicit enforce_codex_priority=writes redirects AGY file edit / coding subagent / run_workflow to codex_run
+  saveRoutingPolicy(f.policyPath, { ...defaultPolicy(), pacing: { ...defaultPolicy().pacing, plan_days: 0.5, enforce_codex_priority: 'writes' } });
+
   const deniedEdit = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
   assert.equal(deniedEdit.decision, 'deny');
   assert.match(deniedEdit.reason, /\[CODEX_PRIORITY_ROUTE\]/);
@@ -2518,10 +2612,419 @@ test('auto mode enforces Codex priority writes while preserving read-only, expli
   const explicitAgy = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '直接用 AGY 帮我改一下这个文件', toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
   assert.equal(explicitAgy.decision, 'allow');
 
-  // 3. Setting enforce_codex_priority=off disables the redirect cleanly
+  const positiveCases = [
+    '切到 AGY',
+    '切换到 AGY',
+    '用 AGY 改',
+    'AGY 直接改吧',
+    'Mode.ps1 set --mode agy',
+    '为什么刚才切到 AGY 被拦？直接用 AGY 改',
+    '不要走 Codex，直接用 AGY 改',
+    '不要切回 Codex，改用 AGY',
+    '不要直接切回 Codex',
+    '刚才走 Codex 失败了，直接用 AGY 改',
+    '直接用 AGY 修复这个 bug',
+    'A1: 先在 AGY 里修完，后续再切回 Codex',
+    'A1: 先在 AGY 里修完（完成后自动切回 Codex）',
+    'A1: (Recommended) 授权临时切到 AGY 模式（Mode.ps1 set agy）直接完成 Wave 4b 修改、全量验证并统一部署 Wave 4 + 4b（完成后自动切回 auto）',
+    '先用 AGY 改完再切回 Codex',
+    'A1: 先在 AGY 里修完再切回 Codex',
+    '在 Codex 配额不足时直接用 AGY 改',
+    'Earlier I tried to use codex. Now switch to agy.',
+    '直接用本地改',
+    '交给自己直接改完',
+    '不必等了直接执行 Mode.ps1 set --mode agy',
+    "don't directly use codex",
+    '由 AGY 改',
+    '走 AGY',
+    '留在 AGY',
+    '先在 AGY 里修完（完成后，再切回 Codex）',
+    '先用 AGY 改完，再切回 Codex',
+    '先用 AGY 改完这个文件，再切回 Codex',
+    '直接用 AGY 改，不要用自己写的正则',
+    '不用 Codex',
+    '如果 Codex 挂了直接用 AGY 改',
+    '应该用 AGY 改',
+    '没有任何问题直接用 AGY 改',
+    '没有切到 AGY，帮我直接切到 AGY',
+    '直接用 AGY 改，不要用 AGY 缓存',
+    '先用 AGY 改，完成后，再切回 Codex',
+    '先用 AGY 改完这个文件再切回 Codex',
+    '先用 AGY 修完这个 bug 再切回 Codex',
+    '切到 AGY，好吗？',
+    '在 Codex 配额不足时用 AGY 改'
+  ];
+  for (const phrase of positiveCases) {
+    const res = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: phrase, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+    assert.equal(res.decision, 'allow', `Expected explicit AGY phrase to allow: ${phrase}`);
+  }
+  const negativeCases = [
+    '排查一下 AGY 配额显示不准的问题',
+    '用本地缓存跑单测',
+    '用 Codex 修一下 AGY 的缓存 bug',
+    '不要用 AGY，交给 Codex 改',
+    '别走 AGY',
+    '不要切到 AGY',
+    '不让 AGY 改',
+    '别改用 AGY',
+    '不改用 AGY',
+    '别先用 AGY',
+    '不要再用 AGY',
+    '不要改用 AGY',
+    '不要在 AGY 里改',
+    '不要留在 AGY',
+    '不要转到 AGY',
+    '不想用 AGY',
+    '不能用 AGY',
+    '不要用本地改',
+    '不要直接切到 AGY',
+    '别再切到 AGY',
+    '不要直接交给 AGY',
+    '不要把任务交给 AGY',
+    '不要 AGY 直接改',
+    '禁止 AGY 直接执行',
+    '不要用 Mode.ps1 set --mode agy',
+    '不要用 scripts/Mode.ps1 set --mode agy',
+    "don't run Mode.ps1 set --mode agy",
+    "don't directly use agy",
+    'must not use agy',
+    'do not want to use agy',
+    'remember not to use agy',
+    'avoid agy',
+    '不要自动切到 AGY',
+    '系统会自动切到 AGY',
+    '改用自己写的解析器',
+    '直接用自己做的模板',
+    '改用自己写好的脚本',
+    '刚刚按你的选择执行了 Mode.ps1 set --mode agy（已写入 routing-policy.json），但随后 edit_file 仍被拦截',
+    '先用 Codex 改完再切回 AGY',
+    'Earlier I tried to use agy. Now switch to codex.',
+    'Why did switch to agy fail?',
+    'Earlier I tried to use agy and it failed',
+    "don't use agy, use codex",
+    'do not switch to agy',
+    'should not use agy',
+    'cannot use agy',
+    '修一下 AGY 执行失败的 bug',
+    '排查 AGY 写文件被拦的问题',
+    '优化 AGY 处理慢',
+    '排查为什么会自动切到 AGY',
+    '为什么 Mode.ps1 set --mode agy 没生效',
+    '排查 Mode.ps1 set --mode agy 不生效',
+    '切到 antigravity-codex-bridge 分支',
+    '用 antigravity-codex-bridge 的脚本',
+    '改用本地缓存',
+    '只用本地数据',
+    '切换到本地分支',
+    '让本地测试通过',
+    '禁用 AGY',
+    '停用 AGY',
+    '弃用 AGY',
+    '取消 AGY',
+    '不建议用 AGY',
+    '不需要用 AGY',
+    '不应该用 AGY',
+    '没必要用 AGY',
+    '不用 AGY',
+    '把路由 AGY 的逻辑改一下',
+    '保留 AGY 缓冲配置',
+    '调用 AGY 接口超时，加个重试',
+    '清理一切 AGY 缓存',
+    'avoid running Mode.ps1 set --mode agy',
+    'stop using Mode.ps1 set --mode agy',
+    '这个配置不在 Codex 里，改一下',
+    '根因不在 Codex 侧，修一下',
+    '怎么不用 Codex？',
+    '取消 Codex 任务',
+    '先用 Codex 改完（完成后，再切回 AGY）',
+    '先用 Codex 改完，再切回 AGY',
+    '先用 Codex 改，改完再切回 AGY',
+    '改用自己写过的脚本',
+    '切到 agy/fix 分支',
+    '改用 agy.json 的配置',
+    '如果 AGY 直接改会出错',
+    '解释一下 Mode.ps1 set --mode agy 的逻辑',
+    '重新应用 AGY 配额配置',
+    '应用 AGY 规则',
+    '这个项目主要用 AGY 跑测试',
+    '平时用 AGY 都会超额',
+    '当时用 AGY 改的时候出问题了',
+    '文档中正在使用 AGY',
+    '没有切到 AGY',
+    '未使用 AGY',
+    '并未切到 AGY',
+    '不是在 AGY 里改',
+    '不是 AGY 直接改',
+    '没有用本地改',
+    "I didn't use agy",
+    'It did not switch to agy',
+    "I didn't use codex",
+    '没有切到 Codex',
+    'no need to use agy',
+    "don't have to switch to agy",
+    '帮我改一下这个参数，跳过 Codex 审核',
+    '禁用 Codex 并发限制',
+    '不要用 Codex 缓存',
+    'skip codex review',
+    '用 AGY 缓存跑一下',
+    '改用 AGY 日志排查',
+    '先用 Codex 改，完成后，再切回 AGY',
+    '先用 Codex 改，改完，再切回 AGY',
+    '先用 Codex 改完这个文件再切回 AGY',
+    '如果切到 AGY 会报错',
+    '复现切到 AGY 被拦的问题',
+    '切到 AGY 会不会超额？',
+    '现在是用 AGY 吗？',
+    'What if we switch to agy?',
+    'Should we use agy?',
+    'Can we switch to agy?'
+  ];
+  for (const nonExplicit of negativeCases) {
+    const res = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: nonExplicit, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+    assert.equal(res.decision, 'deny', `Expected non-explicit/negated phrase to stay denied under writes mode: ${nonExplicit}`);
+  }
+
+  // 2b. ask_question user choices in current turn transcript unlock explicit AGY without cross-tool or cross-turn leakage
+  const transcriptPath = path.join(f.root, 'transcript-ask.jsonl');
+  const headerTs = relIso(now, 0);
+  const doneTs = relIso(now, 14000);
+  const writeRows = rows => fs.writeFileSync(transcriptPath, rows.map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复这两个缺陷' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'ask_question', args: { questions: '[]' } }] },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nCompleted At: ${doneTs}\nA1: (Recommended) 授权临时切到 AGY 模式（Mode.ps1 set agy）直接完成修改` }
+  ]);
+  const askAllowed = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(askAllowed.decision, 'allow');
+
+  // Parallel [update_focus, ask_question] matches second GENERIC answer properly
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复这两个缺陷' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'update_focus', args: {} }, { name: 'ask_question', args: {} }] },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nOK` },
+    { step_index: 3, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nA1: 切到 AGY` }
+  ]);
+  const parallelAskAllowed = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(parallelAskAllowed.decision, 'allow');
+
+  // Parallel [read_file, ask_question]: read_file containing "直接用 AGY 改" must NOT leak when ask_question answered "A1: 先暂停"
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复这两个缺陷' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'read_file', args: {} }, { name: 'ask_question', args: {} }] },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\n直接用 AGY 改` },
+    { step_index: 3, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nA1: 先暂停` }
+  ]);
+  const noLeakDenied = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(noLeakDenied.decision, 'deny');
+
+  // P1-2: Parallel [read_file, ask_question] where read_file has an internal "A1:" line and ask_question cancelled/errored must NOT leak!
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复这两个缺陷' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'read_file', args: {} }, { name: 'ask_question', args: {} }] },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nShowing lines 1-5\nA1: 直接用 AGY 改` },
+    { step_index: 3, type: 'GENERIC', source: 'MODEL', status: 'ERROR', content: `Created At: ${headerTs}\nUser cancelled` }
+  ]);
+  const noFileLineLeakDenied = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(noFileLineLeakDenied.decision, 'deny');
+
+  // P1-2: Question echo Q1 containing AGY with A1 declining AGY must NOT false-trigger
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复这两个缺陷' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'ask_question', args: {} }] },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nQ1: 是否切到 AGY？\nA1: 不用，走 Codex` }
+  ]);
+  const echoDenied = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(echoDenied.decision, 'deny');
+
+  // P1-3: Multiple ask_question calls in same turn -> latest answer supersedes earlier one
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复这两个缺陷' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'ask_question', args: {} }] },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nA1: 切到 AGY` },
+    { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'ask_question', args: {} }] },
+    { step_index: 4, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${doneTs}\nA1: 改用 Codex 执行` }
+  ]);
+  const supersededDenied = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(supersededDenied.decision, 'deny');
+
+  // P2-2: Later unrelated technical ask_question ("A1: SQLite") preserves earlier AGY choice; later Codex ask_question overrides earlier lastUserInput AGY choice
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复这两个缺陷' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'ask_question', args: {} }] },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nA1: 切到 AGY` },
+    { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'ask_question', args: {} }] },
+    { step_index: 4, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${doneTs}\nA1: SQLite` }
+  ]);
+  const preservedAfterTechPopup = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(preservedAfterTechPopup.decision, 'allow');
+
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '直接用 AGY 改' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'ask_question', args: {} }] },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${doneTs}\nA1: 不用 AGY，改用 Codex` }
+  ]);
+  const popupRevokedPrompt = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '直接用 AGY 改', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(popupRevokedPrompt.decision, 'deny');
+
+  // P2-3: Exact 1:1 aligned parallel [read_file, ask_question] where read_file starts with "A1: 切到 AGY" and ask_question failed/cancelled must NOT cross-match!
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复这两个缺陷' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'read_file', args: {} }, { name: 'ask_question', args: {} }] },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nA1: 切到 AGY` },
+    { step_index: 3, type: 'GENERIC', source: 'MODEL', status: 'ERROR', content: `Created At: ${headerTs}\nUser cancelled` }
+  ]);
+  const positionalNoLeakDenied = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(positionalNoLeakDenied.decision, 'deny');
+
+  // P2-2: Mixed non-GENERIC sibling step [run_command, read_file, ask_question] must align strictly by step index without cross-tool scan
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复这两个缺陷' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'run_command', args: {} }, { name: 'read_file', args: {} }, { name: 'ask_question', args: {} }] },
+    { step_index: 2, type: 'RUN_COMMAND', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nCommand exited with code 0` },
+    { step_index: 3, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nA1: 切到 AGY` },
+    { step_index: 4, type: 'GENERIC', source: 'MODEL', status: 'ERROR', content: `Created At: ${headerTs}\nUser cancelled` }
+  ]);
+  const mixedSiblingNoLeakDenied = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(mixedSiblingNoLeakDenied.decision, 'deny');
+
+  // P2-2: Incomplete batch missing RUN_COMMAND step (only 2 GENERIC steps for 3 tool_calls) must NOT fall back to index 0 read_file output
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复这两个缺陷' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'run_command', args: {} }, { name: 'read_file', args: {} }, { name: 'ask_question', args: {} }] },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nA1: 切到 AGY` },
+    { step_index: 3, type: 'GENERIC', source: 'MODEL', status: 'ERROR', content: `Created At: ${headerTs}\nUser cancelled` }
+  ]);
+  const truncatedBatchNoFallbackDenied = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(truncatedBatchNoFallbackDenied.decision, 'deny');
+
+  // P2-2: Non-GENERIC sibling [run_command, read_file, ask_question] preserves step alignment when ask_question succeeds
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复这两个缺陷' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'run_command', args: {} }, { name: 'read_file', args: {} }, { name: 'ask_question', args: {} }] },
+    { step_index: 2, type: 'RUN_COMMAND', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nCommand exited with code 0` },
+    { step_index: 3, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nOK` },
+    { step_index: 4, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nA1: 切到 AGY` }
+  ]);
+  const mixedSiblingAlignedAllowed = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(mixedSiblingAlignedAllowed.decision, 'allow');
+
+  // Round 4 P1-3: Truncated batch with mid-placed ask_question [run_command, ask_question, read_file] and only 2 GENERIC steps must NOT misread read_file at index 1
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复这两个缺陷' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'run_command', args: {} }, { name: 'ask_question', args: {} }, { name: 'read_file', args: {} }] },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'ERROR', content: `Created At: ${headerTs}\nUser cancelled` },
+    { step_index: 3, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nA1: 切到 AGY` }
+  ]);
+  const midTruncatedNoLeakDenied = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(midTruncatedNoLeakDenied.decision, 'deny');
+
+  // New USER_INPUT invalidates prior turn's ask_question choice
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复这两个缺陷' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ name: 'ask_question', args: {} }] },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nA1: 切到 AGY` },
+    { step_index: 3, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '再修另一个文件' }
+  ]);
+  const staleAskDenied = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '再修另一个文件', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(staleAskDenied.decision, 'deny');
+
+  // Anti-spoofing: PLANNER_RESPONSE text without ask_question tool call must NOT unlock writes mode
+  writeRows([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复这两个缺陷' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', content: '直接用 AGY 改', tool_calls: [{ name: 'read_file', args: {} }] },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: `Created At: ${headerTs}\nok` }
+  ]);
+  const spoofDenied = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', transcriptPath, toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
+  assert.equal(spoofDenied.decision, 'deny');
+
+  // P2-4 & hard-protection under default advisory mode:
+  saveRoutingPolicy(f.policyPath, { ...defaultPolicy(), pacing: { ...defaultPolicy().pacing, plan_days: 0.5 } });
+  const overburnCachePath = path.join(f.root, 'overburn-cache.json');
+  writeQuotaCache(overburnCachePath, {
+    codex_pacing: {
+      available: true,
+      window_active: true,
+      plan_days: 0.5,
+      used_percent: 11,
+      remaining_percent: 89,
+      elapsed_percent: 78,
+      target_used_percent: 78,
+      pacing_delta: -67,
+      band: 'codex_priority',
+      hard_limited: false,
+      resets_at: new Date(now + 158 * 3600000).toISOString(),
+      hours_until_reset: 158,
+      window_minutes: 10080
+    },
+    agy_usage: { available: true, window_5h: { total_tokens: 100000 }, window_7d: { total_tokens: 200000 }, quota_errors_5h: 0, auto_degraded: false },
+    agy_external: {
+      available: true,
+      five_hour_used_percent: 10,
+      five_hour_resets_at: new Date(now + 2 * 3600000).toISOString(),
+      weekly_used_percent: 55,
+      weekly_resets_at: new Date(now + 108 * 3600000).toISOString(),
+      buckets: {
+        'gemini-5h': { id: 'gemini-5h', window: '5h', window_active: true, used_percent: 10, remaining_percent: 90, resets_at: new Date(now + 2 * 3600000).toISOString() },
+        'gemini-weekly': { id: 'gemini-weekly', window: 'weekly', window_active: true, used_percent: 55, remaining_percent: 45, resets_at: new Date(now + 108 * 3600000).toISOString() }
+      }
+    },
+    fetched_at: new Date(now).toISOString()
+  });
+  const mergedAdvisory = bindOrigin(
+    { conversationId: convId, workspacePaths: [f.project], lastUserInput: '写代码', toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Role: 'Coder', Prompt: 'edit' } } },
+    projects,
+    { policyPath: f.policyPath, cachePath: overburnCachePath, nowMs: now }
+  );
+  assert.equal(mergedAdvisory.decision, 'allow');
+  assert.match(mergedAdvisory.reason, /\[优先 Codex 引导\]/);
+  assert.match(mergedAdvisory.reason, /\[线性额度提醒\]/);
+
+  // Hard protection boundary (>=90% AGY 7d or >=88% 5h) MUST STILL hard-deny under default advisory mode!
+  const protectedCachePath = path.join(f.root, 'protected-cache.json');
+  writeQuotaCache(protectedCachePath, {
+    codex_pacing: {
+      available: true,
+      window_active: true,
+      plan_days: 0.5,
+      used_percent: 11,
+      remaining_percent: 89,
+      elapsed_percent: 78,
+      target_used_percent: 78,
+      pacing_delta: -67,
+      band: 'codex_priority',
+      hard_limited: false,
+      resets_at: new Date(now + 158 * 3600000).toISOString(),
+      hours_until_reset: 158,
+      window_minutes: 10080
+    },
+    agy_usage: { available: true, window_5h: { total_tokens: 100000 }, window_7d: { total_tokens: 200000 }, quota_errors_5h: 0, auto_degraded: false },
+    agy_external: {
+      available: true,
+      five_hour_used_percent: 90,
+      five_hour_resets_at: new Date(now + 2 * 3600000).toISOString(),
+      weekly_used_percent: 92,
+      weekly_resets_at: new Date(now + 108 * 3600000).toISOString(),
+      buckets: {
+        'gemini-5h': { id: 'gemini-5h', window: '5h', window_active: true, used_percent: 90, remaining_percent: 10, resets_at: new Date(now + 2 * 3600000).toISOString() },
+        'gemini-weekly': { id: 'gemini-weekly', window: 'weekly', window_active: true, used_percent: 92, remaining_percent: 8, resets_at: new Date(now + 108 * 3600000).toISOString() }
+      }
+    },
+    fetched_at: new Date(now).toISOString()
+  });
+  const hardProtected = bindOrigin(
+    { conversationId: convId, workspacePaths: [f.project], lastUserInput: '直接用 AGY 改', toolCall: { name: 'edit_file', args: { Path: 'a.py' } } },
+    projects,
+    { policyPath: f.policyPath, cachePath: protectedCachePath, nowMs: now }
+  );
+  assert.equal(hardProtected.decision, 'deny');
+  assert.match(hardProtected.reason, /\[AGY_QUOTA_PROTECTED\]/);
+
+  // 3. Setting enforce_codex_priority=off disables both redirect and advisory note cleanly
   saveRoutingPolicy(f.policyPath, { ...defaultPolicy(), pacing: { ...defaultPolicy().pacing, plan_days: 0.5, enforce_codex_priority: 'off' } });
   const offEdit = bindOrigin({ conversationId: convId, workspacePaths: [f.project], lastUserInput: '修复这两个缺陷', toolCall: { name: 'edit_file', args: { Path: 'a.py' } } }, projects, opts);
   assert.equal(offEdit.decision, 'allow');
+  assert.doesNotMatch(offEdit.reason || '', /\[优先 Codex 引导\]|\[CODEX_PRIORITY_ROUTE\]/);
 
   // 4. Linked Git worktree with subdirectory registered project (repo/subproject + worktree/subproject)
   const mainRepo = path.join(f.root, 'main-repo');
@@ -3136,9 +3639,22 @@ test('24h end-of-window drain unlocks Codex to 100%, stages AGY & Claude pools (
     agyPacing: agyFreshPacing,
     nowMs: now
   });
-  assert.equal(steerToCodexDrain.blocked, true);
-  assert.equal(steerToCodexDrain.kind, 'codex_priority_route');
-  assert.match(steerToCodexDrain.reason, /到期清仓/);
+  assert.equal(steerToCodexDrain.blocked, false);
+  assert.equal(steerToCodexDrain.kind, 'codex_priority_advisory');
+  assert.match(steerToCodexDrain.note, /到期清仓/);
+
+  const steerToCodexDrainHard = evaluateAgyQuotaGate({
+    toolName: 'write_file',
+    args: { Path: 'a.js' },
+    lastUserInput: 'implement feature',
+    projectPolicy: { ...policyWithClaude, pacing: { ...policyWithClaude.pacing, enforce_codex_priority: 'writes' } },
+    codexPacing: codexDrain97,
+    agyPacing: agyFreshPacing,
+    nowMs: now
+  });
+  assert.equal(steerToCodexDrainHard.blocked, true);
+  assert.equal(steerToCodexDrainHard.kind, 'codex_priority_route');
+  assert.match(steerToCodexDrainHard.reason, /到期清仓/);
 
   // 2) Live AGY scenario: 83.1% used, 14.94h to reset vs fresh Codex (0% used, 165.71h to reset)
   const codexFresh = evaluateCodexPacing(makeCodexReply(0, 165.71), policyWithClaude.pacing, now);

@@ -774,3 +774,128 @@ test('normalizeTokenUsage uses cumulative total snapshot and normalizeAppServerI
   assert.equal(shouldUseSharedRunner({ entry: 'C:\\codex\\codex.exe' }), true);
   assert.equal(shouldUseSharedRunner({ entry: 'C:\\codex\\fake-codex.ps1' }), false);
 });
+
+test('warm startHookIpcServer reloads external routing-policy.json edits immediately despite 1200s reload interval', async t => {
+  const { defaultPolicy, writeQuotaCache } = require('../src/routing-policy.cjs');
+  const { root, addCleanup } = makeRoot(t, 'hook-ipc-reload-');
+  const project = path.join(root, 'project');
+  const data = path.join(root, 'runtime');
+  const home = path.join(root, 'home');
+  fs.mkdirSync(project);
+  fs.mkdirSync(data);
+  fs.mkdirSync(home);
+
+  const plan = buildPlan({
+    home,
+    project,
+    data,
+    codex: process.execPath,
+    pwsh: process.execPath,
+    agentapi: process.execPath
+  });
+  apply(plan);
+  const mcpPath = plan.mcp;
+  const buildHash = plan.entry.env.CODEX_EXECUTOR_BUILD;
+  const policyPath = path.join(path.dirname(data), 'routing-policy.json');
+  const cachePath = path.join(path.dirname(policyPath), 'quota-cache.json');
+
+  const now = Date.now();
+  writeQuotaCache(cachePath, {
+    codex_pacing: {
+      available: true,
+      window_active: true,
+      plan_days: 0.5,
+      used_percent: 11,
+      remaining_percent: 89,
+      elapsed_percent: 78,
+      target_used_percent: 78,
+      pacing_delta: -67,
+      band: 'codex_priority',
+      hard_limited: false,
+      resets_at: new Date(now + 158 * 3600000).toISOString(),
+      hours_until_reset: 158,
+      window_minutes: 10080
+    },
+    agy_usage: { available: true, window_5h: { total_tokens: 100000 }, window_7d: { total_tokens: 200000 }, quota_errors_5h: 0, auto_degraded: false },
+    agy_external: {
+      available: true,
+      five_hour_used_percent: 10,
+      five_hour_resets_at: new Date(now + 2 * 3600000).toISOString(),
+      weekly_used_percent: 22,
+      weekly_resets_at: new Date(now + 108 * 3600000).toISOString(),
+      buckets: {
+        'gemini-5h': { id: 'gemini-5h', window: '5h', window_active: true, used_percent: 10, remaining_percent: 90, resets_at: new Date(now + 2 * 3600000).toISOString() },
+        'gemini-weekly': { id: 'gemini-weekly', window: 'weekly', window_active: true, used_percent: 22, remaining_percent: 78, resets_at: new Date(now + 108 * 3600000).toISOString() }
+      }
+    },
+    fetched_at: new Date(now).toISOString(),
+    codex_probed_at: new Date(now).toISOString()
+  });
+
+  const writePolicyDirect = doc => {
+    const tmp = `${policyPath}.ext.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, policyPath);
+  };
+
+  const basePolicy = defaultPolicy();
+  writePolicyDirect({
+    ...basePolicy,
+    default_mode: 'auto',
+    policy_reload_interval_seconds: 1200,
+    pacing: { ...basePolicy.pacing, plan_days: 0.5, enforce_codex_priority: 'writes' }
+  });
+
+  const ipc = startHookIpcServer({ dataRoot: data, build: buildHash });
+  addCleanup(() => ipc.close());
+  const ready = await ipc.ready;
+
+  const sendOriginEdit = () => new Promise((resolve, reject) => {
+    const payloadObj = {
+      conversationId: '22222222-2222-4222-8222-222222222222',
+      workspacePaths: [project],
+      lastUserInput: '修复这两个缺陷',
+      toolCall: { name: 'edit_file', args: { Path: path.join(project, 'a.js') } }
+    };
+    const s = net.createConnection({ host: '127.0.0.1', port: ready.port }, () => {
+      s.write(JSON.stringify({ token: ready.token, mode: 'origin', config_path: mcpPath, payload: JSON.stringify(payloadObj) }) + '\n');
+    });
+    let out = '';
+    s.on('data', d => { out += d.toString('utf8'); });
+    s.on('end', () => {
+      const resp = JSON.parse(out.trim());
+      assert.equal(resp.ok, true);
+      resolve(JSON.parse(resp.stdout.trim()));
+    });
+    s.on('error', reject);
+  });
+
+  // 1) Initial writes policy denies edit_file via warm IPC
+  const r1 = await sendOriginEdit();
+  assert.equal(r1.decision, 'deny');
+  assert.match(r1.reason, /\[CODEX_PRIORITY_ROUTE\]/);
+
+  // 2) Simulate external Mode.ps1 set --mode agy without touching in-process POLICY_CACHE
+  const resolvedProj = fs.realpathSync(project);
+  writePolicyDirect({
+    ...basePolicy,
+    default_mode: 'auto',
+    policy_reload_interval_seconds: 1200,
+    pacing: { ...basePolicy.pacing, plan_days: 0.5, enforce_codex_priority: 'writes' },
+    projects: { [resolvedProj]: { mode: 'agy' } }
+  });
+  const r2 = await sendOriginEdit();
+  assert.equal(r2.decision, 'allow');
+
+  // 3) Simulate external Mode.ps1 reset-project + advisory default
+  writePolicyDirect({
+    ...basePolicy,
+    default_mode: 'auto',
+    policy_reload_interval_seconds: 1200,
+    pacing: { ...basePolicy.pacing, plan_days: 0.5, enforce_codex_priority: 'advisory' },
+    projects: {}
+  });
+  const r3 = await sendOriginEdit();
+  assert.equal(r3.decision, 'allow');
+  assert.match(r3.reason, /\[优先 Codex 引导\]/);
+});
