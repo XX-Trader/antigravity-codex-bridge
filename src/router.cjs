@@ -16,6 +16,8 @@ const {
   activeCodexTasks,
   decideRoute,
   resolveSharedQuotaSnapshot,
+  DEFAULT_EXTERNAL_CLAUDE,
+  inspectExternalClaudeConfigCached,
   saveAtomic
 } = require('./routing-policy.cjs');
 const {
@@ -183,7 +185,8 @@ function bindOrigin(payload, projects, options = {}) {
     if (isReadOnlyTaskStatusCall(name, args)) return { decision: 'allow' };
     const extCliMisuse = checkExternalPoolCliMisuse(name, args, projectPolicy, {
       bridgeRoot: options.bridgeRoot || path.resolve(__dirname, '..'),
-      projectRoot: selected.scope?.project
+      projectRoot: selected.scope?.project,
+      externalClaudeOptions: options.externalClaudeOptions
     });
     if (extCliMisuse.blocked) return { decision: 'deny', reason: extCliMisuse.reason };
     const guardFile = options.guardStateFile || defaultGuardStatePath(policyPath, selected.scope);
@@ -243,7 +246,7 @@ function bindOrigin(payload, projects, options = {}) {
     }
     let overwrite;
     if (subagentInvokePattern.test(name)) {
-      const sub = evaluateSubagentCall(args, effPolicy, payload?.modelName || '');
+      const sub = evaluateSubagentCall(args, effPolicy, payload?.modelName || '', { externalClaudeOptions: options.externalClaudeOptions });
       if (sub.overwrite) overwrite = sub.overwrite;
       if (!isUnregistered && agyQuotaGate.overwrite) overwrite = { ...(overwrite || {}), ...agyQuotaGate.overwrite };
       if (sub.note && (!agyQuotaGate.overwrite || isUnregistered)) notes.push(sub.note);
@@ -368,6 +371,19 @@ function contextHook(payload, projects, options = {}) {
   });
   const subagentCleanupReminder = buildSubagentCleanupReminder(payload?.transcriptPath, { ...options, projectPolicy });
   const orphanTaskReminder = buildOrphanTaskReminder(payload?.transcriptPath, { ...options, projectPolicy });
+  const extCfg = { ...DEFAULT_EXTERNAL_CLAUDE, ...(projectPolicy.external_claude || {}) };
+  const extStatus = extCfg.mode !== 'disabled'
+    ? inspectExternalClaudeConfigCached({
+      binary: extCfg.binary,
+      policy: projectPolicy,
+      nowMs: options.nowMs,
+      ...(options.externalClaudeOptions || {})
+    })
+    : { ready: false, configured: false, active_model: null, provider_host: null };
+  const extClaudeReady = Boolean(extStatus?.binary?.ok && (extStatus?.ready || extCfg.mode === 'enabled'));
+  const extClaudeSig = extClaudeReady
+    ? `${extCfg.mode}|${extCfg.default_model || extStatus.active_model || ''}|${extStatus.provider_host || ''}`
+    : `off:${extCfg.mode}`;
   const fingerprint = JSON.stringify({
     mode: route.mode,
     preferred: route.preferred_engine,
@@ -379,6 +395,7 @@ function contextHook(payload, projects, options = {}) {
     pending_review_subagents: subagentCleanupReminder.key || null,
     stalled_bg_tasks: orphanTaskReminder.key || null,
     pool_linear_ok: Object.fromEntries(Object.entries(route.agy_model_pools || {}).map(([k, v]) => [k, Boolean(v?.linear_quota_available)])),
+    external_claude_sig: extClaudeSig,
     quant_reminder: route.thinking_guidance?.matches_required === false ? route.thinking_guidance.required_thinking_model : null,
     pool_stopped: Boolean(route.thinking_guidance?.current_model_pool_stopped),
     agy_alert: route.agy_health?.alert_needed ? `${route.agy_health.status}:${route.agy_health.since || ''}` : null,
@@ -436,9 +453,18 @@ function contextHook(payload, projects, options = {}) {
     return `${name}池(${pctText}，≥${st.weekly_protect_used_percent}%硬停留${st.buffer_percent}%缓冲，${h5Text}，状态=${stateLabel}${modelTag})`;
   });
   const bridgeScriptsPath = path.resolve(__dirname, '..', 'scripts', 'Mode.ps1').replace(/\\/g, '/');
-  const poolInvokeHint = Object.entries(route.agy_model_pools || {}).some(([, st]) => Boolean(st.review_model || st.default_model))
-    ? `（用户点名独立池审查/执行时，禁止调用外部未登录 CLI，直接运行 pwsh -NoProfile -File "${bridgeScriptsPath}" pool-run --pool <池名> --cwd "${(selected.scope?.project || '').replace(/\\/g, '/')}" --prompt-file "<提示词文件>" 调用本机 Antigravity 本地模型池）`
+  const projectFwd = (selected.scope?.project || '').replace(/\\/g, '/');
+  const hasPoolRun = Object.entries(route.agy_model_pools || {}).some(([, st]) => Boolean(st.review_model || st.default_model));
+  const poolInvokeHint = hasPoolRun
+    ? (extClaudeReady
+      ? `（用户点名 AGY 内置独立池时运行 pwsh -NoProfile -File "${bridgeScriptsPath}" pool-run --pool <池名> --cwd "${projectFwd}" --prompt-file "<提示词文件>" 调用本机 Antigravity 池；若改用外部已配置的自定义模型省额通道，请运行 claude-run，两者相互独立）`
+      : `（用户点名独立池审查/执行时，禁止调用外部未登录 CLI，直接运行 pwsh -NoProfile -File "${bridgeScriptsPath}" pool-run --pool <池名> --cwd "${projectFwd}" --prompt-file "<提示词文件>" 调用本机 Antigravity 本地模型池）`)
     : '';
+  const extClaudeModelLabel = extCfg.default_model || extStatus.active_model || '默认';
+  const extClaudeProviderPart = extStatus.provider_host ? ` @ ${extStatus.provider_host}` : '';
+  const extClaudeGuidanceLine = extClaudeReady
+    ? `外部 Claude CLI 省额通道：已就绪（模型=${extClaudeModelLabel}${extClaudeProviderPart}，不消耗 AGY/Codex 额度）；运行 \`pwsh -NoProfile -File "${bridgeScriptsPath}" claude-run --cwd "${projectFwd}" --prompt-file "<提示词>"\`（默认 \`--exec-mode plan\` 只读；改文件传 \`--exec-mode accept-edits\` 或 \`bypass\`；续聊传 \`--resume <session_id>\`），与 AGY 内置 \`pool-run --pool claude\` 独立区分。`
+    : null;
   const agyTargetPct = projectPolicy.agy_pacing?.target_utilization ?? 90;
   const agyBufferPct = Math.max(0, Math.round((100 - (projectPolicy.agy_pacing?.weekly_protect_used_percent ?? 90)) * 100) / 100);
   const agyDrainHours = projectPolicy.agy_pacing?.drain_window_hours ?? 24;
@@ -453,6 +479,7 @@ function contextHook(payload, projects, options = {}) {
     `AGY 低成本多子代理分层与保缓存：simple/research→${projectPolicy.agy_tiers.simple}，standard(默认)→${projectPolicy.agy_tiers.standard}，complex→${projectPolicy.agy_tiers.complex}，expert→${projectPolicy.agy_tiers.expert}；同模块内通过 send_message 长期复用同一个低成本子代理以维持高缓存命中率，避免高配主会话亲自跑长循环或每次小改冷启动新子代理；Codex 未达保护线时，极轻量机械任务优先 Codex simple；批量扇出用 run_workflow，并行写用 Workspace="share"，Git 串行收口。`,
     ...(hostMapParts.length ? [`AGY 本机主对话档位对照：${hostMapParts.join('，')}${projectPolicy.thinking_backups?.length ? `；顶配备用顺序：${projectPolicy.thinking_backups.join(' → ')}` : ''}（整段常规开发留 AGY 主对话执行时优先切 standard 档位）。`] : []),
     ...(poolLines.length ? [`AGY 独立模型池保护与本地直调：${poolLines.join('；')}${poolInvokeHint}。`] : []),
+    ...(extClaudeGuidanceLine ? [extClaudeGuidanceLine] : []),
     `求真与反附和红线：严禁盲目附和或迎合用户观点（禁用“你说得对”等顺应套话，用户陈述亦须实证，不符时直接出示反证）；严禁无依据随意下结论（一切结论必须绑定实查代码/日志/数据/测试事实）；凡未经证实的推测必须显式标注【假设】或【待验证假设】，严禁把假设写成事实。`,
     `编码与主代理必审门禁：严禁无依据硬编码（尤其是日期时间与环境常量，统一注入时钟基准或用相对偏移）；关键信息（外部接口原始 payload、核心阈值/PIT 公式、跨模块契约与子代理测试 diff）必须由主代理亲自回读审核；显式处理未使用/未激活(0%/null/纪元零值)及重置归零等特殊边界态。`,
     `任务缓存与临时产物规范：临时脚本、解析缓存与研究输出按全局/项目外部产物目录按项目与功能复用，阶段收尾及时清理 .tmp 无依赖文件；禁止向系统盘会话 scratch/ 堆积大文件或跨聊天重复缓存（browser_sandbox 等宿主强制目录除外）。`,

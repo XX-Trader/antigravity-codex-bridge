@@ -181,6 +181,19 @@ const DEFAULT_DIFF_REVIEW = Object.freeze({
   prefer_reviewer: 'auto'
 });
 
+const DEFAULT_EXTERNAL_CLAUDE = Object.freeze({
+  mode: 'auto',
+  allow_direct_cli: true,
+  binary: null,
+  default_exec_mode: 'plan',
+  disable_hooks: true,
+  disable_mcp: true,
+  default_model: null,
+  default_effort: null,
+  timeout_ms: 300000,
+  use_for_diff_review: false
+});
+
 const PARAM_CATALOG = Object.freeze([
   // 1. Global routing
   { key: 'default_mode', group: 'routing', type: 'enum', values: ['auto', 'agy', 'codex'], default: 'auto', unit: '', desc: '默认全局执行模式（auto 双引擎均衡 / agy 仅本地 / codex 仅 Codex）' },
@@ -293,7 +306,19 @@ const PARAM_CATALOG = Object.freeze([
   { key: 'diff_review.complex_min_changed_lines', group: 'diff_review', type: 'integer', min: 20, max: 5000, default: DEFAULT_DIFF_REVIEW.complex_min_changed_lines, unit: 'lines', desc: '升级为复杂/高风险大改（优先异构强模型审查）的新增业务源码行数门槛' },
   { key: 'diff_review.complex_min_changed_files', group: 'diff_review', type: 'integer', min: 2, max: 100, default: DEFAULT_DIFF_REVIEW.complex_min_changed_files, unit: 'files', desc: '升级为复杂/高风险大改（优先异构强模型审查）的含新增代码业务源码文件数门槛' },
   { key: 'diff_review.max_pullbacks_per_diff', group: 'diff_review', type: 'integer', min: 1, max: 5, default: DEFAULT_DIFF_REVIEW.max_pullbacks_per_diff, unit: 'times', desc: '同一 diff 指纹在 Stop 钩子最多触发拉回审查的次数' },
-  { key: 'diff_review.prefer_reviewer', group: 'diff_review', type: 'enum', values: ['auto', 'codex', 'subagent', 'pool'], default: DEFAULT_DIFF_REVIEW.prefer_reviewer, unit: '', desc: '推荐使用的零历史独立审查通道（auto 按改动复杂度与双端额度自动选择强模型）' }
+  { key: 'diff_review.prefer_reviewer', group: 'diff_review', type: 'enum', values: ['auto', 'codex', 'subagent', 'pool', 'external_claude'], default: DEFAULT_DIFF_REVIEW.prefer_reviewer, unit: '', desc: '推荐使用的零历史独立审查通道（auto 按改动复杂度与双端额度自动选择强模型）' },
+
+  // 12. External Claude CLI delegation (custom provider / cc-switch models)
+  { key: 'external_claude.mode', group: 'external_claude', type: 'enum', values: ['auto', 'enabled', 'disabled'], default: DEFAULT_EXTERNAL_CLAUDE.mode, unit: '', desc: '外部 Claude CLI 调用策略（auto 检测到外部配置即放行 / enabled 强制允许 / disabled 禁用）' },
+  { key: 'external_claude.allow_direct_cli', group: 'external_claude', type: 'boolean', default: DEFAULT_EXTERNAL_CLAUDE.allow_direct_cli, unit: '', desc: '在存在本地 claude 池时，是否同时允许在 Antigravity 中直接调用外部已配置的 claude CLI' },
+  { key: 'external_claude.binary', group: 'external_claude', type: 'string', nullable: true, default: DEFAULT_EXTERNAL_CLAUDE.binary, unit: '', desc: '可选手动指定外部 Claude CLI 可执行文件路径（null 为自动探测原生 claude.exe）' },
+  { key: 'external_claude.default_exec_mode', group: 'external_claude', type: 'enum', values: ['plan', 'accept-edits', 'dont-ask', 'auto', 'bypass'], default: DEFAULT_EXTERNAL_CLAUDE.default_exec_mode, unit: '', desc: 'Mode.ps1 claude-run 默认权限模式（默认 plan 只读）' },
+  { key: 'external_claude.disable_hooks', group: 'external_claude', type: 'boolean', default: DEFAULT_EXTERNAL_CLAUDE.disable_hooks, unit: '', desc: '无头调用外部 Claude CLI 时是否默认禁用用户交互 hooks（防语音通知/自动路由注入干扰）' },
+  { key: 'external_claude.disable_mcp', group: 'external_claude', type: 'boolean', default: DEFAULT_EXTERNAL_CLAUDE.disable_mcp, unit: '', desc: '无头调用外部 Claude CLI 时是否传 --strict-mcp-config 跳过多余 MCP 启动以加快响应' },
+  { key: 'external_claude.default_model', group: 'external_claude', type: 'string', nullable: true, default: DEFAULT_EXTERNAL_CLAUDE.default_model, unit: '', desc: '可选覆盖外部 Claude CLI 默认模型（null 表示继承 ~/.claude/settings.json 当前配置）' },
+  { key: 'external_claude.default_effort', group: 'external_claude', type: 'enum', values: ['low', 'medium', 'high', 'xhigh', 'max'], nullable: true, default: DEFAULT_EXTERNAL_CLAUDE.default_effort, unit: '', desc: '可选覆盖外部 Claude CLI 推理强度（null 表示继承外部 CLI 设置）' },
+  { key: 'external_claude.timeout_ms', group: 'external_claude', type: 'integer', min: 5000, max: 1800000, default: DEFAULT_EXTERNAL_CLAUDE.timeout_ms, unit: 'ms', desc: '单次无头外部 Claude CLI 调用超时上限（毫秒）' },
+  { key: 'external_claude.use_for_diff_review', group: 'external_claude', type: 'boolean', default: DEFAULT_EXTERNAL_CLAUDE.use_for_diff_review, unit: '', desc: '是否在自动 Diff 审查推荐通道中优先纳入外部 Claude CLI 省额通道' }
 ]);
 
 const PARAM_BY_KEY = Object.freeze(Object.fromEntries(PARAM_CATALOG.map(spec => [spec.key, spec])));
@@ -486,6 +511,7 @@ function buildDefaultTemplate() {
     context_guard: { ...DEFAULT_CONTEXT_GUARD },
     handoff: { ...DEFAULT_HANDOFF },
     diff_review: { ...DEFAULT_DIFF_REVIEW },
+    external_claude: { ...DEFAULT_EXTERNAL_CLAUDE },
     agy_model_pools: {},
     thinking_models: { general: null, quant: null, backups: [] },
     projects: {}
@@ -502,6 +528,7 @@ module.exports = {
   DEFAULT_CONTEXT_GUARD,
   DEFAULT_HANDOFF,
   DEFAULT_DIFF_REVIEW,
+  DEFAULT_EXTERNAL_CLAUDE,
   PARAM_CATALOG,
   PARAM_BY_KEY,
   PARAM_GROUPS,

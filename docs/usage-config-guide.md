@@ -4,7 +4,7 @@
 
 1. **Codex 侧**：执行档位分工（常规执行用轻量模型、改代码用主力模型、只读审核用顶配模型）、思考强度与普通模式配置；
 2. **Antigravity（AGY）侧**：主窗口模型选型、思考强度、多子代理 4 档映射、`routing-policy.json` 双引擎线性均衡；
-3. **Claude 独立模型池**：什么时候用 Claude、怎么选思考强度与角色、如何走本机 `Mode.ps1 pool-run` 避免误调未登录外部 CLI；
+3. **Claude 独立模型池与外部 Claude CLI 省额通道**：什么时候用内置 Claude 池（`Mode.ps1 pool-run`）、什么时候调用本机已配置的外部自定义模型 Claude CLI（`Mode.ps1 claude-run`，不消耗 AGY/Codex 额度）；
 4. **日常运维与升级重载清单**。
 
 > [!IMPORTANT]
@@ -166,8 +166,15 @@ default_subagent_reasoning_effort = "medium"
 pwsh -NoProfile -File scripts/Mode.ps1 pool-run --pool claude --cwd 'C:/work/my-project' --prompt-file 'D:/BridgeData/my-project/review/.tmp/claude-review-prompt.txt'
 ```
 
-> [!CAUTION]
-> 在 Antigravity 会话中严禁绕开本机模型池去调用未登录的外部独立 Claude CLI 或外部 MCP 包装脚本。
+> [!TIP]
+> 在 Antigravity 中需要区分两条通道：**AGY 内置池**（`Mode.ps1 pool-run --pool claude`）消耗本机 Antigravity 额度；**外部已配置 Claude CLI**（`Mode.ps1 claude-run`，复用用户 `~/.claude/settings.json` 或外部切换器中的自定义网关与模型）不消耗 AGY/Codex 额度，可在就绪后用于省额分析、只读核查或受控编码切片。仅当外部 CLI 尚未配置任何认证或 `external_claude.mode=disabled` 时，`PreToolUse` 才会继续拦截裸调外部未登录 CLI。
+>
+> ```pwsh
+> # 查看外部 Claude CLI 检测与策略状态（不输出密钥）
+> pwsh -NoProfile -File scripts/Mode.ps1 claude-status
+> # 调用外部已配置模型执行只读分析 / 多轮续聊
+> pwsh -NoProfile -File scripts/Mode.ps1 claude-run --cwd 'C:/work/my-project' --prompt '总结当前改动风险'
+> ```
 
 ### 4. `routing-policy.json` 完整脱敏模板
 
@@ -278,7 +285,7 @@ pwsh -NoProfile -File scripts/Mode.ps1 pool-run --pool claude --cwd 'C:/work/my-
   - 当 AGY 周用量超前线性目标 **$>10\%$** 时，仅发送**非阻塞提醒**（不拦截），同时 `auto` 路由会自动倾向把新事项派往更落后的 Codex；
   - 只有触及硬保护线（5h $\ge 88\%$ 或 7d $\ge 90\%$ 有效上限）时，才会由 `PreToolUse` 硬拦截重型写入/子代理并切回 Codex 兜底。
 - **单边 100% 耗尽交接**：Codex 100% 硬归零时自动解除原事项粘性锁定并免除 `strict` 审核门禁死锁，改由 AGY 接力；双边均 100% 归零时熔断暂停交用户处理。
-- **全项目通用与灵活直调（`apply_to_unregistered_projects: true`）**：除桥接仓库自身始终豁免外，开启该开关后，所有未登记 Codex 的 Antigravity 项目也会自动获得双引擎水位提醒、AGY 子代理防盲目降档、智能防死循环与禁调外部未登录 Claude CLI 保护，并且**默认允许直接在本机 Antigravity 执行、不强制走 Codex**（高水位仅给非阻塞提醒）；在任意项目中，用户随时可以显式点名指定或强制走 `agy` / `codex` / `claude` 池，不再受“非要哪个不可”的死锁限制。
+- **全项目通用与灵活直调（`apply_to_unregistered_projects: true`）**：除桥接仓库自身始终豁免外，开启该开关后，所有未登记 Codex 的 Antigravity 项目也会自动获得双引擎水位提醒、AGY 子代理防盲目降档、智能防死循环与未配置外部 CLI 误调保护，并且**默认允许直接在本机 Antigravity 执行、不强制走 Codex**（高水位仅给非阻塞提醒）；在任意项目中，用户随时可以显式点名指定或强制走 `agy` / `codex` / `claude` 池，或在已就绪时通过 `Mode.ps1 claude-run` 调用外部自定义模型通道，不再受“非要哪个不可”的死锁限制。
 
 ### 5. Antigravity 宿主设置建议（`~/.gemini/config/config.json` 关键字段）
 
@@ -339,6 +346,11 @@ pwsh -NoProfile -File scripts/Mode.ps1 params set --key agy_pacing.buffer_unlock
 pwsh -NoProfile -File scripts/Mode.ps1 params set --key agy_pacing.emergency_downgrade_enabled --value false
 pwsh -NoProfile -File scripts/Mode.ps1 params reset --key agy_probe.slow_oauth_grace_ms
 pwsh -NoProfile -File scripts/Mode.ps1 params export --out ./my-params.json
+
+# 10. 查看或配置外部 Claude CLI 省额通道，并通过受控无头模式调用外部已配置模型
+pwsh -NoProfile -File scripts/Mode.ps1 claude-status
+pwsh -NoProfile -File scripts/Mode.ps1 claude-status --mode auto --disable-hooks true --disable-mcp true
+pwsh -NoProfile -File scripts/Mode.ps1 claude-run --cwd 'C:/work/my-project' --exec-mode plan --prompt '只读检查模块边界'
 ```
 
 ---

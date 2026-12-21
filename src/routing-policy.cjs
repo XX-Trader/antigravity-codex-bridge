@@ -15,6 +15,7 @@ const {
   DEFAULT_CONTEXT_GUARD,
   DEFAULT_HANDOFF,
   DEFAULT_DIFF_REVIEW,
+  DEFAULT_EXTERNAL_CLAUDE,
   PARAM_CATALOG,
   PARAM_BY_KEY,
   PARAM_GROUPS,
@@ -25,6 +26,15 @@ const {
   buildDefaultTemplate,
   validateSafeTmpRoot
 } = require('./param-catalog.cjs');
+const {
+  VALID_EFFORTS: EXTERNAL_CLAUDE_EFFORTS,
+  inspectExternalClaudeConfig,
+  inspectExternalClaudeConfigCached,
+  normalizeExternalClaudeExecMode,
+  splitShellSegments,
+  isModeBridgeAllowedSegment,
+  runExternalClaudeTaskAsync
+} = require('./external-claude.cjs');
 
 const MODE_ALIASES = Object.freeze({
   auto: 'auto',
@@ -47,7 +57,8 @@ const CONTEXT_GUARD_MODES = new Set(['off', 'advisory', 'strict']);
 const HANDOFF_TITLE_STYLES = new Set(['hash', 'parens']);
 const HANDOFF_DATE_FOLDERS = new Set(['day', 'month']);
 const DIFF_REVIEW_MODES = new Set(['off', 'advisory', 'auto']);
-const DIFF_REVIEWER_PREFS = new Set(['auto', 'codex', 'subagent', 'pool']);
+const DIFF_REVIEWER_PREFS = new Set(['auto', 'codex', 'subagent', 'pool', 'external_claude']);
+const EXTERNAL_CLAUDE_MODES = new Set(['auto', 'enabled', 'disabled']);
 
 const round2 = value => Math.round(value * 100) / 100;
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
@@ -121,6 +132,7 @@ function defaultPolicy() {
     context_guard: { ...DEFAULT_CONTEXT_GUARD },
     handoff: { ...DEFAULT_HANDOFF },
     diff_review: { ...DEFAULT_DIFF_REVIEW },
+    external_claude: { ...DEFAULT_EXTERNAL_CLAUDE },
     subagent_cleanup: { enabled: true, max_pullbacks_per_set: 1 },
     orphan_task_guard: { enabled: true, error_stall_seconds: 30, idle_stall_seconds: 900, max_pullbacks_per_set: 1 },
     agy_model_pools: {},
@@ -512,6 +524,39 @@ function parsePolicy(raw) {
     }
     policy.diff_review = dr;
   }
+  if (raw.external_claude && typeof raw.external_claude === 'object' && !Array.isArray(raw.external_claude)) {
+    const ec = { ...base.external_claude };
+    if (typeof raw.external_claude.mode === 'string' && EXTERNAL_CLAUDE_MODES.has(raw.external_claude.mode.trim().toLowerCase())) {
+      ec.mode = raw.external_claude.mode.trim().toLowerCase();
+    }
+    if (raw.external_claude.allow_direct_cli !== undefined) {
+      ec.allow_direct_cli = Boolean(raw.external_claude.allow_direct_cli);
+    }
+    if (raw.external_claude.binary === null || raw.external_claude.binary === '') ec.binary = null;
+    else if (typeof raw.external_claude.binary === 'string' && raw.external_claude.binary.trim()) {
+      ec.binary = raw.external_claude.binary.trim().slice(0, 260);
+    }
+    if (typeof raw.external_claude.default_exec_mode === 'string' && raw.external_claude.default_exec_mode.trim()) {
+      try {
+        ec.default_exec_mode = normalizeExternalClaudeExecMode(raw.external_claude.default_exec_mode).exec_mode;
+      } catch {}
+    }
+    if (raw.external_claude.disable_hooks !== undefined) ec.disable_hooks = Boolean(raw.external_claude.disable_hooks);
+    if (raw.external_claude.disable_mcp !== undefined) ec.disable_mcp = Boolean(raw.external_claude.disable_mcp);
+    if (raw.external_claude.default_model === null || raw.external_claude.default_model === '') ec.default_model = null;
+    else if (typeof raw.external_claude.default_model === 'string' && raw.external_claude.default_model.trim()) {
+      ec.default_model = raw.external_claude.default_model.trim().slice(0, 120);
+    }
+    if (raw.external_claude.default_effort === null || raw.external_claude.default_effort === '') ec.default_effort = null;
+    else if (typeof raw.external_claude.default_effort === 'string' && EXTERNAL_CLAUDE_EFFORTS.has(raw.external_claude.default_effort.trim().toLowerCase())) {
+      ec.default_effort = raw.external_claude.default_effort.trim().toLowerCase();
+    }
+    if (typeof raw.external_claude.timeout_ms === 'number' && Number.isFinite(raw.external_claude.timeout_ms) && raw.external_claude.timeout_ms >= 5000 && raw.external_claude.timeout_ms <= 1800000) {
+      ec.timeout_ms = Math.floor(raw.external_claude.timeout_ms);
+    }
+    if (raw.external_claude.use_for_diff_review !== undefined) ec.use_for_diff_review = Boolean(raw.external_claude.use_for_diff_review);
+    policy.external_claude = ec;
+  }
   if (raw.subagent_cleanup && typeof raw.subagent_cleanup === 'object' && !Array.isArray(raw.subagent_cleanup)) {
     const sc = { ...base.subagent_cleanup };
     if (raw.subagent_cleanup.enabled !== undefined) sc.enabled = Boolean(raw.subagent_cleanup.enabled);
@@ -790,6 +835,7 @@ function resolveProjectPolicy(policy, projectScope) {
     context_guard: { ...base.context_guard },
     handoff: { ...base.handoff },
     diff_review: { ...base.diff_review },
+    external_claude: { ...base.external_claude },
     subagent_cleanup: { ...base.subagent_cleanup },
     orphan_task_guard: { ...base.orphan_task_guard },
     agy_model_pools: Object.fromEntries(Object.entries(base.agy_model_pools || {}).map(([k, v]) => [k, { ...v }])),
@@ -3225,14 +3271,17 @@ function findMatchingModelPool(text, projectPolicy) {
 
 function checkExternalPoolCliMisuse(toolName, args = {}, projectPolicy, options = {}) {
   if (!/(?:^|[_/.:-])run_command$/i.test(toolName || '')) return { blocked: false };
-  const cmd = String(args.CommandLine || args.command || '');
+  const cmd = String(args.CommandLine || args.commandLine || args.command || '');
   if (!cmd.trim() || /ALLOW_EXTERNAL_POOL_CLI/i.test(cmd)) return { blocked: false };
-  if (/Mode\.ps1|mode\.cjs/i.test(cmd) && /\bpool(?:-run)?\b/i.test(cmd)) return { blocked: false };
 
   const pools = Object.entries(projectPolicy?.agy_model_pools || {});
   if (!pools.length) return { blocked: false };
   const bridgeRoot = (options.bridgeRoot || path.resolve(__dirname, '..')).replace(/\\/g, '/');
   const projectRoot = (options.projectRoot || '<PROJECT_DIR>').replace(/\\/g, '/');
+  const extCfg = { ...DEFAULT_EXTERNAL_CLAUDE, ...(projectPolicy?.external_claude || {}) };
+
+  const segments = splitShellSegments(cmd).filter(seg => !isModeBridgeAllowedSegment(seg));
+  if (!segments.length) return { blocked: false };
 
   for (const [poolName, cfg] of pools) {
     const token = String(cfg.match || poolName).trim().toLowerCase();
@@ -3240,20 +3289,36 @@ function checkExternalPoolCliMisuse(toolName, args = {}, projectPolicy, options 
     const esc = escapeRegExp(token);
     const externalWrapperRe = new RegExp(`\\b${esc}_mcp_server(?:\\.py)?\\b|\\b${esc}-code\\b`, 'i');
     const standaloneCliRe = new RegExp(`(?:^|[;&|()\\s"'\\\\/])${esc}(?:\\.exe|\\.cmd|\\.ps1)?\\s+(?:-p\\b|--print\\b|mcp\\b|--output-format\\b)`, 'i');
-    if (externalWrapperRe.test(cmd) || standaloneCliRe.test(cmd)) {
+    if (segments.some(seg => externalWrapperRe.test(seg) || standaloneCliRe.test(seg))) {
+      if (token === 'claude' && extCfg.allow_direct_cli !== false) {
+        if (extCfg.mode === 'enabled') continue;
+        if (extCfg.mode === 'auto') {
+          const extStatus = inspectExternalClaudeConfigCached({
+            binary: extCfg.binary,
+            policy: projectPolicy,
+            ...(options.externalClaudeOptions || {})
+          });
+          if (extStatus.ready) continue;
+        }
+      }
       const modelHint = cfg.review_model || cfg.default_model || `<已配置${poolName}模型>`;
+      const extraClaudeHint = token === 'claude'
+        ? (extCfg.mode === 'disabled'
+          ? `\n（注意：当前 external_claude.mode=disabled，如需启用外部已配置模型 CLI 请先运行 Mode.ps1 claude-status --mode auto）`
+          : `\n（若希望改为调用外部第三方网关/自定义模型，请先在外部 Claude CLI / CC Switch 完成配置，再运行 Mode.ps1 claude-run）`)
+        : '';
       return {
         blocked: true,
         kind: 'local_pool_available',
         pool: poolName,
-        reason: `[LOCAL_POOL_AVAILABLE] 本机 Antigravity 已内置并配置了本地 "${poolName}" 模型池（默认审查模型：${modelHint}，直接共用当前 Antigravity 登录凭证与独立额度桶，无需外部 API Key），禁止在 Antigravity 中调用外部未登录的 ${token} CLI 或 ${token}_mcp_server 包装脚本！请直接改用受配额保护的本地模型池命令：\npwsh -NoProfile -File "${bridgeRoot}/scripts/Mode.ps1" pool-run --pool ${poolName} --cwd "${projectRoot}" --prompt-file "<UTF8提示词文件>"\n（默认 --exec-mode plan 只读审查，也支持直接传 --prompt "..."；或在聊天窗口左上角手动切换至本地 ${poolName} 模型）。`
+        reason: `[LOCAL_POOL_AVAILABLE] 本机 Antigravity 已内置并配置了本地 "${poolName}" 模型池（默认审查模型：${modelHint}，直接共用当前 Antigravity 登录凭证与独立额度桶，无需外部 API Key），未检测到已就绪的外部授权通道时，禁止调用外部未登录的 ${token} CLI 或 ${token}_mcp_server 包装脚本！请直接改用受配额保护的本地模型池命令：\npwsh -NoProfile -File "${bridgeRoot}/scripts/Mode.ps1" pool-run --pool ${poolName} --cwd "${projectRoot}" --prompt-file "<UTF8提示词文件>"\n（默认 --exec-mode plan 只读审查，也支持直接传 --prompt "..."；或在聊天窗口左上角手动切换至本地 ${poolName} 模型）。${extraClaudeHint}`
       };
     }
   }
   return { blocked: false };
 }
 
-function evaluateSubagentCall(args = {}, projectPolicy, currentHostModelName = '') {
+function evaluateSubagentCall(args = {}, projectPolicy, currentHostModelName = '', options = {}) {
   const typeName = String(args.TypeName || args.typeName || args.type_name || 'self').trim().toLowerCase();
   const modelKey = Object.hasOwn(args, 'Model') ? 'Model' : Object.hasOwn(args, 'model') ? 'model' : 'Model';
   const currentModel = typeof args[modelKey] === 'string' ? args[modelKey].trim() : '';
@@ -3273,9 +3338,19 @@ function evaluateSubagentCall(args = {}, projectPolicy, currentHostModelName = '
       note: `主会话当前已处于本地 ${hostPool.name} 模型池且子任务明确点名该池，保留 Model="inherit" 直接复用本地 ${hostPool.name} 池模型，不降档为 flash。`
     };
   }
-  const crossFamilyNote = (promptPool && (!hostPool || hostPool.name !== promptPool.name))
-    ? `提示：invoke_subagent 的枚举仅支持 Gemini 子档位或继承当前主窗口模型，无法跨家族切换到本地 ${promptPool.name} 池；若用户明确要求由本地 ${promptPool.name} 池审查/执行，请直接运行 scripts/Mode.ps1 pool-run --pool ${promptPool.name}（共用本机 Antigravity 账号，无需外部 CLI）。`
-    : null;
+  let crossFamilyNote = null;
+  if (promptPool && (!hostPool || hostPool.name !== promptPool.name)) {
+    const extCfg = { ...DEFAULT_EXTERNAL_CLAUDE, ...(projectPolicy?.external_claude || {}) };
+    const extStatus = (promptPool.token === 'claude' && extCfg.mode !== 'disabled')
+      ? inspectExternalClaudeConfigCached({ binary: extCfg.binary, policy: projectPolicy, ...(options.externalClaudeOptions || {}) })
+      : null;
+    if (promptPool.token === 'claude' && extStatus?.binary?.ok && (extStatus?.ready || extCfg.mode === 'enabled')) {
+      const extModel = extStatus?.active_model || extCfg.default_model || '默认配置模型';
+      crossFamilyNote = `提示：invoke_subagent 的枚举仅支持 Gemini 子档位或继承当前主窗口模型，无法跨家族切换到本地 ${promptPool.name} 池；如需用 AGY 内置 ${promptPool.name} 池请运行 scripts/Mode.ps1 pool-run --pool ${promptPool.name}（消耗 AGY 额度），如需用外部自定义模型省额通道（${extModel}，不消耗 AGY/Codex 额度）请运行 scripts/Mode.ps1 claude-run。`;
+    } else {
+      crossFamilyNote = `提示：invoke_subagent 的枚举仅支持 Gemini 子档位或继承当前主窗口模型，无法跨家族切换到本地 ${promptPool.name} 池；若用户明确要求由本地 ${promptPool.name} 池审查/执行，请直接运行 scripts/Mode.ps1 pool-run --pool ${promptPool.name}（共用本机 Antigravity 账号，无需外部 CLI）。`;
+    }
+  }
 
   const backupMatched = Array.isArray(projectPolicy.thinking_backups)
     && projectPolicy.thinking_backups.some(m => matchesConfiguredThinkingModel(roleAndPrompt, m));
@@ -5303,6 +5378,9 @@ module.exports = {
   evaluateAgyProbeHealth,
   runAgyPoolTaskAsync,
   checkExternalPoolCliMisuse,
+  inspectExternalClaudeConfig,
+  inspectExternalClaudeConfigCached,
+  runExternalClaudeTaskAsync,
   resolveSharedQuotaSnapshot,
   activeCodexTasks,
   cooldownActive,

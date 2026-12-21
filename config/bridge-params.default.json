@@ -116,6 +116,18 @@
     "max_pullbacks_per_diff": 1,
     "prefer_reviewer": "auto"
   },
+  "external_claude": {
+    "mode": "auto",
+    "allow_direct_cli": true,
+    "binary": null,
+    "default_exec_mode": "plan",
+    "disable_hooks": true,
+    "disable_mcp": true,
+    "default_model": null,
+    "default_effort": null,
+    "timeout_ms": 300000,
+    "use_for_diff_review": false
+  },
   "agy_model_pools": {},
   "thinking_models": {
     "general": null,

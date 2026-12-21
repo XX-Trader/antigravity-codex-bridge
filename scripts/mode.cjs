@@ -24,6 +24,8 @@ const {
   evaluateAgyProbeHealth,
   runAgyInteractiveLoginAsync,
   runAgyPoolTaskAsync,
+  inspectExternalClaudeConfig,
+  runExternalClaudeTaskAsync,
   readStaleQuotaCache,
   writeQuotaCache,
   activeCodexTasks,
@@ -34,6 +36,10 @@ const {
   resetParamValue,
   buildDefaultTemplate
 } = require('../src/routing-policy.cjs');
+const {
+  VALID_EFFORTS: EXTERNAL_CLAUDE_EFFORTS,
+  normalizeExternalClaudeExecMode
+} = require('../src/external-claude.cjs');
 const { defaultGuardStatePath, resetAgyGuard, readGuardQuotaCooldown } = require('../src/agy-guard.cjs');
 const { executeHandoff, recallHistory, cleanupConsumedEphemeralPromptFile, resolveHandoffDir, fetchConversationLifecycleSnapshot } = require('../src/handoff.cjs');
 const { buildReviewDiffPacket } = require('../src/diff-review-guard.cjs');
@@ -68,6 +74,8 @@ function usage() {
     '  agy-models [--standard NAME] [--complex NAME] [--expert NAME] [--clear] [--policy POLICY_JSON]',
     '  pool --name POOL [--match TEXT] [--review-model MODEL] [--default-model MODEL] [--weekly-protect PCT] [--drain-hours N] [--drain-protect PCT] [--unlock-hours N] [--5h-caution PCT] [--5h-protect PCT] [--tokens-5h N] [--tokens-7d N] [--weekly-used PCT] [--weekly-reset ISO] [--5h-used PCT] [--5h-reset ISO] [--clear-snapshot] [--remove]',
     '  pool-run --pool POOL [--model MODEL] [--exec-mode plan|auto|accept-edits] [--cwd ABS_PATH] [--conversation UUID] [--prompt TEXT | --prompt-file UTF8_FILE] [--force]',
+    '  claude-status [--mode auto|enabled|disabled] [--binary PATH | --clear-binary] [--exec-mode plan|accept-edits|dont-ask|auto|bypass] [--model MODEL | --clear-model] [--effort low|medium|high|xhigh|max | --clear-effort] [--disable-hooks true|false] [--disable-mcp true|false] [--allow-direct-cli true|false] [--use-for-diff-review true|false] [--timeout-ms N] [--policy POLICY_JSON]',
+    '  claude-run [--cwd ABS_PATH] (--prompt TEXT | --prompt-file UTF8_FILE) [--exec-mode plan|accept-edits|dont-ask|auto|bypass] [--model MODEL] [--effort low|medium|high|xhigh|max] [--resume SESSION_ID] [--ephemeral] [--add-dir DIRS] [--tools TOOLS] [--allowed-tools TOOLS] [--disallowed-tools TOOLS] [--append-system-prompt TEXT] [--max-budget-usd N] [--keep-hooks] [--keep-mcp] [--timeout-ms N] [--claude-bin PATH] [--force]',
     '  tier [--simple MODEL] [--standard MODEL] [--complex MODEL] [--expert MODEL] [--enforce-low-cost true|false]',
     '  cooldown --engine codex|agy --minutes N [--reason TEXT]',
     '  clear-cooldown --engine codex|agy',
@@ -83,7 +91,13 @@ function parseArgs(argv) {
   const command = argv[0] && !argv[0].startsWith('--') ? argv[0] : 'status';
   const rest = argv[0] && !argv[0].startsWith('--') ? argv.slice(1) : argv;
   const opts = { command };
-  const flags = new Set(['--refresh', '--clear', '--clear-snapshot', '--remove', '--include-offline', '--force', '--apply', '--handoffs-only', '--clean-merged-worktrees', '--all', '--deep', '--dry-run', '--mark-reviewed', '--archive-old', '--no-archive-old', '--help', '-h']);
+  const flags = new Set([
+    '--refresh', '--clear', '--clear-snapshot', '--remove', '--include-offline',
+    '--force', '--apply', '--handoffs-only', '--clean-merged-worktrees', '--all',
+    '--deep', '--dry-run', '--mark-reviewed', '--archive-old', '--no-archive-old',
+    '--ephemeral', '--keep-hooks', '--keep-mcp', '--clear-binary', '--clear-model', '--clear-effort',
+    '--help', '-h'
+  ]);
   let startIdx = 0;
   if (command === 'params' && rest[0] && !rest[0].startsWith('--')) {
     opts.action = rest[0];
@@ -204,6 +218,21 @@ async function run(argv) {
       refresh: opts.refresh === true
     });
     const policy = loadRoutingPolicy(policyFile, { forceReload: opts.refresh === true });
+    const extDetected = inspectExternalClaudeConfig({
+      binary: policy.external_claude?.binary || opts['claude-bin'],
+      policy,
+      claudeHomeDir: opts['claude-home'],
+      claudeSettingsPath: opts['claude-settings']
+    });
+    const externalClaudeSummary = {
+      policy: policy.external_claude,
+      ready: extDetected.ready,
+      configured: extDetected.configured,
+      active_model: extDetected.active_model,
+      provider_host: extDetected.provider_host,
+      is_third_party_provider: extDetected.is_third_party_provider,
+      binary_source: extDetected.binary?.source || 'not_found'
+    };
     const activeScopes = Array.isArray(settings.projects) ? settings.projects : (settings.project ? [settings] : []);
     const projects = activeScopes.map(p => {
       const eff = resolveProjectPolicy(policy, p);
@@ -218,6 +247,7 @@ async function run(argv) {
     });
     return JSON.stringify({
       ...report,
+      external_claude: externalClaudeSummary,
       projects,
       ...(settings.skipped_projects?.length ? { skipped_projects: settings.skipped_projects } : {})
     }, null, 2);
@@ -732,9 +762,150 @@ async function run(argv) {
     if (!res.ok) {
       process.exitCode = res.blocked ? 2 : 1;
     } else if (opts['prompt-file']) {
+      const resolvedHandoffDir = resolveHandoffDir(current, scope, cwd, { policyPath: policyFile });
       const handoffRoots = [
         current.handoff?.storage_dir,
         scope?.data ? path.join(scope.data, 'handoffs') : null,
+        resolvedHandoffDir ? path.dirname(resolvedHandoffDir) : null,
+        policyFile ? path.join(path.dirname(policyFile), 'handoffs') : null
+      ].filter(Boolean);
+      const cleaned = cleanupConsumedEphemeralPromptFile(path.resolve(opts['prompt-file']), handoffRoots);
+      if (cleaned.cleaned) res.cleaned_prompt_file = true;
+    }
+    return JSON.stringify(res, null, 2);
+  }
+
+  if (opts.command === 'claude-status' || opts.command === 'external-claude') {
+    const parseBoolFlag = (raw, flagName) => {
+      const s = String(raw).trim().toLowerCase();
+      if (['true', '1', 'yes', 'on'].includes(s)) return true;
+      if (['false', '0', 'no', 'off'].includes(s)) return false;
+      throw new Error(`--${flagName} must be true or false`);
+    };
+    const nextEc = { ...(current.external_claude || {}) };
+    let changed = false;
+    if (opts.mode !== undefined) {
+      const m = String(opts.mode).trim().toLowerCase();
+      if (!['auto', 'enabled', 'disabled'].includes(m)) throw new Error('--mode must be auto, enabled, or disabled');
+      nextEc.mode = m;
+      changed = true;
+    }
+    if (opts['clear-binary']) {
+      nextEc.binary = null;
+      changed = true;
+    } else if (opts.binary !== undefined) {
+      const b = String(opts.binary).trim();
+      nextEc.binary = b || null;
+      changed = true;
+    }
+    if (opts['exec-mode'] !== undefined) {
+      nextEc.default_exec_mode = normalizeExternalClaudeExecMode(opts['exec-mode']).exec_mode;
+      changed = true;
+    }
+    if (opts['clear-model']) {
+      nextEc.default_model = null;
+      changed = true;
+    } else if (opts.model !== undefined) {
+      nextEc.default_model = String(opts.model).trim() || null;
+      changed = true;
+    }
+    if (opts['clear-effort']) {
+      nextEc.default_effort = null;
+      changed = true;
+    } else if (opts.effort !== undefined) {
+      const e = String(opts.effort).trim().toLowerCase();
+      if (!EXTERNAL_CLAUDE_EFFORTS.has(e)) throw new Error('--effort must be low, medium, high, xhigh, or max');
+      nextEc.default_effort = e;
+      changed = true;
+    }
+    if (opts['disable-hooks'] !== undefined) {
+      nextEc.disable_hooks = parseBoolFlag(opts['disable-hooks'], 'disable-hooks');
+      changed = true;
+    }
+    if (opts['disable-mcp'] !== undefined) {
+      nextEc.disable_mcp = parseBoolFlag(opts['disable-mcp'], 'disable-mcp');
+      changed = true;
+    }
+    if (opts['allow-direct-cli'] !== undefined) {
+      nextEc.allow_direct_cli = parseBoolFlag(opts['allow-direct-cli'], 'allow-direct-cli');
+      changed = true;
+    }
+    if (opts['use-for-diff-review'] !== undefined) {
+      nextEc.use_for_diff_review = parseBoolFlag(opts['use-for-diff-review'], 'use-for-diff-review');
+      changed = true;
+    }
+    if (opts['timeout-ms'] !== undefined) {
+      const n = Number(opts['timeout-ms']);
+      if (!Number.isInteger(n) || n < 5000 || n > 1800000) throw new Error('--timeout-ms must be an integer in 5000..1800000');
+      nextEc.timeout_ms = n;
+      changed = true;
+    }
+    const effectivePolicy = changed ? saveRoutingPolicy(policyFile, { ...current, external_claude: nextEc }) : current;
+    const detected = inspectExternalClaudeConfig({
+      binary: effectivePolicy.external_claude?.binary || opts['claude-bin'],
+      policy: effectivePolicy,
+      claudeHomeDir: opts['claude-home'],
+      claudeSettingsPath: opts['claude-settings']
+    });
+    return JSON.stringify({
+      state: changed ? 'updated' : 'current',
+      policy_path: policyFile,
+      external_claude: effectivePolicy.external_claude,
+      detected
+    }, null, 2);
+  }
+
+  if (opts.command === 'claude-run') {
+    const cwd = opts.cwd ? path.resolve(opts.cwd) : (settings?.project || process.cwd());
+    const promptText = opts['prompt-file']
+      ? fs.readFileSync(path.resolve(opts['prompt-file']), 'utf8')
+      : (opts.prompt || '');
+    const resolvedScope = resolveScopeForPath(settings, cwd);
+    const scope = resolvedScope.matched
+      ? resolvedScope.scope
+      : { project: cwd, data: resolvedScope.scope?.data || null, review_category: 'general', unregistered: true };
+    const projectPolicy = resolveProjectPolicy(current, scope);
+    let parsedTimeoutMs;
+    if (opts['timeout-ms'] !== undefined) {
+      const n = Number(opts['timeout-ms']);
+      if (!Number.isInteger(n) || n < 1000 || n > 1800000) {
+        throw new Error('--timeout-ms must be an integer in 1000..1800000');
+      }
+      parsedTimeoutMs = n;
+    }
+    const res = await runExternalClaudeTaskAsync({
+      cwd,
+      prompt: promptText,
+      promptFile: opts['prompt-file'] ? path.resolve(opts['prompt-file']) : null,
+      execMode: opts['exec-mode'],
+      model: opts.model,
+      effort: opts.effort,
+      resume: opts.resume,
+      ephemeral: opts.ephemeral === true,
+      addDirs: opts['add-dir'],
+      tools: opts.tools,
+      allowedTools: opts['allowed-tools'],
+      disallowedTools: opts['disallowed-tools'],
+      appendSystemPrompt: opts['append-system-prompt'],
+      maxBudgetUsd: opts['max-budget-usd'],
+      disableHooks: opts['keep-hooks'] ? false : undefined,
+      disableMcp: opts['keep-mcp'] ? false : undefined,
+      timeoutMs: parsedTimeoutMs,
+      claudeBin: opts['claude-bin'],
+      binary: opts.binary,
+      force: opts.force === true,
+      projectPolicy,
+      claudeHomeDir: opts['claude-home'],
+      claudeSettingsPath: opts['claude-settings']
+    });
+    if (!res.ok) {
+      process.exitCode = res.blocked ? 2 : 1;
+    } else if (opts['prompt-file']) {
+      const resolvedHandoffDir = resolveHandoffDir(current, scope, cwd, { policyPath: policyFile });
+      const handoffRoots = [
+        current.handoff?.storage_dir,
+        scope?.data ? path.join(scope.data, 'handoffs') : null,
+        resolvedHandoffDir ? path.dirname(resolvedHandoffDir) : null,
         policyFile ? path.join(path.dirname(policyFile), 'handoffs') : null
       ].filter(Boolean);
       const cleaned = cleanupConsumedEphemeralPromptFile(path.resolve(opts['prompt-file']), handoffRoots);

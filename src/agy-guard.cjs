@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { saveAtomic, isAgyQuotaError } = require('./routing-policy.cjs');
+const { isExternalClaudeWriteCommand } = require('./external-claude.cjs');
 
 const WRITE_TOOL_RE = /(?:^|[_/.:-])(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|apply_patch)$/i;
 const DOC_ONLY_EXT_RE = /\.(?:md|markdown|txt|rst)$/i;
@@ -413,7 +414,7 @@ function checkAgyExecutionGate(payload, scope, projectPolicy, options = {}) {
   const convReviewOff = isConversationReviewDisabled(options.policyPath, scope, payload?.conversationId || null, options.contextGuardStateFile);
   const isSelfPlanReview = isPlanReviewSubagentCall(name, args);
   const isDocWrite = WRITE_TOOL_RE.test(name) && isDocOnlyWriteArgs(args);
-  const requiresWriteReview = !isSelfPlanReview && !isDocWrite && (WRITE_TOOL_RE.test(name) || /(?:^|[_/.:-])(?:invoke_subagent|run_workflow)$/i.test(name));
+  const requiresWriteReview = !isSelfPlanReview && !isDocWrite && (WRITE_TOOL_RE.test(name) || /(?:^|[_/.:-])(?:invoke_subagent|run_workflow)$/i.test(name) || isExternalClaudeWriteCommand(name, args, projectPolicy));
   const reviewLookupNeeded = !convReviewOff && (gateLevel === 'strict' || (gateLevel === 'advisory' && projectPolicy?.review_category === 'quant'));
   if (reviewLookupNeeded && requiresWriteReview) {
     const validHours = guardCfg.review_valid_hours ?? 12;
