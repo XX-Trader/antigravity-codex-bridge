@@ -126,7 +126,12 @@
     "default_model": null,
     "default_effort": null,
     "timeout_ms": 300000,
-    "use_for_diff_review": false
+    "use_for_diff_review": false,
+    "network_cooldown_minutes": 10,
+    "network_cooldown_threshold": 2,
+    "rate_limit_initial_seconds": 60,
+    "rate_limit_escalation_threshold": 3,
+    "forbidden_block_threshold": 2
   },
   "agy_model_pools": {},
   "thinking_models": {

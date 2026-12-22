@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 const { DEFAULT_EXTERNAL_CLAUDE } = require('./param-catalog.cjs');
 
@@ -226,6 +227,37 @@ function sanitizeProviderUrl(rawUrl) {
   }
 }
 
+function shortHash(text) {
+  return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex').slice(0, 16);
+}
+
+function buildConfigFingerprint({
+  providerHost,
+  activeModel,
+  apiKey,
+  authToken,
+  apiKeyHelper,
+  hasOauthCredentials,
+  settingsMtimeMs,
+  settingsSize,
+  credMtimeMs,
+  credSize
+}) {
+  const payload = JSON.stringify([
+    providerHost || '',
+    activeModel || '',
+    apiKey || '',
+    authToken || '',
+    apiKeyHelper || '',
+    Boolean(hasOauthCredentials),
+    Number.isFinite(settingsMtimeMs) ? settingsMtimeMs : 0,
+    Number.isFinite(settingsSize) ? settingsSize : 0,
+    Number.isFinite(credMtimeMs) ? credMtimeMs : 0,
+    Number.isFinite(credSize) ? credSize : 0
+  ]);
+  return shortHash(payload);
+}
+
 function readJsonSafe(filePath) {
   if (!filePath) return { exists: false, data: null, mtimeMs: null, size: null };
   try {
@@ -341,6 +373,18 @@ function inspectExternalClaudeConfig(options = {}) {
 
   const binary = resolveExternalClaudeBinary(options);
   const ready = Boolean(binary.ok && configured);
+  const configFingerprint = buildConfigFingerprint({
+    providerHost,
+    activeModel,
+    apiKey: nonEmpty(mergedEnv.ANTHROPIC_API_KEY) ? mergedEnv.ANTHROPIC_API_KEY.trim() : '',
+    authToken: nonEmpty(mergedEnv.ANTHROPIC_AUTH_TOKEN) ? mergedEnv.ANTHROPIC_AUTH_TOKEN.trim() : '',
+    apiKeyHelper: nonEmpty(settings.apiKeyHelper) ? settings.apiKeyHelper.trim() : '',
+    hasOauthCredentials,
+    settingsMtimeMs: settingsInfo.mtimeMs,
+    settingsSize: settingsInfo.size,
+    credMtimeMs: credInfo.mtimeMs,
+    credSize: credInfo.size
+  });
 
   return {
     ready,
@@ -356,6 +400,7 @@ function inspectExternalClaudeConfig(options = {}) {
     hooks_detected: hooksDetected,
     settings_exists: settingsInfo.exists,
     credentials_exists: credInfo.exists,
+    config_fingerprint: configFingerprint,
     home_dir: homeDir,
     settings_path: settingsPath,
     isolated_for_tests: isolated,
@@ -394,10 +439,13 @@ function inspectExternalClaudeConfigCached(options = {}) {
     String(envObj.APPDATA || ''),
     String(envObj.LOCALAPPDATA || ''),
     String(envObj.PATH || envObj.Path || ''),
-    Boolean(envObj.ANTHROPIC_API_KEY) ? '1' : '0',
-    Boolean(envObj.ANTHROPIC_AUTH_TOKEN) ? '1' : '0',
+    envObj.ANTHROPIC_API_KEY ? shortHash(envObj.ANTHROPIC_API_KEY) : '',
+    envObj.ANTHROPIC_AUTH_TOKEN ? shortHash(envObj.ANTHROPIC_AUTH_TOKEN) : '',
     String(envObj.ANTHROPIC_BASE_URL || ''),
     String(envObj.ANTHROPIC_MODEL || ''),
+    String(envObj.ANTHROPIC_DEFAULT_SONNET_MODEL || ''),
+    String(envObj.ANTHROPIC_DEFAULT_OPUS_MODEL || ''),
+    String(envObj.ANTHROPIC_DEFAULT_HAIKU_MODEL || ''),
     String(envObj.CLAUDE_CODE_EFFORT_LEVEL || '')
   ].join('|');
 
@@ -724,7 +772,7 @@ function redactSecretLikeText(text, extraSecrets = []) {
   let out = String(text || '')
     .replace(/\b(?:sk-ant-|sk-|cr_|AIza)[A-Za-z0-9._-]{8,}\b/g, '<REDACTED_KEY>')
     .replace(/Bearer\s+[A-Za-z0-9._-]{8,}/gi, 'Bearer <REDACTED_TOKEN>')
-    .replace(/\b(ANTHROPIC_(?:API_KEY|AUTH_TOKEN)|x-api-key|Authorization)\b\s*([:=])\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"',;}\r\n]+))/gi, '$1$2<REDACTED>')
+    .replace(/(["']?)\b(ANTHROPIC_(?:API_KEY|AUTH_TOKEN)|x-api-key|Authorization)\b\1\s*([:=])\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"',;}\r\n]+))/gi, '$1$2$1$3<REDACTED>')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b/g, '<REDACTED_JWT>');
   for (const secret of extraSecrets || []) {
     if (typeof secret === 'string' && secret.trim().length >= 8) {
@@ -817,7 +865,7 @@ function collectRuntimeSecrets(options = {}) {
   const collectFromObj = obj => {
     if (!obj || typeof obj !== 'object') return;
     for (const [k, v] of Object.entries(obj)) {
-      if (/(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET|PASSWORD)/i.test(k) && typeof v === 'string' && v.trim().length >= 8) {
+      if (/(?:API_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|REFRESH_?TOKEN|SECRET|PASSWORD)/i.test(k) && typeof v === 'string' && v.trim().length >= 8) {
         secrets.push(v.trim());
       }
     }
@@ -854,6 +902,654 @@ function buildIsolatedSpawnEnv(options = {}, testIsolated = false) {
     base.CLAUDE_CONFIG_DIR = path.dirname(path.resolve(options.claudeSettingsPath));
   }
   return base;
+}
+
+const HEALTH_STALE_LOCK_MS = 10000;
+const HEALTH_FAILURE_DECAY_MS = 3600000;
+const RATE_LIMIT_ESCALATION_SECONDS = Object.freeze([300, 600, 900, 1800]);
+const MAX_RATE_LIMIT_COOLDOWN_SECONDS = 1800;
+const MIN_RETRY_AFTER_SECONDS = 10;
+const MAX_RETRY_AFTER_SECONDS = 600;
+
+const HTTP_STATUS_CONTEXT_RE = /(?:^|[\s(\[{,:])(?:api\s+error|http(?:\/\d+(?:\.\d+)?)?|status(?:\s*_?\s*code)?|error(?:\s*_?\s*code)?|response(?:\s*status)?|returned(?:\s+http)?|failed\s+with(?:\s+status)?|code)\s*[:=\s(\[]+\s*(400|401|402|403|404|408|429|500|502|503|504|520|522|524)\b(?![.\-]\d)/gi;
+const HTTP_STATUS_PHRASE_RE = /(?:^|[\r\n]\s*|\[\s*|"status"\s*:\s*)(400|401|402|403|404|408|429|500|502|503|504|520|522|524)\b(?![.\-]\d)(?:\s*(?:bad request|unauthorized|payment required|forbidden|not found|request timeout|too many requests|rate limit|internal server error|bad gateway|service unavailable|gateway timeout|cloudflare|\]|\}|$|:))/gi;
+
+const HARD_BLOCK_TEXT_RE = /(?:insufficient[_\s-]*(?:balance|quota|credits?)|credit\s+balance(?:\s+is\s+(?:too\s+low|insufficient))?|balance\s+(?:is\s+)?(?:insufficient|too\s+low)|payment\s+required|billing(?:[_\s-]*(?:error|disabled|inactive|required|limit|hard_limit))|account\s*(?:suspended|disabled|deactivated)|(?:api[_\s-]?key|key|token)\s*(?:revoked|expired|invalid)|invalid[_\s-]*(?:api[_\s-]?key|x-api-key|auth[_\s-]?token|credentials?)|authentication[_\s-]*(?:error|failed)|\bunauthorized\b|欠费|余额不足|额度已用尽|账户已停用|账户被冻结|密钥无效|未授权)/i;
+const FORBIDDEN_AUTH_CUE_RE = /(?:account|billing|balance|credit|suspended|revoked|disabled|invalid|api[_\s-]?key|token|auth|欠费|余额|停用|冻结|禁用|密钥)/i;
+const RATE_LIMIT_TEXT_RE = /(?:rate[_\s-]?limit(?:_error)?|too\s+many\s+requests|\b(?:rpm|tpm)\s*limit|throttl(?:ed|ing)|concurrency\s+limit|请求过于频繁|触发限流|并发超限)/i;
+const TRANSIENT_NETWORK_TEXT_RE = /(?:\b(?:ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|EPIPE)\b|socket\s+hang\s+up|network\s+error|fetch\s+failed|overloaded(?:_error)?|service\s+unavailable|bad\s+gateway|gateway\s+timeout|internal\s+server\s+error|request\s+timeout|upstream\s+connect\s+error|connection\s+(?:reset|refused)|timed\s+out)/i;
+
+function defaultExternalClaudeHealthPath(policyPath, scope = null) {
+  if (typeof policyPath === 'string' && policyPath.trim()) {
+    return path.join(path.dirname(path.resolve(policyPath.trim())), 'external-claude-health.json');
+  }
+  const dataRoot = typeof scope === 'string' ? scope : scope?.data;
+  if (typeof dataRoot === 'string' && dataRoot.trim()) {
+    return path.join(path.resolve(dataRoot.trim()), 'external-claude-health.json');
+  }
+  return null;
+}
+
+function healthProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error.code === 'EPERM'; }
+}
+
+function sleepSyncMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(1, ms));
+}
+
+function saveHealthAtomic(filePath, data) {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${Math.random().toString(16).slice(2, 10)}`;
+  const body = JSON.stringify(data, null, 2);
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmp, body, 'utf8');
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        fs.renameSync(tmp, filePath);
+        renamed = true;
+        break;
+      } catch (err) {
+        if (!['EPERM', 'EACCES', 'EBUSY'].includes(err?.code) || attempt === 3) throw err;
+        sleepSyncMs(12 * (attempt + 1));
+      }
+    }
+  } finally {
+    if (!renamed) {
+      try { fs.unlinkSync(tmp); } catch {}
+    }
+  }
+}
+
+function withHealthFileLock(filePath, fn, timeoutMs = 3000) {
+  if (!filePath) return fn();
+  const lockFile = `${filePath}.lock`;
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  const lockToken = `${process.pid}:${Date.now()}:${Math.random().toString(16).slice(2, 10)}`;
+  let acquired = false;
+  while (true) {
+    try {
+      const fd = fs.openSync(lockFile, 'wx');
+      try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), token: lockToken }), 'utf8'); }
+      finally { fs.closeSync(fd); }
+      acquired = true;
+      break;
+    } catch (error) {
+      if (!['EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) {
+        throw error;
+      }
+      if (error?.code === 'EEXIST') {
+        let removedStale = false;
+        try {
+          const info = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+          const stale = (info?.pid && !healthProcessAlive(info.pid)) || (Number.isFinite(info?.at) && Date.now() - info.at > HEALTH_STALE_LOCK_MS);
+          if (stale) {
+            try { fs.unlinkSync(lockFile); removedStale = true; } catch {}
+          }
+        } catch {
+          try {
+            const st = fs.statSync(lockFile);
+            if (Date.now() - st.mtimeMs > HEALTH_STALE_LOCK_MS) {
+              try { fs.unlinkSync(lockFile); removedStale = true; } catch {}
+            }
+          } catch {}
+        }
+        if (removedStale && Date.now() < deadline) continue;
+      }
+      if (Date.now() >= deadline) break;
+      sleepSyncMs(10);
+    }
+  }
+  if (!acquired) {
+    throw new Error(`Timed out acquiring external Claude health lock: ${lockFile}`);
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      const info = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+      if (info?.token === lockToken) {
+        fs.unlinkSync(lockFile);
+      }
+    } catch {}
+  }
+}
+
+function defaultHealthDoc(configInfo = null) {
+  return {
+    schema: 1,
+    status: 'healthy',
+    kind: null,
+    reason: null,
+    cooldown_until: null,
+    rate_limit_cooldown_until: null,
+    consecutive_network_failures: 0,
+    consecutive_rate_limits: 0,
+    consecutive_403: 0,
+    config_fingerprint: configInfo?.config_fingerprint || null,
+    provider_host: configInfo?.provider_host || null,
+    active_model: configInfo?.active_model || null,
+    last_success_at: null,
+    last_failure_at: null,
+    last_error_at: null,
+    last_error_category: null,
+    last_error_excerpt: null,
+    auto_unblocked_at: null,
+    auto_unblocked_reason: null,
+    reset_at: null,
+    reset_reason: null,
+    updated_at: null
+  };
+}
+
+function loadHealthDocSafe(filePath, configInfo = null) {
+  const base = defaultHealthDoc(configInfo);
+  if (!filePath || !isRegularFile(filePath)) return base;
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+    const status = ['healthy', 'cooldown', 'blocked'].includes(raw.status) ? raw.status : 'healthy';
+    return {
+      ...base,
+      status,
+      kind: typeof raw.kind === 'string' ? raw.kind : null,
+      reason: typeof raw.reason === 'string' ? raw.reason : null,
+      cooldown_until: typeof raw.cooldown_until === 'string' ? raw.cooldown_until : null,
+      rate_limit_cooldown_until: typeof raw.rate_limit_cooldown_until === 'string' ? raw.rate_limit_cooldown_until : null,
+      consecutive_network_failures: Number.isInteger(raw.consecutive_network_failures) && raw.consecutive_network_failures >= 0 ? raw.consecutive_network_failures : 0,
+      consecutive_rate_limits: Number.isInteger(raw.consecutive_rate_limits) && raw.consecutive_rate_limits >= 0 ? raw.consecutive_rate_limits : 0,
+      consecutive_403: Number.isInteger(raw.consecutive_403) && raw.consecutive_403 >= 0 ? raw.consecutive_403 : 0,
+      config_fingerprint: typeof raw.config_fingerprint === 'string' ? raw.config_fingerprint : null,
+      provider_host: typeof raw.provider_host === 'string' ? raw.provider_host : null,
+      active_model: typeof raw.active_model === 'string' ? raw.active_model : null,
+      last_success_at: typeof raw.last_success_at === 'string' ? raw.last_success_at : null,
+      last_failure_at: typeof raw.last_failure_at === 'string' ? raw.last_failure_at : null,
+      last_error_at: typeof raw.last_error_at === 'string' ? raw.last_error_at : null,
+      last_error_category: typeof raw.last_error_category === 'string' ? raw.last_error_category : null,
+      last_error_excerpt: typeof raw.last_error_excerpt === 'string' ? raw.last_error_excerpt : null,
+      auto_unblocked_at: typeof raw.auto_unblocked_at === 'string' ? raw.auto_unblocked_at : null,
+      auto_unblocked_reason: typeof raw.auto_unblocked_reason === 'string' ? raw.auto_unblocked_reason : null,
+      reset_at: typeof raw.reset_at === 'string' ? raw.reset_at : null,
+      reset_reason: typeof raw.reset_reason === 'string' ? raw.reset_reason : null,
+      updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : null
+    };
+  } catch {
+    return base;
+  }
+}
+
+function extractHttpStatusCodes(text) {
+  const codes = new Set();
+  const src = String(text || '');
+  if (!src) return codes;
+  for (const re of [HTTP_STATUS_CONTEXT_RE, HTTP_STATUS_PHRASE_RE]) {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      if (m[1]) codes.add(m[1]);
+    }
+  }
+  return codes;
+}
+
+function extractRetryAfterSeconds(text) {
+  const src = String(text || '');
+  if (!src) return null;
+  let m = src.match(/retry[-_ ]?after\s*[:=\s]+\s*(\d+)\b/i);
+  if (m) {
+    const raw = Number(m[1]);
+    if (Number.isFinite(raw) && raw > 0) {
+      return Math.max(MIN_RETRY_AFTER_SECONDS, Math.min(MAX_RETRY_AFTER_SECONDS, Math.round(raw)));
+    }
+  }
+  m = src.match(/retry(?:\s+again)?\s+in\s+(\d+)\s*(?:(m(?:in(?:utes?)?)?)|(s(?:ec(?:onds?)?)?))\b/i);
+  if (m) {
+    const raw = Number(m[1]) * (m[2] ? 60 : 1);
+    if (Number.isFinite(raw) && raw > 0) {
+      return Math.max(MIN_RETRY_AFTER_SECONDS, Math.min(MAX_RETRY_AFTER_SECONDS, Math.round(raw)));
+    }
+  }
+  return null;
+}
+
+function makeShortExcerpt(text, extraSecrets = []) {
+  return redactSecretLikeText(String(text || '').replace(/\s+/g, ' ').trim(), extraSecrets).slice(0, 240) || null;
+}
+
+function classifyExternalClaudeFailure(outcome = {}, extraSecrets = []) {
+  if (outcome?.ok === true) {
+    return { category: 'ok', kind: null, reason: null, retry_after_seconds: null };
+  }
+  const rawText = [outcome.error, outcome.response, outcome.stderr_excerpt, outcome.stderr].filter(Boolean).join('\n');
+  const codes = extractHttpStatusCodes(rawText);
+  const excerpt = makeShortExcerpt(rawText, extraSecrets) || outcome.kind || 'unknown_error';
+
+  const is401 = codes.has('401');
+  const is402 = codes.has('402');
+  const is403 = codes.has('403') || /\bforbidden\b/i.test(rawText);
+  const is429 = codes.has('429') || RATE_LIMIT_TEXT_RE.test(rawText);
+
+  if (is401 || is402 || HARD_BLOCK_TEXT_RE.test(rawText) || (is403 && FORBIDDEN_AUTH_CUE_RE.test(rawText))) {
+    const tag = is401 ? 'HTTP 401' : (is402 ? 'HTTP 402' : (is403 ? 'HTTP 403 鉴权/账户受限' : '账务或鉴权异常'));
+    return {
+      category: 'hard_block',
+      kind: 'hard_block',
+      reason: `${tag}：${excerpt.slice(0, 140)}`,
+      retry_after_seconds: null
+    };
+  }
+
+  if (is429) {
+    const retryAfter = extractRetryAfterSeconds(rawText);
+    return {
+      category: 'rate_limit',
+      kind: 'rate_limit',
+      reason: `触发上游限流（429）：${excerpt.slice(0, 140)}`,
+      retry_after_seconds: retryAfter
+    };
+  }
+
+  if (is403) {
+    return {
+      category: 'forbidden_403',
+      kind: 'forbidden_403',
+      reason: `HTTP 403 拒绝访问：${excerpt.slice(0, 140)}`,
+      retry_after_seconds: null
+    };
+  }
+
+  const transientHttp = ['408', '500', '502', '503', '504', '520', '522', '524'].find(c => codes.has(c));
+  if (outcome?.timed_out === true || outcome?.kind === 'timeout' || transientHttp || TRANSIENT_NETWORK_TEXT_RE.test(rawText)) {
+    const label = outcome?.timed_out || outcome?.kind === 'timeout'
+      ? '请求超时'
+      : (transientHttp ? `HTTP ${transientHttp}` : '网络连接/过载异常');
+    return {
+      category: 'transient_network',
+      kind: 'transient_network',
+      reason: `${label}：${excerpt.slice(0, 140)}`,
+      retry_after_seconds: null
+    };
+  }
+
+  return {
+    category: 'client_error',
+    kind: 'client_error',
+    reason: `请求参数或本地执行错误：${excerpt.slice(0, 140)}`,
+    retry_after_seconds: null
+  };
+}
+
+function toPublicHealthView(doc, options = {}) {
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const base = doc || defaultHealthDoc();
+  const status = options.status ?? base.status ?? 'healthy';
+  const available = options.available !== undefined ? options.available : status === 'healthy';
+  const cooldownUntil = options.cooldown_until !== undefined ? options.cooldown_until : (status === 'cooldown' ? base.cooldown_until : null);
+  let remainingSeconds = options.remaining_seconds !== undefined ? options.remaining_seconds : 0;
+  if (status === 'cooldown' && options.remaining_seconds === undefined) {
+    const untilMs = cooldownUntil ? Date.parse(cooldownUntil) : NaN;
+    remainingSeconds = Number.isFinite(untilMs) && untilMs > nowMs ? Math.max(1, Math.ceil((untilMs - nowMs) / 1000)) : 0;
+  } else if (status === 'blocked' && options.remaining_seconds === undefined) {
+    remainingSeconds = null;
+  }
+
+  return {
+    schema: 1,
+    status,
+    available,
+    kind: options.kind !== undefined ? options.kind : (status === 'healthy' ? null : (base.kind || null)),
+    reason: options.reason !== undefined ? options.reason : (status === 'healthy' ? null : (base.reason || null)),
+    cooldown_until: status === 'cooldown' ? cooldownUntil : null,
+    remaining_seconds: remainingSeconds,
+    cooldown_expired: Boolean(options.cooldown_expired),
+    consecutive_network_failures: base.consecutive_network_failures || 0,
+    consecutive_rate_limits: base.consecutive_rate_limits || 0,
+    consecutive_403: base.consecutive_403 || 0,
+    config_fingerprint: base.config_fingerprint || null,
+    provider_host: base.provider_host || null,
+    active_model: base.active_model || null,
+    last_success_at: base.last_success_at || null,
+    last_failure_at: base.last_failure_at || null,
+    last_error_at: base.last_error_at || null,
+    last_error_category: base.last_error_category || null,
+    last_error_excerpt: base.last_error_excerpt || null,
+    auto_unblocked: Boolean(options.auto_unblocked),
+    auto_unblocked_reason: options.auto_unblocked_reason !== undefined ? options.auto_unblocked_reason : null,
+    auto_unblocked_at: base.auto_unblocked_at || null,
+    reset_at: base.reset_at || null,
+    reset_reason: base.reset_reason || null,
+    updated_at: base.updated_at || null,
+    ...(options.recorded !== undefined ? { recorded: Boolean(options.recorded) } : {}),
+    ...(options.category !== undefined ? { category: options.category } : {})
+  };
+}
+
+function applyStaleStreakDecay(doc, nowMs) {
+  if (doc.status === 'blocked') return;
+  const untilMs = doc.cooldown_until ? Date.parse(doc.cooldown_until) : NaN;
+  const cooldownActive = doc.status === 'cooldown' && Number.isFinite(untilMs) && untilMs > nowMs;
+  if (cooldownActive) return;
+  const lastFailMs = doc.last_failure_at ? Date.parse(doc.last_failure_at) : NaN;
+  const cooldownLongExpired = Number.isFinite(untilMs) && untilMs <= nowMs && (nowMs - untilMs > HEALTH_FAILURE_DECAY_MS);
+  const staleWithoutCooldown = doc.status === 'healthy' && Number.isFinite(lastFailMs) && (nowMs - lastFailMs > HEALTH_FAILURE_DECAY_MS);
+  if (cooldownLongExpired || staleWithoutCooldown) {
+    doc.consecutive_network_failures = 0;
+    doc.consecutive_rate_limits = 0;
+    doc.consecutive_403 = 0;
+  }
+}
+
+function evaluateExternalClaudeHealth(healthFile, configInfo = null, extCfg = null, nowMs = Date.now()) {
+  const effectiveNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  if (!healthFile || !isRegularFile(healthFile)) {
+    return toPublicHealthView(defaultHealthDoc(configInfo), { nowMs: effectiveNow });
+  }
+
+  let doc = loadHealthDocSafe(healthFile, configInfo);
+  const curFp = configInfo?.config_fingerprint || null;
+  const docFp = doc.config_fingerprint || null;
+  const configChanged = Boolean(curFp && docFp && curFp !== docFp);
+
+  if (configChanged) {
+    let resetView = null;
+    try {
+      resetView = withHealthFileLock(healthFile, () => {
+        const latest = loadHealthDocSafe(healthFile, configInfo);
+        const latestChanged = Boolean(curFp && latest.config_fingerprint && curFp !== latest.config_fingerprint);
+        if (!latestChanged) return null;
+        const latestWasConstrained = latest.status === 'blocked' || latest.status === 'cooldown';
+        const nowIso = new Date(effectiveNow).toISOString();
+        const next = {
+          ...latest,
+          status: 'healthy',
+          kind: null,
+          reason: null,
+          cooldown_until: null,
+          rate_limit_cooldown_until: null,
+          consecutive_network_failures: 0,
+          consecutive_rate_limits: 0,
+          consecutive_403: 0,
+          last_error_category: null,
+          last_error_excerpt: null,
+          last_failure_at: null,
+          last_error_at: null,
+          config_fingerprint: curFp,
+          provider_host: configInfo?.provider_host ?? null,
+          active_model: configInfo?.active_model ?? null,
+          ...(latestWasConstrained ? {
+            auto_unblocked_at: nowIso,
+            auto_unblocked_reason: 'config_changed'
+          } : {}),
+          updated_at: nowIso
+        };
+        saveHealthAtomic(healthFile, next);
+        return toPublicHealthView(next, {
+          nowMs: effectiveNow,
+          auto_unblocked: latestWasConstrained,
+          auto_unblocked_reason: latestWasConstrained ? 'config_changed' : null
+        });
+      });
+    } catch {}
+    if (resetView) return resetView;
+    doc = loadHealthDocSafe(healthFile, configInfo);
+  }
+
+  if (doc.status === 'cooldown') {
+    const untilMs = doc.cooldown_until ? Date.parse(doc.cooldown_until) : NaN;
+    if (Number.isFinite(untilMs) && untilMs > effectiveNow) {
+      return toPublicHealthView(doc, {
+        nowMs: effectiveNow,
+        status: 'cooldown',
+        available: false,
+        cooldown_until: new Date(untilMs).toISOString(),
+        remaining_seconds: Math.max(1, Math.ceil((untilMs - effectiveNow) / 1000))
+      });
+    }
+    return toPublicHealthView(doc, {
+      nowMs: effectiveNow,
+      status: 'healthy',
+      available: true,
+      kind: null,
+      reason: null,
+      cooldown_until: null,
+      remaining_seconds: 0,
+      cooldown_expired: true
+    });
+  }
+
+  if (doc.status === 'blocked') {
+    return toPublicHealthView(doc, {
+      nowMs: effectiveNow,
+      status: 'blocked',
+      available: false,
+      remaining_seconds: null
+    });
+  }
+
+  return toPublicHealthView(doc, {
+    nowMs: effectiveNow,
+    status: 'healthy',
+    available: true,
+    remaining_seconds: 0
+  });
+}
+
+function recordExternalClaudeOutcome(healthFile, outcome, configInfo = null, extCfg = null, nowMs = Date.now(), extraSecrets = []) {
+  const effectiveNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const cfg = { ...DEFAULT_EXTERNAL_CLAUDE, ...(extCfg || {}) };
+  const classified = classifyExternalClaudeFailure(outcome, extraSecrets);
+
+  if (!healthFile) {
+    return toPublicHealthView(defaultHealthDoc(configInfo), {
+      nowMs: effectiveNow,
+      recorded: false,
+      category: classified.category
+    });
+  }
+
+  return withHealthFileLock(healthFile, () => {
+    const nowIso = new Date(effectiveNow).toISOString();
+    const next = loadHealthDocSafe(healthFile, configInfo);
+    const curFp = configInfo?.config_fingerprint || null;
+
+    if (curFp && next.config_fingerprint && curFp !== next.config_fingerprint) {
+      next.consecutive_network_failures = 0;
+      next.consecutive_rate_limits = 0;
+      next.consecutive_403 = 0;
+      next.rate_limit_cooldown_until = null;
+      if (next.status === 'blocked' || next.status === 'cooldown') {
+        next.status = 'healthy';
+        next.kind = null;
+        next.reason = null;
+        next.cooldown_until = null;
+        next.auto_unblocked_at = nowIso;
+        next.auto_unblocked_reason = 'config_changed';
+      }
+    }
+
+    if (curFp) next.config_fingerprint = curFp;
+    if (configInfo?.provider_host !== undefined) next.provider_host = configInfo.provider_host || null;
+    if (configInfo?.active_model !== undefined) next.active_model = configInfo.active_model || null;
+
+    const prevUntilMs = next.cooldown_until ? Date.parse(next.cooldown_until) : NaN;
+    const prevCooldownActive = next.status === 'cooldown' && Number.isFinite(prevUntilMs) && prevUntilMs > effectiveNow;
+    const prevKind = next.kind;
+    const prevRlUntilMs = next.rate_limit_cooldown_until ? Date.parse(next.rate_limit_cooldown_until) : NaN;
+    applyStaleStreakDecay(next, effectiveNow);
+
+    if (next.status === 'cooldown' && !prevCooldownActive) {
+      next.status = 'healthy';
+      next.kind = null;
+      next.reason = null;
+      next.cooldown_until = null;
+      next.rate_limit_cooldown_until = null;
+    }
+
+    const excerpt = classified.category === 'ok'
+      ? null
+      : makeShortExcerpt([outcome?.error, outcome?.response, outcome?.stderr_excerpt, outcome?.stderr].filter(Boolean).join(' '), extraSecrets);
+
+    if (classified.category === 'ok') {
+      next.status = 'healthy';
+      next.kind = null;
+      next.reason = null;
+      next.cooldown_until = null;
+      next.rate_limit_cooldown_until = null;
+      next.consecutive_network_failures = 0;
+      next.consecutive_rate_limits = 0;
+      next.consecutive_403 = 0;
+      next.last_success_at = nowIso;
+    } else if (classified.category === 'client_error') {
+      next.last_error_at = nowIso;
+      next.last_error_category = 'client_error';
+      next.last_error_excerpt = excerpt;
+    } else if (classified.category === 'hard_block') {
+      next.status = 'blocked';
+      next.kind = 'hard_block';
+      next.reason = classified.reason;
+      next.cooldown_until = null;
+      next.rate_limit_cooldown_until = null;
+      next.last_failure_at = nowIso;
+      next.last_error_at = nowIso;
+      next.last_error_category = 'hard_block';
+      next.last_error_excerpt = excerpt;
+    } else if (classified.category === 'forbidden_403') {
+      next.consecutive_403 += 1;
+      next.last_failure_at = nowIso;
+      next.last_error_at = nowIso;
+      next.last_error_category = 'forbidden_403';
+      next.last_error_excerpt = excerpt;
+      const threshold = Number.isInteger(cfg.forbidden_block_threshold) && cfg.forbidden_block_threshold >= 1 ? cfg.forbidden_block_threshold : 2;
+      if (next.consecutive_403 >= threshold) {
+        next.status = 'blocked';
+        next.kind = 'forbidden_403';
+        next.cooldown_until = null;
+        next.rate_limit_cooldown_until = null;
+        next.reason = `连续 ${next.consecutive_403} 次 HTTP 403，已自动屏蔽：${excerpt || 'Forbidden'}`;
+      } else if (next.status !== 'blocked') {
+        const waitSec = Number.isInteger(cfg.rate_limit_initial_seconds) && cfg.rate_limit_initial_seconds >= 10 ? cfg.rate_limit_initial_seconds : 60;
+        const candidateMs = effectiveNow + waitSec * 1000;
+        const targetMs = Math.max(prevCooldownActive ? prevUntilMs : 0, candidateMs);
+        next.status = 'cooldown';
+        next.cooldown_until = new Date(targetMs).toISOString();
+        if (!prevCooldownActive || candidateMs >= prevUntilMs) {
+          next.kind = 'forbidden_403';
+          next.reason = `HTTP 403（${next.consecutive_403}/${threshold}），短冷却 ${waitSec}s 后可重试；连续达 ${threshold} 次将自动屏蔽。`;
+        }
+      }
+    } else if (classified.category === 'transient_network') {
+      next.consecutive_network_failures += 1;
+      next.last_failure_at = nowIso;
+      next.last_error_at = nowIso;
+      next.last_error_category = 'transient_network';
+      next.last_error_excerpt = excerpt;
+      const threshold = Number.isInteger(cfg.network_cooldown_threshold) && cfg.network_cooldown_threshold >= 1 ? cfg.network_cooldown_threshold : 2;
+      const cooldownMins = Number.isInteger(cfg.network_cooldown_minutes) && cfg.network_cooldown_minutes >= 1 ? cfg.network_cooldown_minutes : 10;
+      if (next.consecutive_network_failures >= threshold && next.status !== 'blocked') {
+        const candidateMs = effectiveNow + cooldownMins * 60000;
+        const targetMs = Math.max(prevCooldownActive ? prevUntilMs : 0, candidateMs);
+        next.status = 'cooldown';
+        next.cooldown_until = new Date(targetMs).toISOString();
+        if (!prevCooldownActive || candidateMs >= prevUntilMs) {
+          next.kind = 'transient_network';
+          next.reason = `连续 ${next.consecutive_network_failures} 次瞬时网络/5xx/超时，已自动冷却 ${cooldownMins} 分钟：${excerpt || 'network error'}`;
+        }
+      }
+    } else if (classified.category === 'rate_limit') {
+      next.last_failure_at = nowIso;
+      next.last_error_at = nowIso;
+      next.last_error_category = 'rate_limit';
+      next.last_error_excerpt = excerpt;
+      if (next.status !== 'blocked') {
+        const initialSec = Number.isInteger(cfg.rate_limit_initial_seconds) && cfg.rate_limit_initial_seconds >= 10 ? cfg.rate_limit_initial_seconds : 60;
+        const escalateAt = Number.isInteger(cfg.rate_limit_escalation_threshold) && cfg.rate_limit_escalation_threshold >= 2 ? cfg.rate_limit_escalation_threshold : 3;
+        const inActiveRateLimitWave = (prevCooldownActive && prevKind === 'rate_limit') || (Number.isFinite(prevRlUntilMs) && prevRlUntilMs > effectiveNow);
+        if (inActiveRateLimitWave) {
+          if (classified.retry_after_seconds) {
+            const retryMs = effectiveNow + classified.retry_after_seconds * 1000;
+            const targetMs = Math.max(prevCooldownActive ? prevUntilMs : 0, Number.isFinite(prevRlUntilMs) ? prevRlUntilMs : 0, retryMs);
+            next.status = 'cooldown';
+            next.cooldown_until = new Date(targetMs).toISOString();
+            next.rate_limit_cooldown_until = new Date(Math.max(Number.isFinite(prevRlUntilMs) ? prevRlUntilMs : 0, retryMs)).toISOString();
+          }
+        } else {
+          next.consecutive_rate_limits += 1;
+          let waitSec;
+          if (next.consecutive_rate_limits < escalateAt) {
+            waitSec = initialSec * Math.pow(2, next.consecutive_rate_limits - 1);
+          } else {
+            const prevWaveFloor = escalateAt > 2 ? initialSec * Math.pow(2, escalateAt - 2) : initialSec;
+            const idx = Math.min(RATE_LIMIT_ESCALATION_SECONDS.length - 1, next.consecutive_rate_limits - escalateAt);
+            waitSec = Math.max(initialSec, prevWaveFloor, RATE_LIMIT_ESCALATION_SECONDS[idx]);
+          }
+          if (classified.retry_after_seconds) {
+            waitSec = Math.max(waitSec, classified.retry_after_seconds);
+          }
+          waitSec = Math.min(MAX_RATE_LIMIT_COOLDOWN_SECONDS, Math.max(10, Math.round(waitSec)));
+          const candidateMs = effectiveNow + waitSec * 1000;
+          const targetMs = Math.max(prevCooldownActive ? prevUntilMs : 0, candidateMs);
+          next.status = 'cooldown';
+          next.cooldown_until = new Date(targetMs).toISOString();
+          next.rate_limit_cooldown_until = new Date(candidateMs).toISOString();
+          if (!prevCooldownActive || candidateMs >= prevUntilMs) {
+            next.kind = 'rate_limit';
+            next.reason = `触发 429 限流（第 ${next.consecutive_rate_limits} 波），退避冷却 ${waitSec}s：${excerpt || 'rate limit'}`;
+          }
+        }
+      }
+    }
+
+    next.updated_at = nowIso;
+    saveHealthAtomic(healthFile, next);
+    return toPublicHealthView(next, {
+      nowMs: effectiveNow,
+      recorded: true,
+      category: classified.category
+    });
+  });
+}
+
+function resetExternalClaudeHealth(healthFile, nowMs = Date.now(), meta = {}) {
+  const effectiveNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const nowIso = new Date(effectiveNow).toISOString();
+  const resetReason = typeof meta.reason === 'string' && meta.reason.trim() ? meta.reason.trim() : 'manual_reset';
+  if (!healthFile) {
+    return toPublicHealthView({
+      ...defaultHealthDoc(),
+      reset_at: nowIso,
+      reset_reason: resetReason,
+      updated_at: nowIso
+    }, { nowMs: effectiveNow });
+  }
+
+  return withHealthFileLock(healthFile, () => {
+    const prev = loadHealthDocSafe(healthFile);
+    const next = {
+      ...prev,
+      status: 'healthy',
+      kind: null,
+      reason: null,
+      cooldown_until: null,
+      rate_limit_cooldown_until: null,
+      consecutive_network_failures: 0,
+      consecutive_rate_limits: 0,
+      consecutive_403: 0,
+      config_fingerprint: meta.configFingerprint ?? prev.config_fingerprint ?? null,
+      provider_host: meta.providerHost !== undefined ? meta.providerHost : prev.provider_host,
+      active_model: meta.activeModel !== undefined ? meta.activeModel : prev.active_model,
+      reset_at: nowIso,
+      reset_reason: resetReason,
+      updated_at: nowIso
+    };
+    saveHealthAtomic(healthFile, next);
+    return toPublicHealthView(next, { nowMs: effectiveNow });
+  });
 }
 
 async function runExternalClaudeTaskAsync(options = {}) {
@@ -954,6 +1650,39 @@ async function runExternalClaudeTaskAsync(options = {}) {
     };
   }
 
+  const healthFile = typeof options.healthFile === 'string' && options.healthFile.trim() ? path.resolve(options.healthFile.trim()) : null;
+  const getHealthNowMs = () => (Number.isFinite(options.nowMs) ? options.nowMs : Date.now());
+  if (healthFile && options.force !== true) {
+    const health = evaluateExternalClaudeHealth(healthFile, status, extCfg, getHealthNowMs());
+    if (health.status === 'blocked') {
+      return {
+        ok: false,
+        blocked: true,
+        kind: 'external_claude_hard_blocked',
+        engine: 'external_claude',
+        binary_source: status.binary.source,
+        provider_host: status.provider_host,
+        configured_model: status.active_model,
+        health,
+        error: `[EXTERNAL_CLAUDE_BLOCKED] 外部 Claude CLI 当前已熔断屏蔽（${health.reason || '账务或鉴权异常'}）。请在 CC Switch 切换可用渠道/更新密钥（变更配置后将自动解封），或执行 Mode.ps1 claude-status --reset-health / 传 --force 强行试探。`
+      };
+    }
+    if (health.status === 'cooldown') {
+      const remMins = Math.max(1, Math.ceil((health.remaining_seconds || 60) / 60));
+      return {
+        ok: false,
+        blocked: true,
+        kind: 'external_claude_cooldown',
+        engine: 'external_claude',
+        binary_source: status.binary.source,
+        provider_host: status.provider_host,
+        configured_model: status.active_model,
+        health,
+        error: `[EXTERNAL_CLAUDE_COOLDOWN] 外部 Claude CLI 当前冷却中（约剩 ${health.remaining_seconds}s / ~${remMins} 分钟，原因：${health.reason || '上游故障'}）。当前请改由 AGY / Codex 执行，或切换外部渠道，或传 --force 强制试探。`
+      };
+    }
+  }
+
   const disableHooks = options.disableHooks !== undefined ? Boolean(options.disableHooks) : (extCfg.disable_hooks !== false);
   const disableMcp = options.disableMcp !== undefined ? Boolean(options.disableMcp) : (extCfg.disable_mcp !== false);
   const requestedModel = (typeof options.model === 'string' && options.model.trim())
@@ -1041,7 +1770,43 @@ async function runExternalClaudeTaskAsync(options = {}) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      resolve(result);
+      const classified = classifyExternalClaudeFailure(result);
+      const nextResult = {
+        ...result,
+        error_category: classified.category
+      };
+      if (healthFile) {
+        try {
+          let latestStatus = status;
+          try {
+            latestStatus = inspectExternalClaudeConfig(inspectOpts);
+          } catch {}
+          const staleConfig = Boolean(
+            latestStatus?.config_fingerprint
+            && status?.config_fingerprint
+            && latestStatus.config_fingerprint !== status.config_fingerprint
+          );
+          if (staleConfig) {
+            nextResult.stale_config_skipped = true;
+            nextResult.health = evaluateExternalClaudeHealth(
+              healthFile,
+              latestStatus,
+              extCfg,
+              getHealthNowMs()
+            );
+          } else {
+            nextResult.health = recordExternalClaudeOutcome(
+              healthFile,
+              nextResult,
+              latestStatus || status,
+              extCfg,
+              getHealthNowMs(),
+              extraSecrets
+            );
+          }
+        } catch {}
+      }
+      resolve(nextResult);
     };
 
     let child;
@@ -1136,10 +1901,18 @@ async function runExternalClaudeTaskAsync(options = {}) {
           error = safeResult || stderrExcerpt || `Claude CLI returned is_error=true (exit=${exitCode})`;
         } else if (exitCode !== 0) {
           kind = 'claude_cli_failed';
-          error = safeResult || stderrExcerpt || redactSecretLikeText(stdout.trim(), extraSecrets).slice(-800) || `Claude CLI exited with code ${exitCode}`;
+          const safeStdout = redactSecretLikeText(stdout.trim(), extraSecrets);
+          const stdoutExcerpt = safeStdout.length > 800
+            ? `${safeStdout.slice(0, 400)} ... ${safeStdout.slice(-400)}`
+            : safeStdout;
+          error = safeResult || stderrExcerpt || stdoutExcerpt || `Claude CLI exited with code ${exitCode}`;
         } else {
           kind = 'invalid_json_output';
-          error = redactSecretLikeText(stdout.trim(), extraSecrets).slice(0, 600) || 'Claude CLI produced empty or non-JSON stdout.';
+          const safeStdout = redactSecretLikeText(stdout.trim(), extraSecrets);
+          const stdoutExcerpt = safeStdout.length > 600
+            ? `${safeStdout.slice(0, 300)} ... ${safeStdout.slice(-300)}`
+            : safeStdout;
+          error = stdoutExcerpt || 'Claude CLI produced empty or non-JSON stdout.';
         }
       }
       finish({
@@ -1195,5 +1968,11 @@ module.exports = {
   isModeBridgeAllowedSegment,
   redactSecretLikeText,
   parseExternalClaudeJsonOutput,
+  defaultExternalClaudeHealthPath,
+  withHealthFileLock,
+  classifyExternalClaudeFailure,
+  evaluateExternalClaudeHealth,
+  recordExternalClaudeOutcome,
+  resetExternalClaudeHealth,
   runExternalClaudeTaskAsync
 };

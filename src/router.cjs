@@ -18,6 +18,8 @@ const {
   resolveSharedQuotaSnapshot,
   DEFAULT_EXTERNAL_CLAUDE,
   inspectExternalClaudeConfigCached,
+  defaultExternalClaudeHealthPath,
+  evaluateExternalClaudeHealth,
   saveAtomic
 } = require('./routing-policy.cjs');
 const {
@@ -371,18 +373,25 @@ function contextHook(payload, projects, options = {}) {
   });
   const subagentCleanupReminder = buildSubagentCleanupReminder(payload?.transcriptPath, { ...options, projectPolicy });
   const orphanTaskReminder = buildOrphanTaskReminder(payload?.transcriptPath, { ...options, projectPolicy });
+  const nowMs = options.nowMs ?? Date.now();
   const extCfg = { ...DEFAULT_EXTERNAL_CLAUDE, ...(projectPolicy.external_claude || {}) };
   const extStatus = extCfg.mode !== 'disabled'
     ? inspectExternalClaudeConfigCached({
       binary: extCfg.binary,
       policy: projectPolicy,
-      nowMs: options.nowMs,
+      nowMs,
       ...(options.externalClaudeOptions || {})
     })
     : { ready: false, configured: false, active_model: null, provider_host: null };
   const extClaudeReady = Boolean(extStatus?.binary?.ok && (extStatus?.ready || extCfg.mode === 'enabled'));
+  const extHealthFile = extClaudeReady
+    ? (options.externalClaudeHealthFile || defaultExternalClaudeHealthPath(policyPath, selected.scope))
+    : null;
+  const extHealth = extClaudeReady
+    ? evaluateExternalClaudeHealth(extHealthFile, extStatus, extCfg, nowMs)
+    : null;
   const extClaudeSig = extClaudeReady
-    ? `${extCfg.mode}|${extCfg.default_model || extStatus.active_model || ''}|${extStatus.provider_host || ''}`
+    ? `${extCfg.mode}|${extCfg.default_model || extStatus.active_model || ''}|${extStatus.provider_host || ''}|${extHealth?.status || 'healthy'}|${extHealth?.kind || ''}`
     : `off:${extCfg.mode}`;
   const fingerprint = JSON.stringify({
     mode: route.mode,
@@ -402,7 +411,6 @@ function contextHook(payload, projects, options = {}) {
     usage_alert: route.agy_usage_alert?.alert_key || null
   });
   const markerFile = options.markerFile || (policyPath ? path.join(path.dirname(policyPath), 'context-hook-state.json') : null);
-  const nowMs = options.nowMs ?? Date.now();
   const markerRefreshMs = options.markerRefreshMs ?? 30 * 60 * 1000;
   if (eventName === 'PreInvocation' && conversationId && markerFile && !ctxGuard.should_notify) {
     const markers = readContextMarker(markerFile);
@@ -462,9 +470,17 @@ function contextHook(payload, projects, options = {}) {
     : '';
   const extClaudeModelLabel = extCfg.default_model || extStatus.active_model || '默认';
   const extClaudeProviderPart = extStatus.provider_host ? ` @ ${extStatus.provider_host}` : '';
-  const extClaudeGuidanceLine = extClaudeReady
-    ? `外部 Claude CLI 省额通道：已就绪（模型=${extClaudeModelLabel}${extClaudeProviderPart}，不消耗 AGY/Codex 额度）；运行 \`pwsh -NoProfile -File "${bridgeScriptsPath}" claude-run --cwd "${projectFwd}" --prompt-file "<提示词>"\`（默认 \`--exec-mode plan\` 只读；改文件传 \`--exec-mode accept-edits\` 或 \`bypass\`；续聊传 \`--resume <session_id>\`），与 AGY 内置 \`pool-run --pool claude\` 独立区分。`
-    : null;
+  let extClaudeGuidanceLine = null;
+  if (extClaudeReady) {
+    if (extHealth?.status === 'blocked') {
+      extClaudeGuidanceLine = `外部 Claude CLI 省额通道：[已熔断屏蔽]（模型=${extClaudeModelLabel}${extClaudeProviderPart}，原因：${extHealth.reason || '账务或鉴权异常'}）；请在 CC Switch 切换可用渠道或更新密钥（变更配置后自动解封），或运行 \`pwsh -NoProfile -File "${bridgeScriptsPath}" claude-status --reset-health\`；在此之前暂由 AGY / Codex 执行。`;
+    } else if (extHealth?.status === 'cooldown') {
+      const remMins = Math.max(1, Math.ceil((extHealth.remaining_seconds || 60) / 60));
+      extClaudeGuidanceLine = `外部 Claude CLI 省额通道：[冷却中]（模型=${extClaudeModelLabel}${extClaudeProviderPart}，约剩 ${remMins} 分钟，原因：${extHealth.reason || '上游故障'}）；冷却期间暂由 AGY / Codex 执行，或切换外部渠道自动恢复。`;
+    } else {
+      extClaudeGuidanceLine = `外部 Claude CLI 省额通道：已就绪（模型=${extClaudeModelLabel}${extClaudeProviderPart}，不消耗 AGY/Codex 额度，支持三端不限并发协同）；独立无重叠任务可同时并行启动 AGY \`flash\` 子代理、任意多路 \`pwsh -NoProfile -File "${bridgeScriptsPath}" claude-run --cwd "${projectFwd}" --prompt-file "<提示词>"\`（不设并发上限，直至上游触发限流）与 \`codex_run\` 提速；批量/成块中低复杂度任务及调研草稿优先交 \`claude-run\`（同模块多轮建议传 \`--resume <session_id>\` 吃缓存；默认 \`--exec-mode plan\` 只读，改文件传 \`--exec-mode accept-edits\` 或 \`bypass\`，写操作须划清互不重叠文件边界并由主窗串行收口 Git）；503/超时连错 ${extCfg.network_cooldown_threshold ?? 2} 次自动冷却 ${extCfg.network_cooldown_minutes ?? 10} 分钟，429 短退避 ${extCfg.rate_limit_initial_seconds ?? 60}s 逐级升级，欠费/401/402 自动熔断并在切换外部渠道后自动解封，与 AGY 内置 \`pool-run --pool claude\` 独立区分。`;
+    }
+  }
   const agyTargetPct = projectPolicy.agy_pacing?.target_utilization ?? 90;
   const agyBufferPct = Math.max(0, Math.round((100 - (projectPolicy.agy_pacing?.weekly_protect_used_percent ?? 90)) * 100) / 100);
   const agyDrainHours = projectPolicy.agy_pacing?.drain_window_hours ?? 24;

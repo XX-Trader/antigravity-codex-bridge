@@ -26,6 +26,9 @@ const {
   runAgyPoolTaskAsync,
   inspectExternalClaudeConfig,
   runExternalClaudeTaskAsync,
+  defaultExternalClaudeHealthPath,
+  evaluateExternalClaudeHealth,
+  resetExternalClaudeHealth,
   readStaleQuotaCache,
   writeQuotaCache,
   activeCodexTasks,
@@ -74,7 +77,7 @@ function usage() {
     '  agy-models [--standard NAME] [--complex NAME] [--expert NAME] [--clear] [--policy POLICY_JSON]',
     '  pool --name POOL [--match TEXT] [--review-model MODEL] [--default-model MODEL] [--weekly-protect PCT] [--drain-hours N] [--drain-protect PCT] [--unlock-hours N] [--5h-caution PCT] [--5h-protect PCT] [--tokens-5h N] [--tokens-7d N] [--weekly-used PCT] [--weekly-reset ISO] [--5h-used PCT] [--5h-reset ISO] [--clear-snapshot] [--remove]',
     '  pool-run --pool POOL [--model MODEL] [--exec-mode plan|auto|accept-edits] [--cwd ABS_PATH] [--conversation UUID] [--prompt TEXT | --prompt-file UTF8_FILE] [--force]',
-    '  claude-status [--mode auto|enabled|disabled] [--binary PATH | --clear-binary] [--exec-mode plan|accept-edits|dont-ask|auto|bypass] [--model MODEL | --clear-model] [--effort low|medium|high|xhigh|max | --clear-effort] [--disable-hooks true|false] [--disable-mcp true|false] [--allow-direct-cli true|false] [--use-for-diff-review true|false] [--timeout-ms N] [--policy POLICY_JSON]',
+    '  claude-status [--mode auto|enabled|disabled] [--binary PATH | --clear-binary] [--exec-mode plan|accept-edits|dont-ask|auto|bypass] [--model MODEL | --clear-model] [--effort low|medium|high|xhigh|max | --clear-effort] [--disable-hooks true|false] [--disable-mcp true|false] [--allow-direct-cli true|false] [--use-for-diff-review true|false] [--timeout-ms N] [--network-cooldown-minutes N] [--network-cooldown-threshold N] [--rate-limit-initial-seconds N] [--rate-limit-escalation-threshold N] [--forbidden-block-threshold N] [--reset-health] [--policy POLICY_JSON]',
     '  claude-run [--cwd ABS_PATH] (--prompt TEXT | --prompt-file UTF8_FILE) [--exec-mode plan|accept-edits|dont-ask|auto|bypass] [--model MODEL] [--effort low|medium|high|xhigh|max] [--resume SESSION_ID] [--ephemeral] [--add-dir DIRS] [--tools TOOLS] [--allowed-tools TOOLS] [--disallowed-tools TOOLS] [--append-system-prompt TEXT] [--max-budget-usd N] [--keep-hooks] [--keep-mcp] [--timeout-ms N] [--claude-bin PATH] [--force]',
     '  tier [--simple MODEL] [--standard MODEL] [--complex MODEL] [--expert MODEL] [--enforce-low-cost true|false]',
     '  cooldown --engine codex|agy --minutes N [--reason TEXT]',
@@ -95,7 +98,7 @@ function parseArgs(argv) {
     '--refresh', '--clear', '--clear-snapshot', '--remove', '--include-offline',
     '--force', '--apply', '--handoffs-only', '--clean-merged-worktrees', '--all',
     '--deep', '--dry-run', '--mark-reviewed', '--archive-old', '--no-archive-old',
-    '--ephemeral', '--keep-hooks', '--keep-mcp', '--clear-binary', '--clear-model', '--clear-effort',
+    '--ephemeral', '--keep-hooks', '--keep-mcp', '--clear-binary', '--clear-model', '--clear-effort', '--reset-health',
     '--help', '-h'
   ]);
   let startIdx = 0;
@@ -224,6 +227,9 @@ async function run(argv) {
       claudeHomeDir: opts['claude-home'],
       claudeSettingsPath: opts['claude-settings']
     });
+    const statusScope = settings?.projects?.[0] || settings || null;
+    const extHealthFile = defaultExternalClaudeHealthPath(policyFile, statusScope);
+    const extHealth = evaluateExternalClaudeHealth(extHealthFile, extDetected, policy.external_claude);
     const externalClaudeSummary = {
       policy: policy.external_claude,
       ready: extDetected.ready,
@@ -231,7 +237,12 @@ async function run(argv) {
       active_model: extDetected.active_model,
       provider_host: extDetected.provider_host,
       is_third_party_provider: extDetected.is_third_party_provider,
-      binary_source: extDetected.binary?.source || 'not_found'
+      binary_source: extDetected.binary?.source || 'not_found',
+      health_status: extHealth.status,
+      health_kind: extHealth.kind,
+      cooldown_until: extHealth.cooldown_until,
+      remaining_seconds: extHealth.remaining_seconds,
+      health_reason: extHealth.reason
     };
     const activeScopes = Array.isArray(settings.projects) ? settings.projects : (settings.project ? [settings] : []);
     const projects = activeScopes.map(p => {
@@ -840,6 +851,23 @@ async function run(argv) {
       nextEc.timeout_ms = n;
       changed = true;
     }
+    for (const [flagName, fieldName, min, max] of [
+      ['network-cooldown-minutes', 'network_cooldown_minutes', 1, 240],
+      ['network-cooldown-threshold', 'network_cooldown_threshold', 1, 10],
+      ['rate-limit-initial-seconds', 'rate_limit_initial_seconds', 10, 1800],
+      ['rate_limit_escalation_threshold', 'rate_limit_escalation_threshold', 2, 20],
+      ['forbidden-block-threshold', 'forbidden_block_threshold', 1, 10]
+    ]) {
+      const cliFlag = flagName.replace(/_/g, '-');
+      if (opts[cliFlag] !== undefined) {
+        const n = Number(opts[cliFlag]);
+        if (!Number.isInteger(n) || n < min || n > max) {
+          throw new Error(`--${cliFlag} must be an integer in ${min}..${max}`);
+        }
+        nextEc[fieldName] = n;
+        changed = true;
+      }
+    }
     const effectivePolicy = changed ? saveRoutingPolicy(policyFile, { ...current, external_claude: nextEc }) : current;
     const detected = inspectExternalClaudeConfig({
       binary: effectivePolicy.external_claude?.binary || opts['claude-bin'],
@@ -847,11 +875,24 @@ async function run(argv) {
       claudeHomeDir: opts['claude-home'],
       claudeSettingsPath: opts['claude-settings']
     });
+    const healthScope = settings?.projects?.[0] || settings || null;
+    const healthFile = defaultExternalClaudeHealthPath(policyFile, healthScope);
+    if (opts['reset-health']) {
+      resetExternalClaudeHealth(healthFile, Date.now(), {
+        reason: 'manual_reset',
+        configFingerprint: detected.config_fingerprint,
+        providerHost: detected.provider_host,
+        activeModel: detected.active_model
+      });
+    }
+    const health = evaluateExternalClaudeHealth(healthFile, detected, effectivePolicy.external_claude);
     return JSON.stringify({
-      state: changed ? 'updated' : 'current',
+      state: changed ? 'updated' : (opts['reset-health'] ? 'health_reset' : 'current'),
       policy_path: policyFile,
+      health_file: healthFile,
       external_claude: effectivePolicy.external_claude,
-      detected
+      detected,
+      health
     }, null, 2);
   }
 
@@ -873,6 +914,7 @@ async function run(argv) {
       }
       parsedTimeoutMs = n;
     }
+    const healthFile = defaultExternalClaudeHealthPath(policyFile, scope);
     const res = await runExternalClaudeTaskAsync({
       cwd,
       prompt: promptText,
@@ -894,6 +936,7 @@ async function run(argv) {
       claudeBin: opts['claude-bin'],
       binary: opts.binary,
       force: opts.force === true,
+      healthFile,
       projectPolicy,
       claudeHomeDir: opts['claude-home'],
       claudeSettingsPath: opts['claude-settings']

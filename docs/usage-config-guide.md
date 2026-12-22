@@ -167,12 +167,20 @@ pwsh -NoProfile -File scripts/Mode.ps1 pool-run --pool claude --cwd 'C:/work/my-
 ```
 
 > [!TIP]
-> 在 Antigravity 中需要区分两条通道：**AGY 内置池**（`Mode.ps1 pool-run --pool claude`）消耗本机 Antigravity 额度；**外部已配置 Claude CLI**（`Mode.ps1 claude-run`，复用用户 `~/.claude/settings.json` 或外部切换器中的自定义网关与模型）不消耗 AGY/Codex 额度，可在就绪后用于省额分析、只读核查或受控编码切片。仅当外部 CLI 尚未配置任何认证或 `external_claude.mode=disabled` 时，`PreToolUse` 才会继续拦截裸调外部未登录 CLI。
+> 在 Antigravity 中需要区分两条通道：**AGY 内置池**（`Mode.ps1 pool-run --pool claude`）消耗本机 Antigravity 额度；**外部已配置 Claude CLI**（`Mode.ps1 claude-run`，复用用户 `~/.claude/settings.json` 或外部切换器中的自定义网关与模型）不消耗 AGY/Codex 额度，且**不设并发上限**，独立无重叠任务可与 **AGY `flash` 子代理**、**`codex_run`** 三端同时并行提速（批量/成块中低复杂度任务优先交外部 `claude-run` 并复用 `--resume` 吃前缀缓存；并行写代码须划分互不重叠的文件边界，构建与 Git 提交由主窗串行收口）。
+>
+> **4 类错误容错与自动恢复**（状态保存在运行目录 `external-claude-health.json`，毫秒级短锁读写）：
+> - `transient_network`（502/503/504/超时/断连）：**连续 2 次**自动冷却 **10 分钟**后恢复；
+> - `rate_limit`（429 限流）：首次短退避 **60 秒**（同波次并发撞顶不重复跳级），跨冷却波次连续达 3 次逐级升至 5m→10m→15m→30m；
+> - `hard_block`（欠费/余额不足/401/402/连续 2 次通用 403）：立即熔断屏蔽；在外部工具切换渠道或更新密钥后**自动解封**，亦支持 `Mode.ps1 claude-status --reset-health` 手动复位；
+> - `client_error`（400/参数或模型名错）：仅单次报错，不冷却不屏蔽。仅当外部 CLI 尚未配置任何认证或 `external_claude.mode=disabled` 时，`PreToolUse` 才会继续拦截裸调外部未登录 CLI。
 >
 > ```pwsh
-> # 查看外部 Claude CLI 检测与策略状态（不输出密钥）
+> # 查看外部 Claude CLI 检测、策略与实时健康/冷却/熔断状态（不输出密钥）
 > pwsh -NoProfile -File scripts/Mode.ps1 claude-status
-> # 调用外部已配置模型执行只读分析 / 多轮续聊
+> # 手动复位健康熔断状态（切换外部渠道后通常也会自动解封）
+> pwsh -NoProfile -File scripts/Mode.ps1 claude-status --reset-health
+> # 调用外部已配置模型执行只读分析 / 多轮续聊（可不限并发启动多个独立任务）
 > pwsh -NoProfile -File scripts/Mode.ps1 claude-run --cwd 'C:/work/my-project' --prompt '总结当前改动风险'
 > ```
 
@@ -347,9 +355,10 @@ pwsh -NoProfile -File scripts/Mode.ps1 params set --key agy_pacing.emergency_dow
 pwsh -NoProfile -File scripts/Mode.ps1 params reset --key agy_probe.slow_oauth_grace_ms
 pwsh -NoProfile -File scripts/Mode.ps1 params export --out ./my-params.json
 
-# 10. 查看或配置外部 Claude CLI 省额通道，并通过受控无头模式调用外部已配置模型
+# 10. 查看或配置外部 Claude CLI 省额通道、复位健康状态，并通过受控无头模式调用外部已配置模型
 pwsh -NoProfile -File scripts/Mode.ps1 claude-status
-pwsh -NoProfile -File scripts/Mode.ps1 claude-status --mode auto --disable-hooks true --disable-mcp true
+pwsh -NoProfile -File scripts/Mode.ps1 claude-status --mode auto --disable-hooks true --disable-mcp true --network-cooldown-minutes 10 --network-cooldown-threshold 2
+pwsh -NoProfile -File scripts/Mode.ps1 claude-status --reset-health
 pwsh -NoProfile -File scripts/Mode.ps1 claude-run --cwd 'C:/work/my-project' --exec-mode plan --prompt '只读检查模块边界'
 ```
 

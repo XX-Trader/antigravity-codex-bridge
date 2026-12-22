@@ -191,7 +191,12 @@ const DEFAULT_EXTERNAL_CLAUDE = Object.freeze({
   default_model: null,
   default_effort: null,
   timeout_ms: 300000,
-  use_for_diff_review: false
+  use_for_diff_review: false,
+  network_cooldown_minutes: 10,
+  network_cooldown_threshold: 2,
+  rate_limit_initial_seconds: 60,
+  rate_limit_escalation_threshold: 3,
+  forbidden_block_threshold: 2
 });
 
 const PARAM_CATALOG = Object.freeze([
@@ -318,7 +323,12 @@ const PARAM_CATALOG = Object.freeze([
   { key: 'external_claude.default_model', group: 'external_claude', type: 'string', nullable: true, default: DEFAULT_EXTERNAL_CLAUDE.default_model, unit: '', desc: '可选覆盖外部 Claude CLI 默认模型（null 表示继承 ~/.claude/settings.json 当前配置）' },
   { key: 'external_claude.default_effort', group: 'external_claude', type: 'enum', values: ['low', 'medium', 'high', 'xhigh', 'max'], nullable: true, default: DEFAULT_EXTERNAL_CLAUDE.default_effort, unit: '', desc: '可选覆盖外部 Claude CLI 推理强度（null 表示继承外部 CLI 设置）' },
   { key: 'external_claude.timeout_ms', group: 'external_claude', type: 'integer', min: 5000, max: 1800000, default: DEFAULT_EXTERNAL_CLAUDE.timeout_ms, unit: 'ms', desc: '单次无头外部 Claude CLI 调用超时上限（毫秒）' },
-  { key: 'external_claude.use_for_diff_review', group: 'external_claude', type: 'boolean', default: DEFAULT_EXTERNAL_CLAUDE.use_for_diff_review, unit: '', desc: '是否在自动 Diff 审查推荐通道中优先纳入外部 Claude CLI 省额通道' }
+  { key: 'external_claude.use_for_diff_review', group: 'external_claude', type: 'boolean', default: DEFAULT_EXTERNAL_CLAUDE.use_for_diff_review, unit: '', desc: '是否在自动 Diff 审查推荐通道中优先纳入外部 Claude CLI 省额通道' },
+  { key: 'external_claude.network_cooldown_minutes', group: 'external_claude', type: 'integer', min: 1, max: 240, default: DEFAULT_EXTERNAL_CLAUDE.network_cooldown_minutes, unit: 'min', desc: '外部 Claude CLI 连续命中 5xx/超时/网络故障后触发自动冷却的时长（分钟，默认 10）' },
+  { key: 'external_claude.network_cooldown_threshold', group: 'external_claude', type: 'integer', min: 1, max: 10, default: DEFAULT_EXTERNAL_CLAUDE.network_cooldown_threshold, unit: 'times', desc: '触发外部 Claude CLI 网络冷却所需的连续瞬时故障次数（默认 2，防单路并发偶发抖动误杀整通道）' },
+  { key: 'external_claude.rate_limit_initial_seconds', group: 'external_claude', type: 'integer', min: 10, max: 1800, default: DEFAULT_EXTERNAL_CLAUDE.rate_limit_initial_seconds, unit: 's', desc: '外部 Claude CLI 首次触发 429 限流后的短退避秒数（默认 60s，适配合并高并发探顶）' },
+  { key: 'external_claude.rate_limit_escalation_threshold', group: 'external_claude', type: 'integer', min: 2, max: 20, default: DEFAULT_EXTERNAL_CLAUDE.rate_limit_escalation_threshold, unit: 'times', desc: '连续跨冷却波次触发 429 达该次数后升级为 5m→10m→15m（上限 30m）长退避（默认 3）' },
+  { key: 'external_claude.forbidden_block_threshold', group: 'external_claude', type: 'integer', min: 1, max: 10, default: DEFAULT_EXTERNAL_CLAUDE.forbidden_block_threshold, unit: 'times', desc: '通用 HTTP 403 连续触发达该次数后自动升级为熔断屏蔽（默认 2；明确欠费/401/402/吊销立即屏蔽）' }
 ]);
 
 const PARAM_BY_KEY = Object.freeze(Object.fromEntries(PARAM_CATALOG.map(spec => [spec.key, spec])));

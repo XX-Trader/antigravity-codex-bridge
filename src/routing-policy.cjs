@@ -33,7 +33,12 @@ const {
   normalizeExternalClaudeExecMode,
   splitShellSegments,
   isModeBridgeAllowedSegment,
-  runExternalClaudeTaskAsync
+  runExternalClaudeTaskAsync,
+  defaultExternalClaudeHealthPath,
+  classifyExternalClaudeFailure,
+  evaluateExternalClaudeHealth,
+  recordExternalClaudeOutcome,
+  resetExternalClaudeHealth
 } = require('./external-claude.cjs');
 
 const MODE_ALIASES = Object.freeze({
@@ -555,6 +560,17 @@ function parsePolicy(raw) {
       ec.timeout_ms = Math.floor(raw.external_claude.timeout_ms);
     }
     if (raw.external_claude.use_for_diff_review !== undefined) ec.use_for_diff_review = Boolean(raw.external_claude.use_for_diff_review);
+    for (const [k, min, max] of [
+      ['network_cooldown_minutes', 1, 240],
+      ['network_cooldown_threshold', 1, 10],
+      ['rate_limit_initial_seconds', 10, 1800],
+      ['rate_limit_escalation_threshold', 2, 20],
+      ['forbidden_block_threshold', 1, 10]
+    ]) {
+      if (typeof raw.external_claude[k] === 'number' && Number.isFinite(raw.external_claude[k]) && raw.external_claude[k] >= min && raw.external_claude[k] <= max) {
+        ec[k] = Math.floor(raw.external_claude[k]);
+      }
+    }
     policy.external_claude = ec;
   }
   if (raw.subagent_cleanup && typeof raw.subagent_cleanup === 'object' && !Array.isArray(raw.subagent_cleanup)) {
@@ -5381,6 +5397,11 @@ module.exports = {
   inspectExternalClaudeConfig,
   inspectExternalClaudeConfigCached,
   runExternalClaudeTaskAsync,
+  defaultExternalClaudeHealthPath,
+  classifyExternalClaudeFailure,
+  evaluateExternalClaudeHealth,
+  recordExternalClaudeOutcome,
+  resetExternalClaudeHealth,
   resolveSharedQuotaSnapshot,
   activeCodexTasks,
   cooldownActive,

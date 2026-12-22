@@ -12,6 +12,13 @@ const {
   clearExternalClaudeCache,
   isExternalClaudeWriteCommand,
   isExternalClaudeReadOnlyReviewCommand,
+  redactSecretLikeText,
+  defaultExternalClaudeHealthPath,
+  withHealthFileLock,
+  classifyExternalClaudeFailure,
+  evaluateExternalClaudeHealth,
+  recordExternalClaudeOutcome,
+  resetExternalClaudeHealth,
   runExternalClaudeTaskAsync
 } = require('../src/external-claude.cjs');
 const {
@@ -600,4 +607,594 @@ test('checkExternalPoolCliMisuse, evaluateSubagentCall, contextHook, diff-review
   );
   assert.equal(blockedWhenDisabled.decision, 'deny');
   assert.match(blockedWhenDisabled.reason, /external_claude\.mode=disabled/);
+});
+
+test('classifyExternalClaudeFailure distinguishes transient_network, rate_limit, forbidden_403, hard_block, and client_error without false positives', () => {
+  // 1. Transient network / timeout / 5xx
+  for (const sample of [
+    { ok: false, timed_out: true, kind: 'timeout', error: '执行超时' },
+    { ok: false, error: 'API Error: 503 Service Unavailable {"type":"overloaded_error"}' },
+    { ok: false, stderr_excerpt: 'HTTP/1.1 502 Bad Gateway' },
+    { ok: false, error: 'fetch failed: read ECONNRESET' }
+  ]) {
+    const res = classifyExternalClaudeFailure(sample);
+    assert.equal(res.category, 'transient_network', `Expected transient_network for: ${JSON.stringify(sample)}`);
+  }
+
+  // 2. Rate limit 429 + Retry-After parsing (clamped to 10..600s)
+  const rl = classifyExternalClaudeFailure({
+    ok: false,
+    error: 'HTTP 429 Too Many Requests; Retry-After: 90'
+  });
+  assert.equal(rl.category, 'rate_limit');
+  assert.equal(rl.retry_after_seconds, 90);
+
+  const rlMin = classifyExternalClaudeFailure({
+    ok: false,
+    error: 'rate_limit_error: retry in 3s'
+  });
+  assert.equal(rlMin.category, 'rate_limit');
+  assert.equal(rlMin.retry_after_seconds, 10);
+
+  // 3. Hard block (401 / 402 / billing / insufficient balance / auth 403)
+  for (const sample of [
+    { ok: false, error: 'API Error: 401 Unauthorized' },
+    { ok: false, error: 'status=402 Payment Required' },
+    { ok: false, response: 'Your credit balance is too low (账户余额不足 / 欠费)' },
+    { ok: false, error: 'HTTP 403 account suspended and api_key revoked' }
+  ]) {
+    const res = classifyExternalClaudeFailure(sample);
+    assert.equal(res.category, 'hard_block', `Expected hard_block for: ${JSON.stringify(sample)}`);
+  }
+
+  // 4. Generic 403 without explicit auth/billing cue -> forbidden_403
+  const f403 = classifyExternalClaudeFailure({ ok: false, error: 'Error: 403 Forbidden from edge WAF' });
+  assert.equal(f403.category, 'forbidden_403');
+
+  // 5. Client error (400 / invalid request / harmless telemetry numbers) -> NEVER triggers cooldown/block
+  for (const sample of [
+    { ok: false, error: 'API Error: 400 {"error":{"type":"invalid_request_error","message":"context_length_exceeded"}}' },
+    { ok: false, error: 'prompt too long' },
+    { ok: false, error: 'local parser failed at line 503 after duration_ms: 401 with 42900 tokens' }
+  ]) {
+    const res = classifyExternalClaudeFailure(sample);
+    assert.equal(res.category, 'client_error', `Expected client_error for: ${JSON.stringify(sample)}`);
+  }
+});
+
+test('external Claude health tracker enforces 2x503 10m cooldown, same-wave 429 dedup + escalation, 400 isolation, config-change auto-unblock, and --reset-health', async t => {
+  const f = makeFixture(t);
+  const fakeKey = 'sk-test-synthetic-health-0005';
+  const customSecret = 'custom_gateway_secret_do_not_leak_778899';
+  fs.writeFileSync(f.settingsPath, JSON.stringify({
+    env: {
+      ANTHROPIC_BASE_URL: 'https://relay-a.invalid/v1',
+      ANTHROPIC_API_KEY: fakeKey,
+      ANTHROPIC_MODEL: 'model-a'
+    }
+  }), 'utf8');
+
+  // Scenario-driven mock CLI: reads mode from env.MOCK_SCENARIO
+  const scenarioCli = path.join(f.mockBinDir, 'scenario-claude.cjs');
+  fs.writeFileSync(scenarioCli, [
+    'const fs = require("node:fs");',
+    'fs.readFileSync(0, "utf8");',
+    'const mode = process.env.MOCK_SCENARIO || "ok";',
+    'if (mode === "ok") {',
+    '  console.log(JSON.stringify({ type: "result", is_error: false, result: "ok", session_id: "sess-health-ok" }));',
+    '  process.exit(0);',
+    '}',
+    'if (mode === "503") {',
+    '  console.log(JSON.stringify({ type: "result", is_error: true, result: "API Error: 503 Service Unavailable secret=" + process.env.EXTRA_SECRET }));',
+    '  process.exit(1);',
+    '}',
+    'if (mode === "400") {',
+    '  console.log(JSON.stringify({ type: "result", is_error: true, result: "API Error: 400 invalid_request_error: unknown flag" }));',
+    '  process.exit(1);',
+    '}',
+    'console.log(JSON.stringify({ type: "result", is_error: true, result: mode }));',
+    'process.exit(1);'
+  ].join('\n'), 'utf8');
+
+  const healthFile = defaultExternalClaudeHealthPath(f.policyPath);
+  const t0 = Date.now();
+  const baseRun = (mockMode, nowMs, extra = {}) => runExternalClaudeTaskAsync({
+    cwd: f.project,
+    prompt: `step-${mockMode}`,
+    claudeBin: [process.execPath, scenarioCli],
+    claudeHomeDir: f.claudeHome,
+    healthFile,
+    nowMs,
+    env: { ANTHROPIC_API_KEY: fakeKey, MOCK_SCENARIO: mockMode, EXTRA_SECRET: customSecret },
+    ...extra
+  });
+
+  // 1. Single 503 stays healthy (threshold=2), and intermediate ok resets streak
+  const r503a = await baseRun('503', t0);
+  assert.equal(r503a.ok, false);
+  assert.equal(r503a.error_category, 'transient_network');
+  assert.equal(r503a.health.status, 'healthy');
+  assert.equal(r503a.health.consecutive_network_failures, 1);
+
+  const rOk = await baseRun('ok', t0 + 1000);
+  assert.equal(rOk.ok, true);
+  assert.equal(rOk.health.status, 'healthy');
+  assert.equal(rOk.health.consecutive_network_failures, 0);
+
+  // 2. Client 400 never increments failure counters or triggers cooldown
+  for (let i = 0; i < 3; i += 1) {
+    const r400 = await baseRun('400', t0 + 2000 + i * 1000);
+    assert.equal(r400.ok, false);
+    assert.equal(r400.error_category, 'client_error');
+    assert.equal(r400.health.status, 'healthy');
+    assert.equal(r400.health.consecutive_network_failures, 0);
+  }
+
+  // 3. Consecutive 2x 503 triggers 10-minute cooldown, blocks until expiry, then auto-recovers
+  const r503b1 = await baseRun('503', t0 + 10000);
+  assert.equal(r503b1.health.status, 'healthy');
+  assert.equal(r503b1.health.consecutive_network_failures, 1);
+
+  const r503b2 = await baseRun('503', t0 + 15000);
+  assert.equal(r503b2.health.status, 'cooldown');
+  assert.equal(r503b2.health.kind, 'transient_network');
+  assert.equal(r503b2.health.remaining_seconds, 600);
+  // Secret redaction check inside health file
+  const rawHealthText = fs.readFileSync(healthFile, 'utf8');
+  assert.equal(rawHealthText.includes(fakeKey), false);
+  assert.equal(rawHealthText.includes(customSecret), false);
+
+  const blockedDuringCooldown = await baseRun('ok', t0 + 60000);
+  assert.equal(blockedDuringCooldown.ok, false);
+  assert.equal(blockedDuringCooldown.blocked, true);
+  assert.equal(blockedDuringCooldown.kind, 'external_claude_cooldown');
+
+  const recoveredAfter10m = await baseRun('ok', t0 + 15000 + 10 * 60000 + 1000);
+  assert.equal(recoveredAfter10m.ok, true);
+  assert.equal(recoveredAfter10m.health.status, 'healthy');
+  assert.equal(recoveredAfter10m.health.consecutive_network_failures, 0);
+
+  // 4. 429 same-wave concurrent dedup + cross-wave escalation (60s -> 120s -> 300s) + force recovery
+  const cfgInfo = inspectExternalClaudeConfig({ claudeHomeDir: f.claudeHome, env: {} });
+  const extCfg = defaultPolicy().external_claude;
+  const w1Time = t0 + 20 * 60000;
+  const h429w1 = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 429 Too Many Requests' }, cfgInfo, extCfg, w1Time);
+  assert.equal(h429w1.status, 'cooldown');
+  assert.equal(h429w1.consecutive_rate_limits, 1);
+  assert.equal(h429w1.remaining_seconds, 60);
+
+  // In-flight 2nd 429 within active 60s window must NOT escalate consecutive_rate_limits, only honor Retry-After=90
+  const h429w1Concurrent = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 429 Too Many Requests; Retry-After: 90' }, cfgInfo, extCfg, w1Time + 5000);
+  assert.equal(h429w1Concurrent.consecutive_rate_limits, 1);
+  assert.equal(h429w1Concurrent.remaining_seconds, 90);
+
+  // Wave 2 after expiry -> 120s
+  const w2Time = w1Time + 100000;
+  const h429w2 = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 429 rate_limit_error' }, cfgInfo, extCfg, w2Time);
+  assert.equal(h429w2.consecutive_rate_limits, 2);
+  assert.equal(h429w2.remaining_seconds, 120);
+
+  // Wave 3 after expiry (hits threshold=3) -> 300s (5m)
+  const w3Time = w2Time + 130000;
+  const h429w3 = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 429 rate_limit_error' }, cfgInfo, extCfg, w3Time);
+  assert.equal(h429w3.consecutive_rate_limits, 3);
+  assert.equal(h429w3.remaining_seconds, 300);
+
+  const forcedRecovery = await baseRun('ok', w3Time + 1000, { force: true });
+  assert.equal(forcedRecovery.ok, true);
+  assert.equal(forcedRecovery.health.status, 'healthy');
+  assert.equal(forcedRecovery.health.consecutive_rate_limits, 0);
+
+  // 5. Generic 403 -> 1st cooldown, 2nd blocked -> switching CC Switch settings auto-unblocks!
+  const f403a = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'Error: 403 Forbidden' }, cfgInfo, extCfg, w3Time + 5000);
+  assert.equal(f403a.status, 'cooldown');
+  assert.equal(f403a.consecutive_403, 1);
+
+  const f403b = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'Error: 403 Forbidden' }, cfgInfo, extCfg, w3Time + 70000);
+  assert.equal(f403b.status, 'blocked');
+  assert.equal(f403b.kind, 'forbidden_403');
+
+  const blockedCall = await baseRun('ok', w3Time + 71000);
+  assert.equal(blockedCall.ok, false);
+  assert.equal(blockedCall.blocked, true);
+  assert.equal(blockedCall.kind, 'external_claude_hard_blocked');
+
+  // Simulate user switching provider/key in CC Switch (settings.json changes -> new config_fingerprint)
+  fs.writeFileSync(f.settingsPath, JSON.stringify({
+    env: {
+      ANTHROPIC_BASE_URL: 'https://relay-b.invalid/v1',
+      ANTHROPIC_API_KEY: 'sk-test-switched-channel-0006',
+      ANTHROPIC_MODEL: 'model-b'
+    }
+  }), 'utf8');
+  clearExternalClaudeCache();
+  const cfgInfoB = inspectExternalClaudeConfig({ claudeHomeDir: f.claudeHome, env: {} });
+  assert.notEqual(cfgInfoB.config_fingerprint, cfgInfo.config_fingerprint);
+  const autoUnblocked = evaluateExternalClaudeHealth(healthFile, cfgInfoB, extCfg, w3Time + 72000);
+  assert.equal(autoUnblocked.status, 'healthy');
+  assert.equal(autoUnblocked.available, true);
+  assert.equal(autoUnblocked.auto_unblocked, true);
+  assert.equal(autoUnblocked.auto_unblocked_reason, 'config_changed');
+
+  // 6. Immediate 402 billing hard block + manual Mode.ps1 claude-status --reset-health
+  const blocked402 = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'API Error: 402 Payment Required / 欠费' }, cfgInfoB, extCfg, w3Time + 73000);
+  assert.equal(blocked402.status, 'blocked');
+  assert.equal(blocked402.kind, 'hard_block');
+
+  saveRoutingPolicy(f.policyPath, defaultPolicy());
+  const fakeCodex = path.join(f.root, 'fake-codex.exe');
+  fs.writeFileSync(fakeCodex, 'stub', 'utf8');
+  const testMcpConfig = path.join(f.root, 'mcp_config.json');
+  fs.writeFileSync(testMcpConfig, JSON.stringify({
+    mcpServers: {
+      'codex-executor': {
+        env: {
+          CODEX_EXECUTOR_ENTRY: fakeCodex,
+          CODEX_EXECUTOR_PROJECT: f.project,
+          CODEX_EXECUTOR_DATA: f.data,
+          CODEX_EXECUTOR_ROUTING_CONFIG: f.policyPath
+        }
+      }
+    }
+  }), 'utf8');
+
+  const resetOut = JSON.parse(await runModeCli([
+    'claude-status',
+    '--reset-health',
+    '--claude-home', f.claudeHome,
+    '--config', testMcpConfig,
+    '--policy', f.policyPath
+  ]));
+  assert.equal(resetOut.state, 'health_reset');
+  assert.equal(resetOut.health.status, 'healthy');
+  assert.equal(resetOut.health.reset_reason, 'manual_reset');
+});
+
+test('external Claude CLI runs unconstrained concurrent Promise.all tasks safely with zero concurrency cap and atomic health state', async t => {
+  const f = makeFixture(t);
+  fs.writeFileSync(f.settingsPath, JSON.stringify({
+    env: {
+      ANTHROPIC_BASE_URL: 'https://relay-parallel.invalid/v1',
+      ANTHROPIC_API_KEY: 'sk-test-parallel-0007',
+      ANTHROPIC_MODEL: 'parallel-model'
+    }
+  }), 'utf8');
+
+  const barrierDir = path.join(f.root, 'parallel-barrier');
+  fs.mkdirSync(barrierDir, { recursive: true });
+  const parallelCli = path.join(f.mockBinDir, 'parallel-claude.cjs');
+  fs.writeFileSync(parallelCli, [
+    'const fs = require("node:fs");',
+    'const path = require("node:path");',
+    'const prompt = fs.readFileSync(0, "utf8");',
+    'const barrierDir = process.env.MOCK_BARRIER_DIR;',
+    'const expected = Number(process.env.MOCK_BARRIER_COUNT || 6);',
+    'fs.writeFileSync(path.join(barrierDir, prompt + ".ready"), String(process.pid), "utf8");',
+    'const deadline = Date.now() + 6000;',
+    'function poll() {',
+    '  const count = fs.readdirSync(barrierDir).filter(name => name.endsWith(".ready")).length;',
+    '  if (count >= expected || Date.now() >= deadline) {',
+    '    const barrierMet = count >= expected;',
+    '    if (prompt === "single-503") {',
+    '      console.log(JSON.stringify({ type: "result", is_error: true, result: "API Error: 503 Service Unavailable barrier=" + barrierMet }));',
+    '      process.exit(1);',
+    '    }',
+    '    console.log(JSON.stringify({ type: "result", is_error: false, result: JSON.stringify({ prompt, barrierMet, count }), session_id: "sess-" + prompt }));',
+    '    process.exit(0);',
+    '    return;',
+    '  }',
+    '  setTimeout(poll, 20);',
+    '}',
+    'poll();'
+  ].join('\n'), 'utf8');
+
+  const healthFile = defaultExternalClaudeHealthPath(f.policyPath);
+  const prompts = ['p1', 'p2', 'p3', 'single-503', 'p4', 'p5'];
+  const results = await Promise.all(prompts.map(prompt => runExternalClaudeTaskAsync({
+    cwd: f.project,
+    prompt,
+    claudeBin: [process.execPath, parallelCli],
+    claudeHomeDir: f.claudeHome,
+    healthFile,
+    env: {
+      MOCK_BARRIER_DIR: barrierDir,
+      MOCK_BARRIER_COUNT: String(prompts.length)
+    }
+  })));
+
+  // All 6 processes must be alive simultaneously to clear the rendezvous barrier (proves zero concurrency limit)
+  const okResults = results.filter(r => r.ok);
+  assert.equal(okResults.length, 5);
+  for (const r of okResults) {
+    const payload = JSON.parse(r.response);
+    assert.equal(payload.barrierMet, true, `Task ${payload.prompt} observed only ${payload.count}/${prompts.length} concurrent peers`);
+  }
+  const err503 = results.find(r => !r.ok);
+  assert.equal(err503.error_category, 'transient_network');
+  assert.match(err503.response, /barrier=true/);
+
+  const persisted = JSON.parse(fs.readFileSync(healthFile, 'utf8'));
+  assert.equal(persisted.schema, 1);
+  assert.equal(persisted.status, 'healthy');
+  assert.equal(fs.existsSync(`${healthFile}.lock`), false);
+});
+
+test('contextHook surfaces three-engine parallelism guidance, cooldown, blocked state, and auto-refreshes fingerprint on state transitions', t => {
+  const f = makeFixture(t);
+  const mockScript = writeMockClaudeScript(f.mockBinDir);
+  const mockCmd = path.join(f.mockBinDir, 'claude.cmd');
+  fs.writeFileSync(mockCmd, `@echo off\r\n"${process.execPath}" "${mockScript}" %*\r\n`, 'utf8');
+  fs.writeFileSync(f.settingsPath, JSON.stringify({
+    env: {
+      ANTHROPIC_BASE_URL: 'https://gateway.example.invalid/v1',
+      ANTHROPIC_API_KEY: 'sk-test-ctx-0008',
+      ANTHROPIC_MODEL: 'ctx-model'
+    }
+  }), 'utf8');
+  saveRoutingPolicy(f.policyPath, defaultPolicy());
+
+  const scopes = [{ project: f.project, data: f.data, review_category: 'general' }];
+  const convId = 'ffffffff-1111-2222-3333-444444444444';
+  const markerFile = path.join(f.root, 'ctx-health-marker.json');
+  const healthFile = defaultExternalClaudeHealthPath(f.policyPath);
+  const extOpts = { claudeHomeDir: f.claudeHome, binary: mockCmd, env: {} };
+  const extCfg = defaultPolicy().external_claude;
+  const cfgInfo = inspectExternalClaudeConfig(extOpts);
+  const baseMs = Date.now();
+
+  // 1. Healthy -> three-engine parallelism guidance
+  const healthyCtx = contextHook(
+    { hookEventName: 'PreInvocation', conversationId: convId, workspacePaths: [f.project] },
+    scopes,
+    { policyPath: f.policyPath, markerFile, externalClaudeOptions: extOpts, externalClaudeHealthFile: healthFile, nowMs: baseMs }
+  );
+  const healthyText = healthyCtx.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.match(healthyText, /外部 Claude CLI 省额通道：已就绪/);
+  assert.match(healthyText, /三端不限并发协同/);
+
+  // Same state within refresh window -> deduplicated to {}
+  const dedupCtx = contextHook(
+    { hookEventName: 'PreInvocation', conversationId: convId, workspacePaths: [f.project] },
+    scopes,
+    { policyPath: f.policyPath, markerFile, externalClaudeOptions: extOpts, externalClaudeHealthFile: healthFile, nowMs: baseMs + 5000 }
+  );
+  assert.deepEqual(dedupCtx, {});
+
+  // 2. Two 503s -> state flips to cooldown -> PreInvocation fingerprint refreshes immediately!
+  recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 503 Service Unavailable' }, cfgInfo, extCfg, baseMs + 6000);
+  recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 503 Service Unavailable' }, cfgInfo, extCfg, baseMs + 7000);
+  const cooldownCtx = contextHook(
+    { hookEventName: 'PreInvocation', conversationId: convId, workspacePaths: [f.project] },
+    scopes,
+    { policyPath: f.policyPath, markerFile, externalClaudeOptions: extOpts, externalClaudeHealthFile: healthFile, nowMs: baseMs + 8000 }
+  );
+  const cooldownText = cooldownCtx.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.match(cooldownText, /外部 Claude CLI 省额通道：\[冷却中\]/);
+
+  // 3. 401 -> state flips to blocked -> PreInvocation refreshes immediately!
+  recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 401 Unauthorized' }, cfgInfo, extCfg, baseMs + 9000);
+  const blockedCtx = contextHook(
+    { hookEventName: 'PreInvocation', conversationId: convId, workspacePaths: [f.project] },
+    scopes,
+    { policyPath: f.policyPath, markerFile, externalClaudeOptions: extOpts, externalClaudeHealthFile: healthFile, nowMs: baseMs + 10000 }
+  );
+  const blockedText = blockedCtx.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.match(blockedText, /外部 Claude CLI 省额通道：\[已熔断屏蔽\]/);
+  assert.match(blockedText, /claude-status --reset-health/);
+});
+
+test('diff-review P1/P2 fixes: cross-fault cooldown preservation, monotonic 429 escalation, stale mid-flight switch guard, 500/408 + head-tail stdout, camelCase/quoted secrets, and lock token safety', async t => {
+  const f = makeFixture(t);
+  const fakeKeyA = 'sk-test-channel-a-secret-0001';
+  const fakeKeyB = 'sk-test-channel-b-secret-0002';
+  fs.writeFileSync(f.settingsPath, JSON.stringify({
+    env: {
+      ANTHROPIC_BASE_URL: 'https://relay-a.invalid/v1',
+      ANTHROPIC_API_KEY: fakeKeyA,
+      ANTHROPIC_MODEL: 'model-a'
+    }
+  }), 'utf8');
+  const healthFile = defaultExternalClaudeHealthPath(f.policyPath);
+  const extCfg = defaultPolicy().external_claude;
+  const cfgA = inspectExternalClaudeConfig({ claudeHomeDir: f.claudeHome, env: {} });
+  const t0 = Date.now();
+
+  // P1 #2a: 2x503 sets 600s cooldown; subsequent in-flight 429 must NOT shorten cooldown to 60s
+  recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 503 Service Unavailable' }, cfgA, extCfg, t0);
+  const after2x503 = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 503 Service Unavailable' }, cfgA, extCfg, t0 + 1000);
+  assert.equal(after2x503.status, 'cooldown');
+  assert.equal(after2x503.remaining_seconds, 600);
+  const afterInflight429 = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 429 Too Many Requests' }, cfgA, extCfg, t0 + 2000);
+  assert.equal(afterInflight429.status, 'cooldown');
+  assert.equal(afterInflight429.kind, 'transient_network');
+  assert.equal(afterInflight429.remaining_seconds >= 599, true, '429 must not shorten active 10m network cooldown');
+
+  // P1 #2b: During active 429 cooldown (e.g. 300s), interleaved 1st generic 403 preserves duration + kind, and next 429 stays deduped in same wave
+  resetExternalClaudeHealth(healthFile, t0 + 5000, { configFingerprint: cfgA.config_fingerprint });
+  const h429w1 = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 429 Too Many Requests' }, cfgA, { ...extCfg, rate_limit_initial_seconds: 120 }, t0 + 6000);
+  assert.equal(h429w1.remaining_seconds, 120);
+  assert.equal(h429w1.consecutive_rate_limits, 1);
+  const hInterleaved403 = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'Error: 403 Forbidden' }, cfgA, { ...extCfg, rate_limit_initial_seconds: 60 }, t0 + 7000);
+  assert.equal(hInterleaved403.kind, 'rate_limit');
+  assert.equal(hInterleaved403.remaining_seconds >= 119, true);
+  const hNext429SameWave = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 429 Too Many Requests' }, cfgA, { ...extCfg, rate_limit_initial_seconds: 60 }, t0 + 8000);
+  assert.equal(hNext429SameWave.consecutive_rate_limits, 1, 'interleaved 403 must not break same-wave 429 dedup');
+
+  // P2 #6a: Monotonic escalation when custom rate_limit_escalation_threshold >= 5
+  resetExternalClaudeHealth(healthFile, t0 + 10000, { configFingerprint: cfgA.config_fingerprint });
+  const highThreshCfg = { ...extCfg, rate_limit_initial_seconds: 60, rate_limit_escalation_threshold: 6 };
+  let waveT = t0 + 11000;
+  let prevSec = 0;
+  for (let w = 1; w <= 6; w += 1) {
+    const hw = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 429 rate_limit_error' }, cfgA, highThreshCfg, waveT);
+    assert.equal(hw.remaining_seconds >= prevSec, true, `wave ${w} (${hw.remaining_seconds}s) must not drop below wave ${w - 1} (${prevSec}s)`);
+    prevSec = hw.remaining_seconds;
+    waveT += hw.remaining_seconds * 1000 + 2000;
+  }
+
+  // P2 #6b: Healthy state with failure streak refreshes metadata & clears old streak when config changes
+  resetExternalClaudeHealth(healthFile, waveT, { configFingerprint: cfgA.config_fingerprint, providerHost: cfgA.provider_host, activeModel: cfgA.active_model });
+  const one503 = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 503 Service Unavailable' }, cfgA, extCfg, waveT + 1000);
+  assert.equal(one503.status, 'healthy');
+  assert.equal(one503.consecutive_network_failures, 1);
+
+  // Switch to channel B -> evaluateExternalClaudeHealth clears old streak & refreshes channel metadata with auto_unblocked=false
+  fs.writeFileSync(f.settingsPath, JSON.stringify({
+    env: {
+      ANTHROPIC_BASE_URL: 'https://relay-b.invalid/v1',
+      ANTHROPIC_API_KEY: fakeKeyB,
+      ANTHROPIC_MODEL: 'model-b'
+    }
+  }), 'utf8');
+  clearExternalClaudeCache();
+  const cfgB = inspectExternalClaudeConfig({ claudeHomeDir: f.claudeHome, env: {} });
+  const healthySwitched = evaluateExternalClaudeHealth(healthFile, cfgB, extCfg, waveT + 2000);
+  assert.equal(healthySwitched.status, 'healthy');
+  assert.equal(healthySwitched.auto_unblocked, false);
+  assert.equal(healthySwitched.consecutive_network_failures, 0);
+  assert.equal(healthySwitched.provider_host, 'https://relay-b.invalid/v1');
+  assert.equal(healthySwitched.active_model, 'model-b');
+  assert.equal(healthySwitched.last_error_category, null);
+
+  // P1 #3: Old spawn-time channel A process finishing AFTER user switched to blocked channel B must NOT auto-unblock/overwrite B
+  fs.writeFileSync(f.settingsPath, JSON.stringify({
+    env: {
+      ANTHROPIC_BASE_URL: 'https://relay-a.invalid/v1',
+      ANTHROPIC_API_KEY: fakeKeyA,
+      ANTHROPIC_MODEL: 'model-a'
+    }
+  }), 'utf8');
+  clearExternalClaudeCache();
+  const cfgA2 = inspectExternalClaudeConfig({ claudeHomeDir: f.claudeHome, env: {} });
+  resetExternalClaudeHealth(healthFile, Date.now(), { configFingerprint: cfgA2.config_fingerprint, providerHost: cfgA2.provider_host, activeModel: cfgA2.active_model });
+
+  const switchBarrier = path.join(f.root, 'a-started.flag');
+  const continueBarrier = path.join(f.root, 'switch-done.flag');
+  const midFlightCli = path.join(f.mockBinDir, 'midflight-claude.cjs');
+  fs.writeFileSync(midFlightCli, [
+    'const fs = require("node:fs");',
+    'fs.readFileSync(0, "utf8");',
+    'fs.writeFileSync(process.env.MOCK_STARTED_FLAG, "1", "utf8");',
+    'const deadline = Date.now() + 5000;',
+    'function waitSwitch() {',
+    '  if (fs.existsSync(process.env.MOCK_DONE_FLAG) || Date.now() >= deadline) {',
+    '    console.log(JSON.stringify({ type: "result", is_error: false, result: "old-a-finished", session_id: "sess-a" }));',
+    '    process.exit(0);',
+    '    return;',
+    '  }',
+    '  setTimeout(waitSwitch, 20);',
+    '}',
+    'waitSwitch();'
+  ].join('\n'), 'utf8');
+
+  const taskAPromise = runExternalClaudeTaskAsync({
+    cwd: f.project,
+    prompt: 'slow task on channel A',
+    claudeBin: [process.execPath, midFlightCli],
+    claudeHomeDir: f.claudeHome,
+    healthFile,
+    env: {
+      MOCK_STARTED_FLAG: switchBarrier,
+      MOCK_DONE_FLAG: continueBarrier
+    }
+  });
+
+  // Wait until process A has actually spawned, then switch settings to B and block B with 401
+  const waitStart = Date.now();
+  while (!fs.existsSync(switchBarrier) && Date.now() - waitStart < 4000) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(fs.existsSync(switchBarrier), true);
+  fs.writeFileSync(f.settingsPath, JSON.stringify({
+    env: {
+      ANTHROPIC_BASE_URL: 'https://relay-b.invalid/v1',
+      ANTHROPIC_API_KEY: fakeKeyB,
+      ANTHROPIC_MODEL: 'model-b'
+    }
+  }), 'utf8');
+  clearExternalClaudeCache();
+  const cfgB2 = inspectExternalClaudeConfig({ claudeHomeDir: f.claudeHome, env: {} });
+  const blockedB = recordExternalClaudeOutcome(healthFile, { ok: false, error: 'HTTP 401 Unauthorized' }, cfgB2, extCfg, Date.now());
+  assert.equal(blockedB.status, 'blocked');
+  fs.writeFileSync(continueBarrier, 'go', 'utf8');
+
+  const resA = await taskAPromise;
+  assert.equal(resA.ok, true);
+  assert.equal(resA.stale_config_skipped, true);
+  assert.equal(resA.health.status, 'blocked', 'stale A completion must NOT unblock newly blocked channel B');
+  assert.equal(resA.health.config_fingerprint, cfgB2.config_fingerprint);
+
+  // P2 #4: HTTP 500 / 408 classification and head+tail capture of >800 char non-JSON HTML 502 error page
+  assert.equal(classifyExternalClaudeFailure({ ok: false, error: 'API Error: 500 Internal Server Error' }).category, 'transient_network');
+  assert.equal(classifyExternalClaudeFailure({ ok: false, error: 'HTTP 408 Request Timeout' }).category, 'transient_network');
+  const htmlErrCli = path.join(f.mockBinDir, 'html502-claude.cjs');
+  fs.writeFileSync(htmlErrCli, [
+    'require("node:fs").readFileSync(0, "utf8");',
+    'console.log("<html><head><title>502 Bad Gateway</title></head><body>" + "padding-".repeat(140) + "tail-end</body></html>");',
+    'process.exit(1);'
+  ].join('\n'), 'utf8');
+  resetExternalClaudeHealth(healthFile, Date.now(), { configFingerprint: cfgB2.config_fingerprint });
+  const html502Res = await runExternalClaudeTaskAsync({
+    cwd: f.project,
+    prompt: 'trigger 502 html',
+    claudeBin: [process.execPath, htmlErrCli],
+    claudeHomeDir: f.claudeHome,
+    healthFile
+  });
+  assert.equal(html502Res.ok, false);
+  assert.match(html502Res.error, /502 Bad Gateway/);
+  assert.equal(html502Res.error_category, 'transient_network');
+
+  // P2 #5: camelCase credentials (.credentials.json) & quoted JSON "x-api-key" / "Authorization" redaction
+  const credsPath = path.join(f.claudeHome, '.credentials.json');
+  fs.writeFileSync(credsPath, JSON.stringify({
+    claudeAiOauth: {
+      accessToken: 'opaque_oauth_access_tok_9999',
+      refreshToken: 'opaque_oauth_refresh_tok_8888'
+    },
+    apiKey: 'opaque_creds_api_key_7777'
+  }), 'utf8');
+  const camelLeakCli = path.join(f.mockBinDir, 'camel-leak-claude.cjs');
+  fs.writeFileSync(camelLeakCli, [
+    'require("node:fs").readFileSync(0, "utf8");',
+    'console.log(JSON.stringify({ type: "result", is_error: true, result: JSON.stringify({ "x-api-key": "inline_quoted_secret_5555", access: "opaque_oauth_access_tok_9999", refresh: "opaque_oauth_refresh_tok_8888", cred: "opaque_creds_api_key_7777" }), session_id: "s-camel" }));',
+    'process.exit(1);'
+  ].join('\n'), 'utf8');
+  const camelRes = await runExternalClaudeTaskAsync({
+    cwd: f.project,
+    prompt: 'check camelCase leak redaction',
+    claudeBin: [process.execPath, camelLeakCli],
+    claudeHomeDir: f.claudeHome,
+    healthFile
+  });
+  const serializedCamel = JSON.stringify(camelRes);
+  for (const secret of ['opaque_oauth_access_tok_9999', 'opaque_oauth_refresh_tok_8888', 'opaque_creds_api_key_7777', 'inline_quoted_secret_5555']) {
+    assert.equal(serializedCamel.includes(secret), false, `Must redact ${secret}`);
+  }
+  assert.equal(redactSecretLikeText('{"Authorization": "custom_bearer_abc12345"}').includes('custom_bearer_abc12345'), false);
+
+  // P1 #1: withHealthFileLock refuses unlocked write on live lock timeout, reclaims stale lock, and never deletes another holder's lock
+  const lockFile = `${healthFile}.lock`;
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: Date.now(), token: 'external-live-lock' }), 'utf8');
+  let ranUnlocked = false;
+  assert.throws(
+    () => withHealthFileLock(healthFile, () => { ranUnlocked = true; }, 60),
+    /Timed out acquiring external Claude health lock/
+  );
+  assert.equal(ranUnlocked, false);
+  fs.unlinkSync(lockFile);
+
+  // Stale timestamp lock is reclaimed cleanly
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: Date.now() - 60000, token: 'expired-stale-lock' }), 'utf8');
+  const reclaimed = withHealthFileLock(healthFile, () => 'ok-reclaimed', 200);
+  assert.equal(reclaimed, 'ok-reclaimed');
+  assert.equal(fs.existsSync(lockFile), false);
+
+  // Owner token check prevents deleting a newer holder's lock if lock file was replaced mid-run
+  withHealthFileLock(healthFile, () => {
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: Date.now(), token: 'newer-owner-token' }), 'utf8');
+  }, 200);
+  assert.equal(fs.existsSync(lockFile), true, 'must NOT unlink a lock owned by a newer token');
+  assert.equal(JSON.parse(fs.readFileSync(lockFile, 'utf8')).token, 'newer-owner-token');
+  fs.unlinkSync(lockFile);
 });
