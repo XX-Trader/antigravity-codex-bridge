@@ -94,19 +94,30 @@
   ['mousedown', 'click'].forEach(ev => cardEl.addEventListener(ev, e => e.stopPropagation()));
 
   function findChatInputElement(scopeRoot = null) {
-    const filterValid = root => Array.from((root || document).querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]'))
+    const filterValid = (root, requireBottom = true) => Array.from((root || document).querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]'))
       .filter(el => {
         if (!el || el.closest?.(`#${PILL_HOST_ID}, [${PILL_ATTR}="1"], #${PORTAL_HOST_ID}`)) return false;
         const r = el.getBoundingClientRect();
-        return r.width > 120 && r.height > 16 && r.bottom > window.innerHeight * 0.35;
+        return r.width > 120 && r.height > 16 && (!requireBottom || r.bottom > window.innerHeight * 0.35);
       })
       .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
 
+    const searchRoot = (scopeRoot && scopeRoot !== document.body && scopeRoot.isConnected) ? scopeRoot : document;
+    const inputBoxes = Array.from(searchRoot.querySelectorAll('[data-testid="agent-input-box"]')).filter(box => {
+      if (box.closest?.(`#${PILL_HOST_ID}, [${PILL_ATTR}="1"], #${PORTAL_HOST_ID}`)) return false;
+      const r = box.getBoundingClientRect();
+      return r.width > 120 && r.height > 20;
+    }).sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+    for (const box of inputBoxes) {
+      const inBox = filterValid(box, false);
+      if (inBox[0]) return inBox[0];
+    }
+
     if (scopeRoot && scopeRoot !== document.body && scopeRoot.isConnected) {
-      const scoped = filterValid(scopeRoot);
+      const scoped = filterValid(scopeRoot, true);
       return scoped[0] || null;
     }
-    const globalCands = filterValid(document);
+    const globalCands = filterValid(document, true);
     return globalCands[0] || null;
   }
 
@@ -170,6 +181,7 @@
       return true;
     };
     const isExcludedBtn = btn => {
+      if (btn.classList?.contains('agy-stop-button')) return true;
       const hasPopup = String(btn.getAttribute('aria-haspopup') || '').trim().toLowerCase();
       if (hasPopup && hasPopup !== 'false') return true;
       const ariaExpanded = String(btn.getAttribute('aria-expanded') || '').trim().toLowerCase();
@@ -179,7 +191,7 @@
       const tid = String(btn.getAttribute('data-testid') || '').toLowerCase();
       const txt = String(btn.textContent || '').trim().toLowerCase();
       const combined = `${aria} ${title} ${tid} ${txt}`;
-      return /(?:voice|record|mic|attach|add context|model|turbo|permission|stop|cancel|abort|delete|remove|close|pause|interrupt|halt|image|photo|upload|file|expand|menu|more|setting|停止|取消|终止|语音|录音|关闭|暂停|中断|上传|图片|文件|更多|设置)/.test(combined);
+      return /(?:voice|record|mic|attach|add[-_\s]*context|model|turbo|permission|stop|cancel|abort|delete|remove|close|pause|interrupt|halt|image|photo|upload|file|expand|menu|more|setting|停止|取消|终止|语音|录音|备忘录|上下文|模型|权限|预设|极速|关闭|暂停|中断|上传|图片|文件|更多|设置)/.test(combined);
     };
     const matchExactAntigravitySend = btn => {
       if (isExcludedBtn(btn)) return false;
@@ -233,7 +245,7 @@
     for (let depth = 0; depth < 6 && cur; depth += 1) {
       const cr = cur.getBoundingClientRect?.();
       if (cr && cr.height > window.innerHeight * 0.55) break;
-      const cancelBtn = cur.querySelector('button[data-testid="input-cancel-button"]');
+      const cancelBtn = cur.querySelector('button[data-testid="input-cancel-button"], button.agy-stop-button');
       if (cancelBtn) {
         const r = cancelBtn.getBoundingClientRect();
         if (r.width > 0 && r.height > 0 && r.bottom >= edRect.top - 40 && r.top <= edRect.bottom + 90) return true;

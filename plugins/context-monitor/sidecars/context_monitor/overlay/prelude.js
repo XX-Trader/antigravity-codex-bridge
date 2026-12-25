@@ -2,7 +2,8 @@
   const PILL_HOST_ID = 'ag-ctx-mon-pill-host';
   const PILL_ATTR = 'data-ag-ctx-pill';
   const PORTAL_HOST_ID = 'ag-ctx-mon-portal-host';
-  const MODE_BTN_RE = /^(?:turbo|auto|plan|planning|fast|ask|manual|safe|review|confirm|act|normal|supervised|autonomous|always\s*allow|自动|规划|快速|询问|手动|安全|审批)(?:\s*(?:mode|模式))?$/i;
+  const MODE_BTN_RE = /^(?:turbo|auto|plan|planning|fast|ask|manual|safe|review|confirm|act|normal|supervised|autonomous|always\s*allow|default|full\s*access|yolo|自动|规划|快速|极速|默认|询问|手动|安全|审批|审查|完全访问|自主|严格|只读)(?:\s*(?:mode|模式))?$/i;
+  const PERM_ARIA_RE = /(?:permission|权限预设|权限模式)/i;
   const MODEL_BTN_RE = /\b(?:gemini|claude|gpt|neon|carbon|argon|hydrogen|flash|sonnet|opus|haiku|o[134])\b/i;
 
   try { window.__agContextMonitorOverlay?.dispose?.(); } catch {}

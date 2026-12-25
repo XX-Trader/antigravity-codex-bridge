@@ -932,3 +932,957 @@ test('discoverLiveCdpPorts uses full 3s->6s->12s->24s->30s backoff measured afte
   assert.equal(versionProbes, 1);
   assert.equal(listProbes, 0, 'stopped bridge must abort before ensureBridgeServer /json/list');
 });
+
+test('context-monitor overlay v2026.12.25.02 mounts in Antigravity 2.43.1 zh-CN, narrow-collapsed, Tier 2/3/4 fallbacks, and composer submit guards', async () => {
+  const cdpUrl = pathToFileURL(path.resolve(__dirname, '..', 'plugins', 'context-monitor', 'sidecars', 'context_monitor', 'cdp-bridge.mjs')).href;
+  const assembleUrl = pathToFileURL(path.resolve(__dirname, '..', 'plugins', 'context-monitor', 'sidecars', 'context_monitor', 'overlay', 'assemble.mjs')).href;
+  const { OVERLAY_VERSION } = await import(cdpUrl);
+  const { loadOverlayBundleSource } = await import(assembleUrl);
+  const overlaySrc = loadOverlayBundleSource();
+
+  // Static contract assertions
+  assert.equal(OVERLAY_VERSION, '2026.12.25.02');
+  assert.match(overlaySrc, /permissions-selector-trigger/);
+  assert.match(overlaySrc, /\.agy-composer-footer/);
+  assert.match(overlaySrc, /agent-input-box/);
+  assert.match(overlaySrc, /极速/);
+  assert.match(overlaySrc, /PERM_ARIA_RE/);
+  assert.match(overlaySrc, /备忘录\|上下文\|模型\|权限\|预设\|极速/);
+  assert.match(overlaySrc, /agy-stop-button/);
+
+  const ps1Text = fs.readFileSync(path.resolve(__dirname, '..', 'plugins', 'context-monitor', 'scripts', 'Configure-InputBarCdp.ps1'), 'utf8');
+  assert.match(ps1Text, /Resolve-PhysicalPath/);
+  assert.match(ps1Text, /GetRelativePath/);
+
+  // Minimal compliant DOM sandbox to execute real assembled overlay bundle
+  function createMockDomSandbox({ innerWidth = 1280, innerHeight = 800, convId = CONV_ID } = {}) {
+    const timers = new Set();
+    let nextIntervalId = 1;
+    const intervalMap = new Map();
+    const docListeners = new Map();
+    const winListeners = new Map();
+    let observerCbs = [];
+    let fakeNowMs = BASE_NOW;
+
+    class MockDate extends Date {
+      constructor(...args) {
+        if (args.length === 0) super(fakeNowMs);
+        else super(...args);
+      }
+      static now() { return fakeNowMs; }
+    }
+
+    function parseCssText(cssText) {
+      const map = {};
+      for (const part of String(cssText || '').split(';')) {
+        const idx = part.indexOf(':');
+        if (idx <= 0) continue;
+        const k = part.slice(0, idx).trim();
+        const v = part.slice(idx + 1).trim();
+        if (k) map[k] = v;
+      }
+      return map;
+    }
+
+    function makeStyleObj() {
+      const props = {};
+      let cssTextWrites = 0;
+      return new Proxy(props, {
+        get(target, prop) {
+          if (prop === '_cssTextWrites') return cssTextWrites;
+          if (prop === 'cssText') {
+            return Object.entries(target).map(([k, v]) => `${k}: ${v};`).join(' ');
+          }
+          return target[prop] ?? '';
+        },
+        set(target, prop, val) {
+          if (prop === 'cssText') {
+            cssTextWrites += 1;
+            for (const k of Object.keys(target)) delete target[k];
+            Object.assign(target, parseCssText(String(val || '')));
+            return true;
+          }
+          target[prop] = String(val ?? '');
+          return true;
+        }
+      });
+    }
+
+    function matchSimpleSelector(el, sel) {
+      if (!el || el.nodeType !== 1) return false;
+      const tokens = [];
+      const re = /(#[^.#\s[\]]+|\.[^.#\s[\]]+|\[[^\]]+\]|[a-zA-Z0-9_-]+)/g;
+      let m;
+      while ((m = re.exec(sel)) !== null) tokens.push(m[1]);
+      if (!tokens.length) return false;
+      for (const tok of tokens) {
+        if (tok.startsWith('#')) {
+          if (el.id !== tok.slice(1)) return false;
+        } else if (tok.startsWith('.')) {
+          const cls = tok.slice(1);
+          if (!el.classList.contains(cls)) return false;
+        } else if (tok.startsWith('[')) {
+          const inner = tok.slice(1, -1);
+          const starIdx = inner.indexOf('*=');
+          const eqIdx = inner.indexOf('=');
+          if (starIdx > 0) {
+            const attr = inner.slice(0, starIdx).trim();
+            const val = inner.slice(starIdx + 2).trim().replace(/^["']|["']$/g, '');
+            const actual = el.getAttribute(attr);
+            if (!actual || !actual.includes(val)) return false;
+          } else if (eqIdx > 0) {
+            const attr = inner.slice(0, eqIdx).trim();
+            const val = inner.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
+            if (el.getAttribute(attr) !== val) return false;
+          } else {
+            if (!el.hasAttribute(inner.trim())) return false;
+          }
+        } else {
+          if (el.tagName !== tok.toUpperCase()) return false;
+        }
+      }
+      return true;
+    }
+
+    function matchSelectorChain(el, singleChain) {
+      const parts = singleChain.trim().split(/\s+/).filter(Boolean);
+      if (!parts.length) return false;
+      if (!matchSimpleSelector(el, parts[parts.length - 1])) return false;
+      let cur = el.parentElement;
+      for (let i = parts.length - 2; i >= 0; i -= 1) {
+        while (cur && !matchSimpleSelector(cur, parts[i])) {
+          cur = cur.parentElement;
+        }
+        if (!cur) return false;
+        cur = cur.parentElement;
+      }
+      return true;
+    }
+
+    function matchesAny(el, selector) {
+      return String(selector || '').split(',').some(s => matchSelectorChain(el, s));
+    }
+
+    function collectAll(root, out = []) {
+      for (const ch of root.children || []) {
+        out.push(ch);
+        collectAll(ch, out);
+      }
+      return out;
+    }
+
+    class MockElement {
+      constructor(tagName) {
+        this.nodeType = 1;
+        this.tagName = String(tagName || 'DIV').toUpperCase();
+        this.children = [];
+        this.parentElement = null;
+        this._attrs = new Map();
+        this._rect = { x: 0, y: 0, left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 };
+        this.style = makeStyleObj();
+        this._innerText = '';
+        this._textContent = '';
+        this.hidden = false;
+        this.disabled = false;
+        this.shadowRoot = null;
+        const self = this;
+        this.classList = {
+          contains(c) { return self.className.split(/\s+/).filter(Boolean).includes(c); },
+          add(...cs) {
+            const set = new Set(self.className.split(/\s+/).filter(Boolean));
+            for (const c of cs) if (c) set.add(c);
+            self.className = Array.from(set).join(' ');
+          },
+          remove(...cs) {
+            const drop = new Set(cs);
+            self.className = self.className.split(/\s+/).filter(c => c && !drop.has(c)).join(' ');
+          },
+          toggle(c, force) {
+            const has = this.contains(c);
+            const next = force === undefined ? !has : Boolean(force);
+            if (next) this.add(c); else this.remove(c);
+            return next;
+          }
+        };
+      }
+      get id() { return this._attrs.get('id') || ''; }
+      set id(v) { this.setAttribute('id', String(v)); }
+      get className() { return this._attrs.get('class') || ''; }
+      set className(v) { this.setAttribute('class', String(v)); }
+      get isConnected() {
+        let cur = this;
+        while (cur) {
+          if (cur === doc.body) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      }
+      get nextSibling() {
+        if (!this.parentElement) return null;
+        const idx = this.parentElement.children.indexOf(this);
+        return idx >= 0 ? (this.parentElement.children[idx + 1] || null) : null;
+      }
+      get nextElementSibling() { return this.nextSibling; }
+      get innerText() {
+        if (this._innerText) return this._innerText;
+        return this.children.map(c => c.innerText).join(' ');
+      }
+      set innerText(v) { this._innerText = String(v ?? ''); }
+      get textContent() {
+        if (this._textContent) return this._textContent;
+        if (this._innerText) return this._innerText;
+        return this.children.map(c => c.textContent).join(' ');
+      }
+      set textContent(v) { this._textContent = String(v ?? ''); }
+      setAttribute(k, v) { this._attrs.set(String(k), String(v)); }
+      getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; }
+      hasAttribute(k) { return this._attrs.has(k); }
+      removeAttribute(k) { this._attrs.delete(String(k)); }
+      setRect(r) {
+        const x = r.x ?? r.left ?? 0;
+        const y = r.y ?? r.top ?? 0;
+        const width = r.width ?? r.w ?? 0;
+        const height = r.height ?? r.h ?? 0;
+        this._rect = { x, y, left: x, top: y, width, height, right: x + width, bottom: y + height };
+      }
+      getBoundingClientRect() { return { ...this._rect }; }
+      appendChild(child) {
+        if (!child) return child;
+        if (child.parentElement) child.remove();
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+      }
+      insertBefore(child, refNode) {
+        if (!refNode) return this.appendChild(child);
+        if (child.parentElement) child.remove();
+        const idx = this.children.indexOf(refNode);
+        if (idx < 0) return this.appendChild(child);
+        child.parentElement = this;
+        this.children.splice(idx, 0, child);
+        return child;
+      }
+      remove() {
+        if (!this.parentElement) return;
+        const arr = this.parentElement.children;
+        const idx = arr.indexOf(this);
+        if (idx >= 0) arr.splice(idx, 1);
+        this.parentElement = null;
+      }
+      addEventListener() {}
+      removeEventListener() {}
+      focus() { doc.activeElement = this; }
+      contains(other) {
+        let cur = other;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      }
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (matchesAny(cur, sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      }
+      querySelectorAll(sel) {
+        return collectAll(this).filter(el => matchesAny(el, sel));
+      }
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      }
+      attachShadow() {
+        const ids = new Map();
+        let html = '';
+        const sr = {
+          get innerHTML() { return html; },
+          set innerHTML(v) {
+            html = String(v || '');
+            ids.clear();
+            const re = /\bid="([^"]+)"/g;
+            let m;
+            while ((m = re.exec(html)) !== null) {
+              if (!ids.has(m[1])) {
+                const stub = new MockElement('DIV');
+                stub.id = m[1];
+                ids.set(m[1], stub);
+              }
+            }
+          },
+          getElementById(id) {
+            if (!ids.has(id)) {
+              const stub = new MockElement('DIV');
+              stub.id = id;
+              ids.set(id, stub);
+            }
+            return ids.get(id);
+          }
+        };
+        this.shadowRoot = sr;
+        return sr;
+      }
+    }
+
+    const doc = {
+      hidden: false,
+      activeElement: null,
+      body: new MockElement('BODY'),
+      createElement(tag) { return new MockElement(tag); },
+      getElementById(id) {
+        return collectAll(this.body).find(el => el.id === id) || null;
+      },
+      querySelectorAll(sel) {
+        return this.body.querySelectorAll(sel);
+      },
+      querySelector(sel) {
+        return this.body.querySelector(sel);
+      },
+      addEventListener(t, fn) {
+        if (!docListeners.has(t)) docListeners.set(t, new Set());
+        docListeners.get(t).add(fn);
+      },
+      removeEventListener(t, fn) {
+        docListeners.get(t)?.delete(fn);
+      }
+    };
+    doc.body.setRect({ x: 0, y: 0, width: innerWidth, height: innerHeight });
+
+    const win = {
+      innerWidth,
+      innerHeight,
+      __agContextMonitorBridgeConfig: { port: 12345, token: 'test-token', version: OVERLAY_VERSION, targetId: 'page-1' },
+      location: { pathname: `/c/${convId}`, search: '' },
+      history: { pushState() {}, replaceState() {} },
+      matchMedia: () => ({ matches: false }),
+      addEventListener(t, fn) {
+        if (!winListeners.has(t)) winListeners.set(t, new Set());
+        winListeners.get(t).add(fn);
+      },
+      removeEventListener(t, fn) {
+        winListeners.get(t)?.delete(fn);
+      }
+    };
+
+    const sandbox = {
+      window: win,
+      document: doc,
+      location: win.location,
+      history: win.history,
+      navigator: { clipboard: { writeText: async () => {} } },
+      getComputedStyle: () => ({ backgroundColor: 'rgb(19, 19, 19)' }),
+      MutationObserver: class {
+        constructor(cb) { this.cb = cb; observerCbs.push(cb); }
+        observe() {}
+        disconnect() { observerCbs = observerCbs.filter(c => c !== this.cb); }
+      },
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({
+          conversation_id: convId,
+          level: 'green',
+          metrics: { available: true, latest_context_tokens: 18000, series: [] },
+          config: { warn_tokens: 300000, critical_tokens: 420000 }
+        })
+      }),
+      setTimeout: (fn, ms, ...args) => {
+        const h = setTimeout(() => { timers.delete(h); fn(...args); }, ms);
+        h.unref?.();
+        timers.add(h);
+        return h;
+      },
+      clearTimeout: h => { timers.delete(h); clearTimeout(h); },
+      setInterval: (fn, _ms, ...args) => {
+        const id = nextIntervalId++;
+        intervalMap.set(id, () => fn(...args));
+        return id;
+      },
+      clearInterval: id => { intervalMap.delete(id); },
+      AbortController,
+      URLSearchParams,
+      Event,
+      InputEvent: class InputEvent extends Event {},
+      KeyboardEvent: class KeyboardEvent extends Event {},
+      Date: MockDate,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      JSON,
+      Map,
+      Set,
+      Promise,
+      Error,
+      console
+    };
+    sandbox.globalThis = sandbox;
+    win.window = win;
+
+    return {
+      sandbox,
+      doc,
+      win,
+      MockElement,
+      advanceTime(ms) { fakeNowMs += ms; },
+      runAnchorTick() {
+        for (const fn of Array.from(intervalMap.values())) fn();
+      },
+      cleanup() {
+        try { win.__agContextMonitorOverlay?.dispose?.(); } catch {}
+        for (const h of timers) clearTimeout(h);
+        timers.clear();
+        intervalMap.clear();
+      }
+    };
+  }
+
+  function buildConvView(MockElement, doc, {
+    convId = CONV_ID,
+    withPermTrigger = true,
+    permText = '极速',
+    permAria = '智能体权限预设：极速',
+    withModelTrigger = true,
+    modelText = 'Orchestrator Gemini Neon 极高',
+    withFooter = true,
+    withComposer = true,
+    viewRect = { x: 257, y: 46, width: 1015, height: 634 }
+  } = {}) {
+    const view = new MockElement('DIV');
+    view.setAttribute('data-testid', 'conversation-view');
+    view.setAttribute('data-cascade-id', convId);
+    view.setRect(viewRect);
+    doc.body.appendChild(view);
+
+    if (!withComposer) return { view };
+
+    const inputBox = new MockElement('DIV');
+    inputBox.setAttribute('data-testid', 'agent-input-box');
+    inputBox.setRect({ x: 381, y: 582, width: 768, height: 82 });
+    view.appendChild(inputBox);
+
+    const editor = new MockElement('DIV');
+    editor.setAttribute('contenteditable', 'true');
+    editor.setAttribute('role', 'combobox');
+    editor.setRect({ x: 386, y: 587, width: 758, height: 40 });
+    inputBox.appendChild(editor);
+
+    if (!withFooter) return { view, inputBox, editor };
+
+    const footer = new MockElement('DIV');
+    footer.className = 'agy-composer-footer flex w-full items-center justify-between';
+    footer.setRect({ x: 386, y: 627, width: 758, height: 32 });
+    inputBox.appendChild(footer);
+
+    const leftGroup = new MockElement('DIV');
+    leftGroup.className = 'flex min-w-0 flex-1 items-center gap-0';
+    leftGroup.setRect({ x: 388, y: 629, width: 594, height: 28 });
+    footer.appendChild(leftGroup);
+
+    const modelBtn = new MockElement('BUTTON');
+    if (withModelTrigger) modelBtn.setAttribute('data-testid', 'model-selector-trigger');
+    modelBtn.innerText = modelText;
+    modelBtn.setRect({ x: 416, y: 629, width: 206, height: 28 });
+    leftGroup.appendChild(modelBtn);
+
+    const rightGroup = new MockElement('DIV');
+    rightGroup.className = 'shrink-0 flex items-center gap-0.5';
+    rightGroup.setRect({ x: 986, y: 629, width: 156, height: 28 });
+    footer.appendChild(rightGroup);
+
+    let permBtn = null;
+    if (withPermTrigger) {
+      permBtn = new MockElement('BUTTON');
+      permBtn.setAttribute('data-testid', 'permissions-selector-trigger');
+      if (permAria) permBtn.setAttribute('aria-label', permAria);
+      permBtn.innerText = permText;
+      permBtn.setRect({ x: 986, y: 629, width: permText ? 52 : 28, height: 28 });
+      rightGroup.appendChild(permBtn);
+    }
+
+    const micBtn = new MockElement('BUTTON');
+    micBtn.setAttribute('aria-label', '录制语音备忘录');
+    micBtn.setRect({ x: 1040, y: 629, width: 28, height: 28 });
+    rightGroup.appendChild(micBtn);
+
+    return { view, inputBox, editor, footer, leftGroup, rightGroup, permBtn, modelBtn, micBtn };
+  }
+
+  // Case 1: Antigravity 2.43.1 zh-CN ("极速")
+  {
+    const env = createMockDomSandbox();
+    try {
+      const dom = buildConvView(env.MockElement, env.doc, { permText: '极速' });
+      vm.runInNewContext(overlaySrc, env.sandbox);
+      const pill = env.doc.querySelector('[data-ag-ctx-pill="1"]');
+      assert.ok(pill, 'zh-CN pill must mount');
+      assert.equal(pill.parentElement, dom.rightGroup);
+      assert.equal(pill.nextSibling, dom.permBtn);
+      assert.equal(pill.style.position, 'relative');
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // Case 2: Narrow-collapsed permissions button (empty text, icon-only 28x28)
+  {
+    const env = createMockDomSandbox({ innerWidth: 380 });
+    try {
+      const dom = buildConvView(env.MockElement, env.doc, { permText: '', permAria: '智能体权限预设：极速' });
+      vm.runInNewContext(overlaySrc, env.sandbox);
+      const pill = env.doc.querySelector('[data-ag-ctx-pill="1"]');
+      assert.ok(pill, 'narrow-collapsed pill must mount');
+      assert.equal(pill.parentElement, dom.rightGroup);
+      assert.equal(pill.nextSibling, dom.permBtn);
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // Case 3: Missing permissions-selector-trigger falls back to .agy-composer-footer rightGroup
+  {
+    const env = createMockDomSandbox();
+    try {
+      const dom = buildConvView(env.MockElement, env.doc, { withPermTrigger: false });
+      vm.runInNewContext(overlaySrc, env.sandbox);
+      const pill = env.doc.querySelector('[data-ag-ctx-pill="1"]');
+      assert.ok(pill, 'footer-fallback pill must mount');
+      assert.equal(pill.parentElement, dom.rightGroup);
+      assert.equal(pill.nextSibling, dom.micBtn);
+      assert.equal(pill.style.position, 'relative');
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // Case 4: Legacy EN input bar without data-testid ("Turbo" + "Gemini")
+  {
+    const env = createMockDomSandbox();
+    try {
+      const { view, rightGroup, permBtn } = buildConvView(env.MockElement, env.doc, {
+        permText: 'Turbo',
+        permAria: '',
+        withModelTrigger: false,
+        modelText: 'Gemini 2.5 Pro'
+      });
+      // Remove data-testid on permBtn & inputBox and strip agy-composer-footer class to force pure legacy text fallback
+      permBtn.removeAttribute('data-testid');
+      view.querySelector('[data-testid="agent-input-box"]').removeAttribute('data-testid');
+      view.querySelector('.agy-composer-footer').className = 'legacy-footer flex';
+      vm.runInNewContext(overlaySrc, env.sandbox);
+      const pill = env.doc.querySelector('[data-ag-ctx-pill="1"]');
+      assert.ok(pill, 'legacy EN pill must mount');
+      assert.equal(pill.parentElement, rightGroup);
+      assert.equal(pill.nextSibling, permBtn);
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // Case 5: Missing all composer anchors in conversation-view requires >=3 syncs AND >=2000ms, avoids CSSOM rewrite churn, then re-anchors inline once composer arrives
+  {
+    const env = createMockDomSandbox();
+    try {
+      const { view } = buildConvView(env.MockElement, env.doc, { withComposer: false });
+      vm.runInNewContext(overlaySrc, env.sandbox);
+      assert.equal(env.doc.querySelector('[data-ag-ctx-pill="1"]'), null, 'initial sync must debounce');
+      // 3 rapid DOM ticks within <2000ms must NOT flash fixed fallback
+      env.advanceTime(250);
+      env.runAnchorTick();
+      env.advanceTime(250);
+      env.runAnchorTick();
+      env.advanceTime(250);
+      env.runAnchorTick();
+      assert.equal(env.doc.querySelector('[data-ag-ctx-pill="1"]'), null, 'rapid <2000ms mutations must not trigger fixed fallback');
+
+      // Crossing >=2000ms window mounts Tier 4 fixed fallback and keeps normalized style.cssText writes at 1
+      env.advanceTime(1500);
+      env.runAnchorTick();
+      const pill = env.doc.querySelector('[data-ag-ctx-pill="1"]');
+      assert.ok(pill, 'sync >=2000ms and >=3 counts must mount fixed fallback pill inside body');
+      assert.equal(pill.parentElement, env.doc.body);
+      assert.equal(pill.style.position, 'fixed');
+      assert.match(pill.style.cssText, /^position: fixed;/);
+      const writesAfterMount = pill.style._cssTextWrites;
+      env.advanceTime(1000);
+      env.runAnchorTick();
+      assert.equal(pill.style._cssTextWrites, writesAfterMount, 'CSSOM normalized comparison must not rewrite style.cssText on steady ticks');
+
+      // Now attach a real 2.43.1 composer into the same conversation-view -> must migrate back inline
+      const footer = new env.MockElement('DIV');
+      footer.className = 'agy-composer-footer flex';
+      footer.setRect({ x: 386, y: 627, width: 758, height: 32 });
+      const leftGroup = new env.MockElement('DIV');
+      leftGroup.setRect({ x: 388, y: 629, width: 594, height: 28 });
+      const rightGroup = new env.MockElement('DIV');
+      rightGroup.setRect({ x: 986, y: 629, width: 156, height: 28 });
+      const permBtn = new env.MockElement('BUTTON');
+      permBtn.setAttribute('data-testid', 'permissions-selector-trigger');
+      permBtn.innerText = '极速';
+      permBtn.setRect({ x: 986, y: 629, width: 52, height: 28 });
+      const micBtn = new env.MockElement('BUTTON');
+      micBtn.setRect({ x: 1040, y: 629, width: 28, height: 28 });
+      rightGroup.appendChild(permBtn);
+      rightGroup.appendChild(micBtn);
+      footer.appendChild(leftGroup);
+      footer.appendChild(rightGroup);
+      view.appendChild(footer);
+
+      env.runAnchorTick();
+      assert.equal(pill.parentElement, rightGroup);
+      assert.equal(pill.nextSibling, permBtn);
+      assert.equal(pill.style.position, 'relative');
+    } finally {
+      env.cleanup();
+    }
+
+    // Time >=2000ms with miss count <3 must NOT mount Tier 4 fixed fallback until 3rd miss
+    const envTimeOnly = createMockDomSandbox();
+    try {
+      buildConvView(envTimeOnly.MockElement, envTimeOnly.doc, { withComposer: false });
+      vm.runInNewContext(overlaySrc, envTimeOnly.sandbox);
+      // Initial run was miss #1 at t=0
+      assert.equal(envTimeOnly.doc.querySelector('[data-ag-ctx-pill="1"]'), null, 'initial miss #1 must debounce');
+
+      // Advance >=2000ms and trigger only 2nd miss -> elapsed>=2000ms, count=2 < 3
+      envTimeOnly.advanceTime(2500);
+      envTimeOnly.runAnchorTick();
+      assert.equal(envTimeOnly.doc.querySelector('[data-ag-ctx-pill="1"]'), null, 'elapsed >=2000ms with count=2 (<3) must not mount fixed fallback');
+
+      // 3rd miss now meets both >=3 counts and >=2000ms elapsed
+      envTimeOnly.runAnchorTick();
+      const pill = envTimeOnly.doc.querySelector('[data-ag-ctx-pill="1"]');
+      assert.ok(pill, '3rd miss after >=2000ms must mount Tier 4 fixed fallback inside body');
+      assert.equal(pill.parentElement, envTimeOnly.doc.body);
+      assert.equal(pill.style.position, 'fixed');
+    } finally {
+      envTimeOnly.cleanup();
+    }
+  }
+
+  // Case 6: Tier 2a (aria-label without data-testid) + off-row stray permission button must not block same-row text candidate
+  {
+    const env = createMockDomSandbox();
+    try {
+      const { view, rightGroup, permBtn } = buildConvView(env.MockElement, env.doc, {
+        permText: 'Turbo',
+        permAria: '',
+        withModelTrigger: false,
+        modelText: 'Gemini 2.5 Pro'
+      });
+      permBtn.removeAttribute('data-testid');
+      view.querySelector('[data-testid="agent-input-box"]').removeAttribute('data-testid');
+      view.querySelector('.agy-composer-footer').className = 'legacy-footer flex';
+
+      // Add a stray off-row permission button in message stream (bottom > 0.55*800, different top=460 vs 629)
+      const strayBtn = new env.MockElement('BUTTON');
+      strayBtn.setAttribute('aria-label', 'Allow tool permission once');
+      strayBtn.innerText = 'Allow';
+      strayBtn.setRect({ x: 420, y: 460, width: 80, height: 28 });
+      view.appendChild(strayBtn);
+
+      vm.runInNewContext(overlaySrc, env.sandbox);
+      let pill = env.doc.querySelector('[data-ag-ctx-pill="1"]');
+      assert.ok(pill);
+      assert.equal(pill.parentElement, rightGroup, 'same-row text button must beat off-row stray permission aria button');
+      assert.equal(pill.nextSibling, permBtn);
+    } finally {
+      env.cleanup();
+    }
+
+    // Pure Tier 2a: aria-label on narrow icon-only button without data-testid
+    const env2 = createMockDomSandbox();
+    try {
+      const { rightGroup, permBtn } = buildConvView(env2.MockElement, env2.doc, {
+        permText: '',
+        permAria: '智能体权限预设：极速'
+      });
+      permBtn.removeAttribute('data-testid');
+      vm.runInNewContext(overlaySrc, env2.sandbox);
+      const pill = env2.doc.querySelector('[data-ag-ctx-pill="1"]');
+      assert.ok(pill, 'Tier 2a aria-label without data-testid must mount');
+      assert.equal(pill.parentElement, rightGroup);
+      assert.equal(pill.nextSibling, permBtn);
+    } finally {
+      env2.cleanup();
+    }
+  }
+
+  // Case 7: Tier 2b zh-CN text ("极速") without data-testid or aria-label
+  {
+    const env = createMockDomSandbox();
+    try {
+      const { rightGroup, permBtn } = buildConvView(env.MockElement, env.doc, {
+        permText: '极速',
+        permAria: ''
+      });
+      permBtn.removeAttribute('data-testid');
+      vm.runInNewContext(overlaySrc, env.sandbox);
+      const pill = env.doc.querySelector('[data-ag-ctx-pill="1"]');
+      assert.ok(pill, 'Tier 2b zh-CN text without data-testid/aria must mount');
+      assert.equal(pill.parentElement, rightGroup);
+      assert.equal(pill.nextSibling, permBtn);
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // Case 8: Hidden 0x0 [data-testid="agent-input-box"] .agy-composer-footer must not block another visible .agy-composer-footer
+  {
+    const env = createMockDomSandbox();
+    try {
+      const { view } = buildConvView(env.MockElement, env.doc, { withComposer: false });
+      const hiddenBox = new env.MockElement('DIV');
+      hiddenBox.setAttribute('data-testid', 'agent-input-box');
+      hiddenBox.setRect({ x: 0, y: 0, width: 0, height: 0 });
+      const hiddenFooter = new env.MockElement('DIV');
+      hiddenFooter.className = 'agy-composer-footer';
+      hiddenFooter.setRect({ x: 0, y: 0, width: 0, height: 0 });
+      hiddenBox.appendChild(hiddenFooter);
+      view.appendChild(hiddenBox);
+
+      const visFooter = new env.MockElement('DIV');
+      visFooter.className = 'agy-composer-footer flex';
+      visFooter.setRect({ x: 386, y: 627, width: 758, height: 32 });
+      const visLeft = new env.MockElement('DIV');
+      visLeft.setRect({ x: 388, y: 629, width: 594, height: 28 });
+      const visRight = new env.MockElement('DIV');
+      visRight.setRect({ x: 986, y: 629, width: 156, height: 28 });
+      const visMic = new env.MockElement('BUTTON');
+      visMic.setAttribute('aria-label', '录制语音备忘录');
+      visMic.setRect({ x: 1040, y: 629, width: 28, height: 28 });
+      visRight.appendChild(visMic);
+      visFooter.appendChild(visLeft);
+      visFooter.appendChild(visRight);
+      view.appendChild(visFooter);
+
+      vm.runInNewContext(overlaySrc, env.sandbox);
+      const pill = env.doc.querySelector('[data-ag-ctx-pill="1"]');
+      assert.ok(pill, 'visible standalone .agy-composer-footer must mount despite hidden agent-input-box footer');
+      assert.equal(pill.parentElement, visRight);
+      assert.equal(pill.nextSibling, visMic);
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // Case 9: composer.js runtime behavior: upper-screen agent-input-box (<0.35h), zh-CN exclusion, and icon-only .agy-stop-button exclusion
+  {
+    const env = createMockDomSandbox({ innerHeight: 800 });
+    try {
+      const { view, inputBox, editor, footer, rightGroup, micBtn } = buildConvView(env.MockElement, env.doc, {
+        withPermTrigger: false
+      });
+      // Place composer in upper half (bottom=120 < 0.35*800=280, e.g. new-chat centered composer)
+      inputBox.setRect({ x: 381, y: 76, width: 768, height: 82 });
+      editor.setRect({ x: 386, y: 80, width: 758, height: 40 });
+      editor.innerText = 'test submit content';
+      footer.setRect({ x: 386, y: 124, width: 758, height: 32 });
+      rightGroup.setRect({ x: 986, y: 126, width: 156, height: 28 });
+      micBtn.setRect({ x: 1040, y: 126, width: 28, height: 28 });
+
+      const addCtxBtn = new env.MockElement('BUTTON');
+      addCtxBtn.setAttribute('aria-label', '添加上下文');
+      addCtxBtn.setRect({ x: 986, y: 126, width: 28, height: 28 });
+      rightGroup.insertBefore(addCtxBtn, micBtn);
+
+      // Pure icon-only .agy-stop-button without testid or text on the far right
+      const stopBtn = new env.MockElement('BUTTON');
+      stopBtn.className = 'agy-stop-button rounded-full';
+      stopBtn.setRect({ x: 1114, y: 126, width: 28, height: 28 });
+      rightGroup.appendChild(stopBtn);
+
+      vm.runInNewContext(overlaySrc, env.sandbox);
+      const st1 = env.win.__agContextMonitorOverlay.inspectChatSubmitState(CONV_ID, true);
+      assert.equal(st1.hasEditor, true, 'editor inside agent-input-box above 0.35h must be found');
+      assert.equal(st1.focused, true);
+      assert.equal(st1.hasCancelBtn, true, 'icon-only .agy-stop-button must be detected as live cancel button');
+      assert.equal(st1.sendBtnRect, null, 'excluded zh-CN buttons and .agy-stop-button must never be picked as sendBtnRect');
+
+      // Remove stopBtn and move zh-CN excluded buttons (no aria-haspopup/expanded) into rightmost fallback zone (r.right >= 1080) before adding sendBtn
+      stopBtn.remove();
+      micBtn.setRect({ x: 1114, y: 126, width: 28, height: 28 });
+      addCtxBtn.setRect({ x: 1084, y: 126, width: 28, height: 28 });
+      const zhModeBtn = new env.MockElement('BUTTON');
+      zhModeBtn.innerText = '极速';
+      zhModeBtn.setRect({ x: 1054, y: 126, width: 32, height: 28 });
+      rightGroup.appendChild(zhModeBtn);
+
+      const stMid = env.win.__agContextMonitorOverlay.inspectChatSubmitState(CONV_ID, false);
+      assert.equal(stMid.hasCancelBtn, false);
+      assert.equal(stMid.sendBtnRect, null, 'zh-CN excluded buttons inside rightmost candidate zone must not be picked as sendBtnRect');
+
+      // Now add real send button -> must resolve exact sendBtnRect
+      const sendBtn = new env.MockElement('BUTTON');
+      sendBtn.setAttribute('data-testid', 'send-button');
+      sendBtn.setRect({ x: 1114, y: 126, width: 28, height: 28 });
+      rightGroup.appendChild(sendBtn);
+
+      const st2 = env.win.__agContextMonitorOverlay.inspectChatSubmitState(CONV_ID, false);
+      assert.equal(st2.hasCancelBtn, false);
+      assert.equal(st2.exactSendBtn, true);
+      assert.deepEqual({ x: st2.sendBtnRect?.x, y: st2.sendBtnRect?.y }, { x: 1128, y: 140 });
+    } finally {
+      env.cleanup();
+    }
+  }
+});
+
+test('Configure-InputBarCdp.ps1 Resolve-PhysicalPath and Sync-SidecarFiles handle PSDrives, relative paths, UNC roots, junctions, loops, and -Status cleanly', t => {
+  const { spawnSync } = require('node:child_process');
+  const { root } = makeFixture(t);
+  const scriptPath = path.resolve(__dirname, '..', 'plugins', 'context-monitor', 'scripts', 'Configure-InputBarCdp.ps1');
+  const pwsh = process.env.CODEX_EXECUTOR_PWSH || 'pwsh.exe';
+
+  const realDir = path.join(root, 'real-plugin');
+  const junctionDir = path.join(root, 'junction-plugin');
+  fs.mkdirSync(path.join(realDir, 'sub'), { recursive: true });
+
+  const psCmd = `
+    $ErrorActionPreference = 'Stop'
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:TEST_SCRIPT_PATH, [ref]$null, [ref]$null)
+    $fnRes = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Resolve-PhysicalPath' }, $false)
+    $fnSync = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Sync-SidecarFiles' }, $false)
+    if (-not $fnRes) { throw 'Resolve-PhysicalPath not found' }
+    if (-not $fnSync) { throw 'Sync-SidecarFiles not found' }
+    . ([scriptblock]::Create($fnRes.Extent.Text))
+    . ([scriptblock]::Create($fnSync.Extent.Text))
+
+    $realDir = $env:TEST_REAL_DIR
+    $juncDir = $env:TEST_JUNC_DIR
+    $testRoot = $env:TEST_ROOT
+
+    $driveRoot = [System.IO.Path]::GetPathRoot($realDir)
+    $rootRes = Resolve-PhysicalPath $driveRoot
+
+    New-Item -ItemType Junction -Path $juncDir -Target $realDir | Out-Null
+    $r1 = Resolve-PhysicalPath $realDir
+    $r2 = Resolve-PhysicalPath $juncDir
+    $r3 = Resolve-PhysicalPath (Join-Path $realDir 'sub\\missing.js')
+    $r4 = Resolve-PhysicalPath (Join-Path $juncDir 'sub\\missing.js')
+
+    $psDrvMissing = ''
+    $psDrvExpected = Join-Path $realDir 'nonexistent\\foo[1].js'
+    New-PSDrive -Name AgTestDrv -PSProvider FileSystem -Root $realDir | Out-Null
+    try {
+      $psDrvMissing = Resolve-PhysicalPath 'AgTestDrv:\\nonexistent\\foo[1].js'
+    } finally {
+      Remove-PSDrive -Name AgTestDrv -Force -ErrorAction SilentlyContinue
+    }
+
+    $relMissing = ''
+    $relExpected = Join-Path $realDir 'rel\\missing.js'
+    Push-Location -LiteralPath $realDir
+    try {
+      $relMissing = Resolve-PhysicalPath 'rel\\missing.js'
+    } finally {
+      Pop-Location
+    }
+
+    $uncRoot = '\\\\server\\share'
+    $uncSubExpected = '\\\\server\\share\\sub\\missing.js'
+    $uncPair = & {
+      function Resolve-Path { throw [System.IO.FileNotFoundException]::new() }
+      function Test-Path { return $false }
+      @{
+        root = Resolve-PhysicalPath $uncRoot
+        sub  = Resolve-PhysicalPath $uncSubExpected
+      }
+    }
+    $uncRes = $uncPair.root
+    $uncSubRes = $uncPair.sub
+
+    $loopA = Join-Path $testRoot 'loop-a'
+    $loopB = Join-Path $testRoot 'loop-b'
+    $loopRes = ''
+    try {
+      & cmd.exe /c "mklink /J \`"$loopA\`" \`"$loopB\`" >nul && mklink /J \`"$loopB\`" \`"$loopA\`" >nul"
+      if ($LASTEXITCODE -ne 0) { throw "mklink failed: $LASTEXITCODE" }
+      $loopRes = Resolve-PhysicalPath $loopA
+    } finally {
+      try { [System.IO.Directory]::Delete($loopA, $false) } catch {}
+      try { [System.IO.Directory]::Delete($loopB, $false) } catch {}
+    }
+
+    $srcSidecar = Join-Path $testRoot 'sync-src'
+    $dstNormal = Join-Path $testRoot 'sync-dst-normal'
+    $dstSubJunc = Join-Path $testRoot 'sync-dst-subjunc'
+    New-Item -ItemType Directory -Path (Join-Path $srcSidecar 'overlay') -Force | Out-Null
+    New-Item -ItemType Directory -Path $dstNormal -Force | Out-Null
+    New-Item -ItemType Directory -Path $dstSubJunc -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $srcSidecar 'cdp-bridge.mjs') -Value 'bridge-v1' -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $srcSidecar 'overlay\\lifecycle.js') -Value 'lifecycle-v1' -Encoding UTF8
+
+    Sync-SidecarFiles $srcSidecar $dstNormal
+    $normalBridge = (Get-Content -Raw -Encoding UTF8 (Join-Path $dstNormal 'cdp-bridge.mjs')).Trim()
+    $normalLifecycle = (Get-Content -Raw -Encoding UTF8 (Join-Path $dstNormal 'overlay\\lifecycle.js')).Trim()
+    $nestedExists = Test-Path -LiteralPath (Join-Path $dstNormal 'overlay\\overlay')
+
+    $dstOverlayJunc = Join-Path $dstSubJunc 'overlay'
+    New-Item -ItemType Junction -Path $dstOverlayJunc -Target (Join-Path $srcSidecar 'overlay') | Out-Null
+    $subJuncBridge = ''
+    try {
+      Sync-SidecarFiles $srcSidecar $dstSubJunc
+      $subJuncBridge = (Get-Content -Raw -Encoding UTF8 (Join-Path $dstSubJunc 'cdp-bridge.mjs')).Trim()
+    } finally {
+      try { [System.IO.Directory]::Delete($dstOverlayJunc, $false) } catch {}
+    }
+
+    @{
+      driveRoot = $driveRoot
+      rootRes = $rootRes
+      real = $r1
+      junc = $r2
+      realMissing = $r3
+      juncMissing = $r4
+      psDrvMissing = $psDrvMissing
+      psDrvExpected = $psDrvExpected
+      relMissing = $relMissing
+      relExpected = $relExpected
+      uncRoot = $uncRoot
+      uncRes = $uncRes
+      uncSubExpected = $uncSubExpected
+      uncSubRes = $uncSubRes
+      loopRes = $loopRes
+      normalBridge = $normalBridge
+      normalLifecycle = $normalLifecycle
+      nestedExists = $nestedExists
+      subJuncBridge = $subJuncBridge
+    } | ConvertTo-Json -Compress
+  `;
+
+  const res = spawnSync(pwsh, ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
+    encoding: 'utf8',
+    windowsHide: true,
+    env: {
+      ...process.env,
+      TEST_SCRIPT_PATH: scriptPath,
+      TEST_ROOT: root,
+      TEST_REAL_DIR: realDir,
+      TEST_JUNC_DIR: junctionDir
+    }
+  });
+  assert.equal(res.status, 0, `pwsh failed: ${res.stderr}\n${res.stdout}`);
+  const parsed = JSON.parse(String(res.stdout || '').trim());
+  assert.equal(parsed.rootRes.toLowerCase(), parsed.driveRoot.toLowerCase());
+  assert.equal(parsed.junc.toLowerCase(), parsed.real.toLowerCase());
+  assert.equal(parsed.juncMissing.toLowerCase(), parsed.realMissing.toLowerCase());
+  assert.equal(parsed.psDrvMissing.toLowerCase(), parsed.psDrvExpected.toLowerCase());
+  assert.equal(parsed.relMissing.toLowerCase(), parsed.relExpected.toLowerCase());
+  assert.equal(parsed.uncRes.toLowerCase(), parsed.uncRoot.toLowerCase());
+  assert.equal(parsed.uncSubRes.toLowerCase(), parsed.uncSubExpected.toLowerCase());
+  assert.ok(parsed.loopRes.length > 0, 'looping junctions must hit depth cap and return non-empty path');
+  assert.equal(parsed.normalBridge, 'bridge-v1');
+  assert.equal(parsed.normalLifecycle, 'lifecycle-v1');
+  assert.equal(parsed.nestedExists, false);
+  assert.equal(parsed.subJuncBridge, 'bridge-v1');
+
+  const statusRes = spawnSync(pwsh, ['-NoProfile', '-NonInteractive', '-File', scriptPath, '-Status'], {
+    encoding: 'utf8',
+    windowsHide: true
+  });
+  assert.equal(statusRes.status, 0, `Configure-InputBarCdp.ps1 -Status failed: ${statusRes.stderr}`);
+});

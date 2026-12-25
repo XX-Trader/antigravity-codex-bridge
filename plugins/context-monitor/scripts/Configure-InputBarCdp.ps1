@@ -57,18 +57,93 @@ if ($mode -eq 'enable') {
   if (Test-Path -LiteralPath $flagFile) { Remove-Item -LiteralPath $flagFile -Force }
 }
 
+function Resolve-PhysicalPath([string]$p, [int]$depth = 0) {
+  if (-not $p) { return '' }
+  $full = $p
+  try {
+    $rp = Resolve-Path -LiteralPath $p -ErrorAction Stop
+    if ($rp.ProviderPath) { $full = $rp.ProviderPath } else { $full = $rp.Path }
+  } catch {
+    try {
+      $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p)
+    } catch {
+      try { $full = [System.IO.Path]::GetFullPath($p) } catch { $full = $p }
+    }
+  }
+  $full = [System.IO.Path]::TrimEndingDirectorySeparator($full)
+  if ($depth -ge 8) { return $full }
+
+  $cur = $full
+  $suffix = New-Object System.Collections.Generic.List[string]
+  while ($cur) {
+    if (Test-Path -LiteralPath $cur) {
+      try {
+        $item = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
+        if ($item.LinkType) {
+          $resolvedTarget = $null
+          if ($item | Get-Member -Name 'ResolveLinkTarget' -MemberType Method) {
+            try {
+              $t = $item.ResolveLinkTarget($true)
+              if ($t -and $t.FullName) { $resolvedTarget = $t.FullName }
+            } catch {}
+          }
+          if (-not $resolvedTarget -and $item.ResolvedTarget) { $resolvedTarget = [string]$item.ResolvedTarget }
+          if (-not $resolvedTarget -and $item.Target) {
+            $rawT = @($item.Target)[0]
+            if ($rawT) {
+              $curParent = [System.IO.Path]::GetDirectoryName($cur)
+              $resolvedTarget = if ([System.IO.Path]::IsPathRooted($rawT) -or -not $curParent) { $rawT } else { Join-Path $curParent $rawT }
+            }
+          }
+          if ($resolvedTarget) {
+            $base = [System.IO.Path]::TrimEndingDirectorySeparator($resolvedTarget)
+            if ($suffix.Count -gt 0) {
+              $suffix.Reverse()
+              $base = Join-Path $base ($suffix -join [System.IO.Path]::DirectorySeparatorChar)
+            }
+            return (Resolve-PhysicalPath $base ($depth + 1))
+          }
+        }
+      } catch {}
+    }
+    $parent = [System.IO.Path]::GetDirectoryName($cur)
+    if (-not $parent -or $parent -eq $cur) { break }
+    $leaf = [System.IO.Path]::GetFileName($cur)
+    if ($leaf) { $suffix.Add($leaf) }
+    $cur = $parent
+  }
+  return $full
+}
+
+function Sync-SidecarFiles([string]$srcSidecar, [string]$installedSidecar) {
+  $srcSidecarBase = (Get-Item -LiteralPath $srcSidecar).FullName
+  Get-ChildItem -LiteralPath $srcSidecarBase -File -Recurse | ForEach-Object {
+    $relPath = [System.IO.Path]::GetRelativePath($srcSidecarBase, $_.FullName)
+    $dstFile = Join-Path $installedSidecar $relPath
+    $dstDir = Split-Path $dstFile -Parent
+    if (-not (Test-Path -LiteralPath $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
+    if ((Resolve-PhysicalPath $_.FullName) -ine (Resolve-PhysicalPath $dstFile)) {
+      Copy-Item -LiteralPath $_.FullName -Destination $dstFile -Force
+    }
+  }
+}
+
 # 若从源码仓库运行且目标插件已安装，顺手同步到当前用户的插件目录
 $pluginSynced = $false
 if ($mode -eq 'enable') {
   $srcSidecar = Join-Path $pluginRoot 'sidecars\context_monitor'
   $installedRoot = Join-Path $env:USERPROFILE '.gemini\config\plugins\context-monitor'
   $installedSidecar = Join-Path $installedRoot 'sidecars\context_monitor'
-  $isDifferentDir = ($pluginRoot.TrimEnd('\', '/') -ine $installedRoot.TrimEnd('\', '/'))
+  $isDifferentDir = ((Resolve-PhysicalPath $pluginRoot) -ine (Resolve-PhysicalPath $installedRoot)) -and ((Resolve-PhysicalPath $srcSidecar) -ine (Resolve-PhysicalPath $installedSidecar))
   if ($isDifferentDir -and (Test-Path -LiteralPath $srcSidecar -PathType Container) -and (Test-Path -LiteralPath $installedSidecar -PathType Container)) {
-    Copy-Item -Path (Join-Path $srcSidecar '*') -Destination $installedSidecar -Force
+    Sync-SidecarFiles $srcSidecar $installedSidecar
     $installedScripts = Join-Path $installedRoot 'scripts'
     if (-not (Test-Path -LiteralPath $installedScripts)) { New-Item -ItemType Directory -Path $installedScripts -Force | Out-Null }
-    Copy-Item -Path (Join-Path $PSScriptRoot 'Configure-InputBarCdp.ps1') -Destination $installedScripts -Force
+    $srcScript = Join-Path $PSScriptRoot 'Configure-InputBarCdp.ps1'
+    $dstScript = Join-Path $installedScripts 'Configure-InputBarCdp.ps1'
+    if ((Resolve-PhysicalPath $srcScript) -ine (Resolve-PhysicalPath $dstScript)) {
+      Copy-Item -LiteralPath $srcScript -Destination $dstScript -Force
+    }
     $pluginSynced = $true
   }
 }

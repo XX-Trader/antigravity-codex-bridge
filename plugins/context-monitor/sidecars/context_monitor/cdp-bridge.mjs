@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { loadOverlayBundleSource } from './overlay/assemble.mjs';
 import { isValidConversationId } from './storage.mjs';
 
-export const OVERLAY_VERSION = '2026.12.06.19';
+export const OVERLAY_VERSION = '2026.12.25.02';
 export { loadOverlayBundleSource };
 
 export function resolveDevToolsPortCandidates(env = process.env, platform = process.platform, homeDir = homedir()) {

@@ -1,23 +1,93 @@
+  const INLINE_PILL_STYLE = 'display:inline-flex;align-items:center;flex-shrink:0;margin-right:4px;position:relative;z-index:20;';
+
   function cleanBtnText(btn) {
     return String(btn?.innerText || btn?.textContent || '').replace(/\s+/g, ' ').replace(/^[⌃⌄▾▴∨∧+\s]+|[⌃⌄▾▴∨∧\s]+$/g, '').trim();
   }
 
+  function isOwnOverlayEl(el) {
+    return Boolean(el?.closest?.(`#${PILL_HOST_ID}, [${PILL_ATTR}="1"], #${PORTAL_HOST_ID}, [class*="@container/titlebar"]`));
+  }
+
+  function isVisibleComposerControl(el, { minW = 14, minH = 14, maxH = 64 } = {}) {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= minW && r.height >= minH && r.height < maxH;
+  }
+
   function findComposerModeButton(scopeRoot) {
     const root = scopeRoot && scopeRoot.isConnected ? scopeRoot : document;
-    const btns = Array.from(root.querySelectorAll('button, [role="button"]')).filter(el => {
-      if (!el || el.closest?.(`#${PILL_HOST_ID}, [${PILL_ATTR}="1"], #${PORTAL_HOST_ID}, [class*="@container/titlebar"]`)) return false;
-      const r = el.getBoundingClientRect();
-      return r.width > 20 && r.height > 14 && r.height < 52 && r.bottom > window.innerHeight * 0.55;
-    });
-    const modeCandidates = btns.filter(b => MODE_BTN_RE.test(cleanBtnText(b)));
-    if (!modeCandidates.length) return null;
-    const modelBtns = btns.filter(b => MODEL_BTN_RE.test(cleanBtnText(b)));
-    for (const mb of modeCandidates) {
-      const mr = mb.getBoundingClientRect();
-      if (modelBtns.some(m => Math.abs(m.getBoundingClientRect().top - mr.top) < 26)) return mb;
+
+    // Tier 1: 语言无关且窄屏折叠免疫，优先定位权限选择器触发按钮
+    const exactTriggers = Array.from(root.querySelectorAll('[data-testid="permissions-selector-trigger"]')).filter(el =>
+      !isOwnOverlayEl(el) && isVisibleComposerControl(el)
+    );
+    if (exactTriggers.length) {
+      exactTriggers.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+      return exactTriggers[0];
     }
-    modeCandidates.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
-    return modeCandidates[0];
+
+    // Tier 2: 语义 aria-label 与多语言文本回退
+    const inputBox = Array.from(root.querySelectorAll('[data-testid="agent-input-box"], .agy-composer-footer')).filter(el =>
+      !isOwnOverlayEl(el) && isVisibleComposerControl(el, { minW: 80, minH: 20, maxH: Math.max(600, window.innerHeight || 800) })
+    ).sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)[0];
+
+    const searchRoot = inputBox || root;
+    const btns = Array.from(searchRoot.querySelectorAll('button, [role="button"]')).filter(el => {
+      if (!el || isOwnOverlayEl(el)) return false;
+      const r = el.getBoundingClientRect();
+      if (!(r.width > 20 && r.height > 14 && r.height < 52)) return false;
+      return inputBox ? true : (r.bottom > window.innerHeight * 0.55);
+    });
+
+    const ariaCandidates = btns.filter(b => PERM_ARIA_RE.test(String(b.getAttribute('aria-label') || '')));
+    const textCandidates = btns.filter(b => MODE_BTN_RE.test(cleanBtnText(b)));
+    if (!ariaCandidates.length && !textCandidates.length) return null;
+
+    const modelBtns = btns.filter(b =>
+      b.getAttribute('data-testid') === 'model-selector-trigger' || MODEL_BTN_RE.test(cleanBtnText(b))
+    );
+    const sameRowMatch = cands => {
+      for (const mb of cands) {
+        const mr = mb.getBoundingClientRect();
+        if (modelBtns.some(m => Math.abs(m.getBoundingClientRect().top - mr.top) < 26)) return mb;
+      }
+      return null;
+    };
+    const byBottomDesc = cands => cands.slice().sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)[0] || null;
+
+    return sameRowMatch(ariaCandidates) || sameRowMatch(textCandidates) || byBottomDesc(ariaCandidates) || byBottomDesc(textCandidates);
+  }
+
+  function findComposerFooterTarget(scopeRoot, pillHost) {
+    const root = scopeRoot && scopeRoot.isConnected ? scopeRoot : document;
+    const isVisibleFooter = el => !isOwnOverlayEl(el) && isVisibleComposerControl(el, { minW: 80, minH: 18, maxH: 120 });
+    let visibleFooters = Array.from(root.querySelectorAll('[data-testid="agent-input-box"] .agy-composer-footer')).filter(isVisibleFooter);
+    if (!visibleFooters.length) {
+      visibleFooters = Array.from(root.querySelectorAll('.agy-composer-footer')).filter(isVisibleFooter);
+    }
+    if (!visibleFooters.length) return null;
+    visibleFooters.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+    const footer = visibleFooters[0];
+
+    const isNonOwnVisible = ch => {
+      if (!ch || ch === pillHost || ch.getAttribute?.(PILL_ATTR) === '1' || isOwnOverlayEl(ch)) return false;
+      const r = ch.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const directChildren = Array.from(footer.children).filter(isNonOwnVisible);
+    if (!directChildren.length) return null;
+    if (directChildren.length >= 2) {
+      const lastGroup = directChildren[directChildren.length - 1];
+      if (lastGroup.tagName === 'DIV' && lastGroup.children.length > 0) {
+        const groupChildren = Array.from(lastGroup.children).filter(ch =>
+          ch !== pillHost && ch.getAttribute?.(PILL_ATTR) !== '1' && !isOwnOverlayEl(ch)
+        );
+        if (groupChildren.length > 0) {
+          return { container: lastGroup, anchor: groupChildren[0] };
+        }
+      }
+    }
+    return { container: footer, anchor: directChildren[directChildren.length - 1] };
   }
 
   function mountPillIntoComposer(inst) {
@@ -25,23 +95,70 @@
     if (!portalHost.isConnected && document.body) document.body.appendChild(portalHost);
     const modeBtn = findComposerModeButton(inst.scopeRoot);
     if (modeBtn && modeBtn.parentElement) {
+      inst.missingComposerCount = 0;
+      inst.missingComposerSinceMs = 0;
       let anchor = modeBtn;
       while (anchor.parentElement && anchor.parentElement !== document.body && anchor.parentElement !== inst.scopeRoot) {
         const p = anchor.parentElement;
         const sibs = Array.from(p.children).filter(ch => ch !== inst.pillHost && ch.getAttribute?.(PILL_ATTR) !== '1');
-        if (sibs.length >= 2) break;
+        if (sibs.length >= 2 || p.classList?.contains('agy-composer-footer')) break;
         anchor = p;
       }
       const container = anchor.parentElement;
-      if (container && (inst.pillHost.parentElement !== container || inst.pillHost.nextSibling !== anchor)) {
-        inst.pillHost.style.cssText = 'display:inline-flex;align-items:center;flex-shrink:0;margin-right:4px;position:relative;z-index:20;';
+      if (container && (inst.pillHost.parentElement !== container || inst.pillHost.nextSibling !== anchor || inst.pillHost.style.position !== 'relative')) {
+        inst.pillHost.style.cssText = INLINE_PILL_STYLE;
         container.insertBefore(inst.pillHost, anchor);
       }
       return;
     }
-    if (inst.scopeRoot === document.body && !inst.pillHost.isConnected && document.body) {
-      inst.pillHost.style.cssText = 'position:fixed;right:18px;bottom:16px;z-index:2147482900;display:inline-flex;align-items:center;';
-      document.body.appendChild(inst.pillHost);
+
+    // Tier 3: .agy-composer-footer 结构回退
+    const footerTarget = findComposerFooterTarget(inst.scopeRoot, inst.pillHost);
+    if (footerTarget && footerTarget.container && footerTarget.anchor) {
+      inst.missingComposerCount = 0;
+      inst.missingComposerSinceMs = 0;
+      const { container, anchor } = footerTarget;
+      if (inst.pillHost.parentElement !== container || inst.pillHost.nextSibling !== anchor || inst.pillHost.style.position !== 'relative') {
+        inst.pillHost.style.cssText = INLINE_PILL_STYLE;
+        container.insertBefore(inst.pillHost, anchor);
+      }
+      return;
+    }
+
+    // Tier 4: 兜底悬浮显示
+    if (inst.scopeRoot === document.body && document.body) {
+      inst.missingComposerCount = 0;
+      inst.missingComposerSinceMs = 0;
+      const fixedCss = 'position:fixed;right:18px;bottom:16px;z-index:2147482900;display:inline-flex;align-items:center;';
+      if (!inst.pillHost.isConnected || inst.pillHost.parentElement !== document.body || inst.pillHost.style.position !== 'fixed') {
+        inst.pillHost.style.cssText = fixedCss;
+        document.body.appendChild(inst.pillHost);
+      }
+      return;
+    }
+
+    const nowMs = Date.now();
+    if (!inst.missingComposerSinceMs) inst.missingComposerSinceMs = nowMs;
+    inst.missingComposerCount = (inst.missingComposerCount || 0) + 1;
+    if (
+      inst.missingComposerCount >= 3 &&
+      (nowMs - inst.missingComposerSinceMs) >= 2000 &&
+      isVisibleScopeRoot(inst.scopeRoot) &&
+      document.body
+    ) {
+      const vr = inst.scopeRoot.getBoundingClientRect();
+      const nextRight = `${Math.max(12, Math.round(window.innerWidth - vr.right + 16))}px`;
+      const nextBottom = `${Math.max(12, Math.round(window.innerHeight - vr.bottom + 14))}px`;
+      const fixedCss = `position:fixed;right:${nextRight};bottom:${nextBottom};z-index:2147482900;display:inline-flex;align-items:center;`;
+      if (
+        inst.pillHost.parentElement !== document.body ||
+        inst.pillHost.style.position !== 'fixed' ||
+        inst.pillHost.style.right !== nextRight ||
+        inst.pillHost.style.bottom !== nextBottom
+      ) {
+        inst.pillHost.style.cssText = fixedCss;
+        if (inst.pillHost.parentElement !== document.body) document.body.appendChild(inst.pillHost);
+      }
     }
   }
 
@@ -86,6 +203,8 @@
       optimisticUntilMs: 0,
       editScope: 'auto',
       chartState: createChartState(convId),
+      missingComposerCount: 0,
+      missingComposerSinceMs: 0,
       disposed: false
     };
 
@@ -118,6 +237,8 @@
     inst.lastBreakdownByConv = { id: nextCid || null, breakdown: null };
     inst.data = null;
     inst.chartState = createChartState(nextCid);
+    inst.missingComposerCount = 0;
+    inst.missingComposerSinceMs = 0;
     if (activePortalInst === inst) {
       chartPinned = false;
       cancelThumbDrag();
