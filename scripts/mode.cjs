@@ -14,6 +14,9 @@ const {
   saveRoutingPolicy,
   resolveProjectPolicy,
   resolveSharedQuotaSnapshot,
+  DEFAULT_CODEX_SPRINT,
+  evaluateCodexSprintState,
+  reconcileCodexSprintState,
   evaluateAgyPacing,
   evaluateAgyModelPools,
   codexIsExhausted,
@@ -71,6 +74,7 @@ function usage() {
     '  agy-quota [--weekly-used PCT] [--weekly-reset ISO] [--5h-used PCT] [--5h-reset ISO] [--clear]',
     '  agy-budget [--tokens-5h N] [--tokens-7d N] [--weekly-reset ISO] [--target PCT] [--weekly-protect PCT] [--drain-hours N] [--drain-protect PCT] [--drain-min-remaining PCT] [--unlock-hours N] [--5h-caution PCT] [--5h-protect PCT] [--clear]',
     '  codex-pacing [--days N] [--target PCT] [--drain-hours N] [--drain-min-remaining PCT] [--ahead-max N] [--high-max N] [--protect-max N] [--policy POLICY_JSON]',
+    '  codex-sprint [--on | --off] [--hours N] [--model NAME|auto] [--effort low|medium|high|xhigh|max|ultra] [--speed fast|default] [--slowdown-remaining PCT] [--drop-reset PCT] [--include-agy | --no-include-agy] [--allow-review-only true|false] [--refresh] [--project ABS_PATH] [--policy POLICY_JSON]',
     '  agy-review-gate --level off|advisory|strict [--project ABS_PATH] [--valid-hours N] [--max-same N] [--max-total N]',
     '  reset-agy-guard [--conversation UUID] [--policy POLICY_JSON]',
     '  quant-thinking [--model NAME] [--general NAME] [--backups A,B] [--clear] [--config MCP_JSON] [--policy POLICY_JSON]',
@@ -99,6 +103,7 @@ function parseArgs(argv) {
     '--force', '--apply', '--handoffs-only', '--clean-merged-worktrees', '--all',
     '--deep', '--dry-run', '--mark-reviewed', '--archive-old', '--no-archive-old',
     '--ephemeral', '--keep-hooks', '--keep-mcp', '--clear-binary', '--clear-model', '--clear-effort', '--reset-health',
+    '--on', '--off', '--include-agy', '--no-include-agy',
     '--help', '-h'
   ]);
   let startIdx = 0;
@@ -623,6 +628,140 @@ async function run(argv) {
     return JSON.stringify({ state: 'updated', policy_path: saved.path, pacing: saved.pacing }, null, 2);
   }
 
+  if (opts.command === 'codex-sprint') {
+    if (opts.on && opts.off) throw new Error('Cannot pass both --on and --off');
+    if (opts['include-agy'] && opts['no-include-agy']) throw new Error('Cannot pass both --include-agy and --no-include-agy');
+
+    const patch = {};
+    let configChanged = false;
+    const parseBoolStr = (raw, flag) => {
+      const s = String(raw).trim().toLowerCase();
+      if (['true', '1', 'yes', 'on'].includes(s)) return true;
+      if (['false', '0', 'no', 'off'].includes(s)) return false;
+      throw new Error(`--${flag} must be true or false`);
+    };
+    if (opts.hours !== undefined) {
+      const n = Number(opts.hours);
+      if (!Number.isFinite(n) || n < 1 || n > 72) throw new Error('--hours must be a number in 1..72');
+      patch.ttl_hours = Math.round(n * 100) / 100;
+      configChanged = true;
+    }
+    if (opts.model !== undefined) {
+      const m = String(opts.model).trim();
+      patch.model = (!m || m.toLowerCase() === 'auto' || m.toLowerCase() === 'null') ? null : m.slice(0, 120);
+      configChanged = true;
+    }
+    if (opts.effort !== undefined) {
+      const e = String(opts.effort).trim().toLowerCase();
+      if (!['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(e)) {
+        throw new Error('--effort must be low, medium, high, xhigh, max, or ultra');
+      }
+      patch.reasoning_effort = e;
+      configChanged = true;
+    }
+    if (opts.speed !== undefined) {
+      const sp = String(opts.speed).trim().toLowerCase();
+      if (!['default', 'fast'].includes(sp)) throw new Error('--speed must be default or fast');
+      patch.speed_tier = sp;
+      configChanged = true;
+    }
+    if (opts['slowdown-remaining'] !== undefined) {
+      const n = Number(opts['slowdown-remaining']);
+      if (!Number.isFinite(n) || n < 0 || n > 99) throw new Error('--slowdown-remaining must be a number in 0..99');
+      patch.slowdown_remaining_percent = Math.round(n * 100) / 100;
+      configChanged = true;
+    }
+    if (opts['drop-reset'] !== undefined) {
+      const n = Number(opts['drop-reset']);
+      if (!Number.isFinite(n) || n < 1 || n > 99) throw new Error('--drop-reset must be a number in 1..99');
+      patch.usage_drop_reset_percent = Math.round(n * 100) / 100;
+      configChanged = true;
+    }
+    if (opts['include-agy']) {
+      patch.override_locked_agy = true;
+      configChanged = true;
+    } else if (opts['no-include-agy']) {
+      patch.override_locked_agy = false;
+      configChanged = true;
+    }
+    if (opts['allow-review-only'] !== undefined) {
+      patch.allow_review_only_model = parseBoolStr(opts['allow-review-only'], 'allow-review-only');
+      configChanged = true;
+    }
+
+    const wasEnabledOnEntry = Boolean(current.codex_sprint?.enabled);
+    const { scope } = resolveScopeForPath(settings, opts.project || opts.cwd);
+    let codexPacing = { available: false };
+    try {
+      if (opts.refresh && settings && scope?.data) {
+        const broker = new Broker(scope);
+        const q = await broker.quota({ refresh: true });
+        codexPacing = q.codex_pacing || { available: false };
+      } else {
+        const snap = resolveSharedQuotaSnapshot(scope, resolveProjectPolicy(current, scope), { policyPath: policyFile });
+        codexPacing = snap.codexPacing || { available: false };
+      }
+    } catch {}
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const latestPolicy = (policyFile && fs.existsSync(policyFile))
+      ? loadRoutingPolicy(policyFile, { forceReload: true, nowMs })
+      : { ...current };
+
+    if (opts.on) {
+      if (codexIsExhausted(codexPacing)) {
+        throw new Error('[CODEX_SPRINT_REJECTED] Codex 当前周额度已 100% 耗尽或硬受限，禁止开启冲刺模式（防止静默消耗额外 Credits）。');
+      }
+      const next = { ...DEFAULT_CODEX_SPRINT, ...(latestPolicy.codex_sprint || {}), ...patch };
+      const curUsed = (codexPacing?.available && typeof codexPacing.used_percent === 'number' && Number.isFinite(codexPacing.used_percent))
+        ? Math.round(codexPacing.used_percent * 100) / 100
+        : null;
+      next.enabled = true;
+      next.enabled_at = nowIso;
+      next.expires_at = new Date(nowMs + next.ttl_hours * 3600000).toISOString();
+      next.baseline_resets_at = codexPacing?.resets_at || null;
+      next.opened_used_percent = curUsed;
+      next.peak_used_percent = curUsed;
+      next.auto_disabled_at = null;
+      next.auto_disabled_reason = null;
+      const saved = saveRoutingPolicy(policyFile, { ...latestPolicy, codex_sprint: next }, { nowMs });
+      const status = evaluateCodexSprintState({ codexSprint: saved.codex_sprint, codexPacing, nowMs });
+      return JSON.stringify({ state: 'enabled', policy_path: saved.path, codex_sprint: saved.codex_sprint, status, codex_pacing: codexPacing }, null, 2);
+    }
+
+    if (opts.off) {
+      const next = { ...DEFAULT_CODEX_SPRINT, ...(latestPolicy.codex_sprint || {}), ...patch };
+      next.enabled = false;
+      next.auto_disabled_at = nowIso;
+      next.auto_disabled_reason = 'manual_off';
+      const saved = saveRoutingPolicy(policyFile, { ...latestPolicy, codex_sprint: next }, { nowMs });
+      const status = evaluateCodexSprintState({ codexSprint: saved.codex_sprint, codexPacing, nowMs });
+      return JSON.stringify({ state: 'disabled', policy_path: saved.path, codex_sprint: saved.codex_sprint, status, codex_pacing: codexPacing }, null, 2);
+    }
+
+    const preStatus = reconcileCodexSprintState({ policyPath: policyFile, policy: latestPolicy, codexPacing, nowMs });
+    const autoUpdated = Boolean(preStatus.persisted_update || (wasEnabledOnEntry && !latestPolicy.codex_sprint?.enabled));
+
+    let effectivePolicy = latestPolicy;
+    let status = preStatus;
+    if (configChanged) {
+      const next = { ...DEFAULT_CODEX_SPRINT, ...(latestPolicy.codex_sprint || {}), ...patch };
+      if (opts.hours !== undefined && latestPolicy.codex_sprint?.enabled === true && preStatus.active === true) {
+        next.expires_at = new Date(nowMs + next.ttl_hours * 3600000).toISOString();
+      }
+      effectivePolicy = saveRoutingPolicy(policyFile, { ...latestPolicy, codex_sprint: next }, { nowMs });
+      status = reconcileCodexSprintState({ policyPath: policyFile, policy: effectivePolicy, codexPacing, nowMs });
+    }
+    return JSON.stringify({
+      state: autoUpdated ? 'auto_updated' : (configChanged ? 'updated' : 'current'),
+      policy_path: policyFile,
+      codex_sprint: effectivePolicy.codex_sprint,
+      status,
+      codex_pacing: codexPacing
+    }, null, 2);
+  }
+
   if (opts.command === 'agy-review-gate') {
     const level = opts.level !== undefined ? String(opts.level).trim().toLowerCase() : undefined;
     if (level !== undefined && !['off', 'advisory', 'strict'].includes(level)) throw new Error('--level must be off, advisory, or strict');
@@ -1049,7 +1188,52 @@ async function run(argv) {
     if (action === 'set') {
       if (!opts.key) throw new Error('--key is required');
       if (opts.value === undefined) throw new Error('--value is required');
+      const wasSprintEnabled = Boolean(current.codex_sprint?.enabled);
       const { policy: updated, spec, value } = setParamValue(current, opts.key, opts.value);
+      if (spec.key === 'codex_sprint.enabled') {
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const cs = { ...DEFAULT_CODEX_SPRINT, ...(updated.codex_sprint || {}) };
+        if (value === true) {
+          const { scope } = resolveScopeForPath(settings, opts.project || opts.cwd);
+          let codexPacing = { available: false };
+          try {
+            const snap = resolveSharedQuotaSnapshot(scope, resolveProjectPolicy(current, scope), { policyPath: policyFile, nowMs });
+            codexPacing = snap.codexPacing || { available: false };
+          } catch {}
+          if (codexIsExhausted(codexPacing)) {
+            throw new Error('[CODEX_SPRINT_REJECTED] Codex 当前周额度已 100% 耗尽或硬受限，禁止开启冲刺模式（防止静默消耗额外 Credits）。');
+          }
+          const preState = evaluateCodexSprintState({ codexSprint: current.codex_sprint, codexPacing, nowMs });
+          if (!wasSprintEnabled || !preState.active) {
+            const curUsed = (codexPacing?.available && typeof codexPacing.used_percent === 'number' && Number.isFinite(codexPacing.used_percent))
+              ? Math.round(codexPacing.used_percent * 100) / 100
+              : null;
+            cs.enabled = true;
+            cs.enabled_at = nowIso;
+            cs.expires_at = new Date(nowMs + cs.ttl_hours * 3600000).toISOString();
+            cs.baseline_resets_at = codexPacing?.resets_at || null;
+            cs.opened_used_percent = curUsed;
+            cs.peak_used_percent = curUsed;
+            cs.auto_disabled_at = null;
+            cs.auto_disabled_reason = null;
+            updated.codex_sprint = cs;
+          } else if (preState.needs_snapshot_update) {
+            cs.enabled = true;
+            cs.enabled_at = preState.next_enabled_at ?? cs.enabled_at;
+            cs.expires_at = preState.next_expires_at ?? cs.expires_at;
+            cs.baseline_resets_at = preState.next_baseline_resets_at ?? cs.baseline_resets_at;
+            cs.opened_used_percent = preState.next_opened_used_percent ?? cs.opened_used_percent;
+            cs.peak_used_percent = preState.next_peak_used_percent ?? cs.peak_used_percent;
+            updated.codex_sprint = cs;
+          }
+        } else if (value === false && wasSprintEnabled) {
+          cs.enabled = false;
+          cs.auto_disabled_at = nowIso;
+          cs.auto_disabled_reason = 'manual_off';
+          updated.codex_sprint = cs;
+        }
+      }
       const saved = saveRoutingPolicy(policyFile, updated);
       return JSON.stringify({ state: 'updated', policy_path: saved.path, key: spec.key, value: getParamValue(saved, spec.key), requested: value, unit: spec.unit, desc: spec.desc }, null, 2);
     }

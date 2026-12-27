@@ -8,6 +8,8 @@ const {
   resolveProjectPolicy,
   evaluateAgyPacing,
   evaluateAgyModelPools,
+  evaluateCodexSprintState,
+  reconcileCodexSprintState,
   evaluateCodexConcurrencyGate,
   evaluateAgyQuotaGate,
   codexIsExhausted,
@@ -303,12 +305,30 @@ function bindOrigin(payload, projects, options = {}) {
     const guardFile = options.guardStateFile || defaultGuardStatePath(policyPath, selected.scope);
     const guardCooldown = readGuardQuotaCooldown(guardFile, options.nowMs);
     const effPolicy = { ...selected.policy, ...(guardCooldown ? { guard_quota_cooldown: guardCooldown } : {}) };
-    if (effPolicy.mode === 'auto') {
+    if (effPolicy.mode === 'auto' || effPolicy.codex_sprint?.enabled || (effPolicy.mode === 'agy' && effPolicy.codex_sprint?.override_locked_agy && effPolicy.codex_sprint?.auto_disabled_reason === 'quota_exhausted')) {
+      const hadSprintOverrideAgy = effPolicy.mode === 'agy' && Boolean(effPolicy.codex_sprint?.enabled && effPolicy.codex_sprint?.override_locked_agy);
       const { codexPacing, agyUsage, agyExternal, agyHealth } = resolveSharedQuotaSnapshot(selected.scope, effPolicy, { ...options, policyPath });
-      if (codexPacing.available) {
+      if (effPolicy.codex_sprint?.enabled) {
+        reconcileCodexSprintState({ policyPath, policy: effPolicy, codexPacing, nowMs: options.nowMs });
+      }
+      const sprintState = evaluateCodexSprintState({ codexSprint: effPolicy.codex_sprint, codexPacing, nowMs: options.nowMs });
+      const sprintDisabledByExhaustion = Boolean(
+        effPolicy.mode === 'agy'
+        && effPolicy.codex_sprint?.override_locked_agy
+        && codexIsExhausted(codexPacing)
+        && (
+          hadSprintOverrideAgy
+          || sprintState.disable_reason === 'quota_exhausted'
+          || effPolicy.codex_sprint?.auto_disabled_reason === 'quota_exhausted'
+        )
+      );
+      const checkAutoGate = effPolicy.mode === 'auto'
+        || (effPolicy.mode === 'agy' && sprintState.active && sprintState.override_locked_agy)
+        || sprintDisabledByExhaustion;
+      if (checkAutoGate && codexPacing.available) {
         const agyPacing = evaluateAgyPacing({ agyUsage, agyExternal, agyHealth, projectPolicy: effPolicy, codexPacing, nowMs: options.nowMs });
         const totalActive = projects.reduce((sum, p) => sum + activeCodexTasks(p).count, 0);
-        const concGate = evaluateCodexConcurrencyGate({ args, projectPolicy: effPolicy, codexPacing, agyPacing, totalActiveCodexTasks: totalActive });
+        const concGate = evaluateCodexConcurrencyGate({ args, projectPolicy: effPolicy, codexPacing, agyPacing, totalActiveCodexTasks: totalActive, nowMs: options.nowMs });
         if (concGate.blocked) return { decision: 'deny', reason: concGate.reason };
       }
     }
@@ -405,6 +425,7 @@ function contextHook(payload, projects, options = {}) {
     stalled_bg_tasks: orphanTaskReminder.key || null,
     pool_linear_ok: Object.fromEntries(Object.entries(route.agy_model_pools || {}).map(([k, v]) => [k, Boolean(v?.linear_quota_available)])),
     external_claude_sig: extClaudeSig,
+    codex_sprint: route.codex_sprint ? `${route.codex_sprint.active}:${route.codex_sprint.effective_service_tier}:${route.codex_sprint.auto_disabled_reason || ''}` : null,
     quant_reminder: route.thinking_guidance?.matches_required === false ? route.thinking_guidance.required_thinking_model : null,
     pool_stopped: Boolean(route.thinking_guidance?.current_model_pool_stopped),
     agy_alert: route.agy_health?.alert_needed ? `${route.agy_health.status}:${route.agy_health.since || ''}` : null,
@@ -502,6 +523,17 @@ function contextHook(payload, projects, options = {}) {
     `AGY 安全门禁：动手前方案审核=${projectPolicy.agy_guard.review_gate}（简单小改/删除/单步明确任务直接执行，无需事前审方案；Codex 轻量明确任务可用 execution_tier="simple" + skip_review=true 直通执行；仅复杂跨模块方案、量化策略/回测口径或不可逆操作在开工前先审方案：优先 codex_run(review_only=true) 调 astra，Codex 不可用时其次用本机顶配 Gemini（${hostModels.expert || 'expert'}）新建 invoke_subagent(TypeName="research", Model="inherit", Role="Plan Reviewer") 纯只读快审，收到结论后立即 manage_subagents(Action="kill") 清理一次性审核子代理；底栏「审核」关闭时本窗放行）；防死循环=同一错误连错 ${projectPolicy.agy_guard.max_same_error_failures} 次或无进展连错 ${projectPolicy.agy_guard.max_consecutive_failures} 次自动熔断（不同错误允许自行修复，成功即清零）。`,
     diffReviewGuidance.line
   ];
+  if (route.codex_sprint?.active) {
+    const cs = route.codex_sprint;
+    const speedMsg = cs.effective_service_tier === 'fast'
+      ? 'Fast快速档'
+      : (cs.slowdown_active ? `Normal常速(已自动降速，剩余≤${cs.slowdown_remaining_percent}%)` : 'Normal常速');
+    const modelMsg = cs.model || '最高配置模型';
+    const scopeMsg = (route.mode === 'agy' && !cs.override_locked_agy)
+      ? '（当前项目仍锁定 agy，仅手动触发 codex_run 时应用冲刺升配）'
+      : '（已解除 85%/92%/97% 软限流，优先走 Codex）';
+    lines.push(`[Codex 冲刺模式激活] 新任务自动升配 ${modelMsg} / ${cs.reasoning_effort} / ${speedMsg}${scopeMsg}；TTL剩余=${cs.hours_remaining ?? '?'}h，触及 100% / 重置 / 用量回落 / 到期自动关闭（不消耗额外 Credits）。`);
+  }
   if (route.agy_health?.alert_needed && route.agy_health.message) {
     lines.push(`[AGY 账号与额度告警] ${route.agy_health.message}（请在回复开头向用户简要提示一次该状态及恢复方式，禁止未经用户同意自行打开浏览器）。`);
   }

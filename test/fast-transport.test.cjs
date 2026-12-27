@@ -899,3 +899,90 @@ test('warm startHookIpcServer reloads external routing-policy.json edits immedia
   assert.equal(r3.decision, 'allow');
   assert.match(r3.reason, /\[优先 Codex 引导\]/);
 });
+
+test('codex-prompt respects codex_sprint fast tier, slowdown default tier, review sandbox lock, and execute sandbox unlock', t => {
+  const { root } = makeRoot(t, 'prompt-sprint-');
+  const jobFile = path.join(root, 'jobs', 'bbbbbbbbbbbbbbbbbbbbbbbb', 'job.json');
+  fs.mkdirSync(path.dirname(jobFile), { recursive: true });
+  const baseSprintJob = {
+    job_id: 'bbbbbbbbbbbbbbbbbbbbbbbb',
+    topic_id: 'bbbbbbbbbbbbbbbbbbbbbbbb',
+    cwd: root,
+    sandbox: 'danger-full-access',
+    stage: 'review',
+    attempt: 1,
+    prompt: '冲刺检查',
+    request_context: { original_text: '测试冲刺', followups: [] },
+    plan_review: { status: 'pending', plan_sha256: 'deadbeef' },
+    review_route: { model: 'review-only-m' },
+    codex_sprint: { active: true, effective_service_tier: 'fast', slowdown_active: false },
+    settings: {
+      data: root,
+      pwsh: 'pwsh.exe',
+      model: 'review-only-m',
+      reasoning_effort: 'max',
+      service_tier: 'fast',
+      sprint_allow_review_only_execution: true,
+      review_only_models: ['review-only-m']
+    }
+  };
+
+  // Review stage during active sprint keeps read-only sandbox while inheriting fast + max
+  const reviewExec = buildCodexExecArgs(baseSprintJob, jobFile);
+  assert.equal(reviewExec.context.stageSandbox, 'read-only');
+  assert.equal(reviewExec.context.serviceTier, 'fast');
+  assert.ok(reviewExec.args.includes('service_tier="fast"'));
+  assert.ok(reviewExec.args.includes('features.fast_mode=true'));
+  assert.ok(reviewExec.args.includes('model_reasoning_effort="max"'));
+
+  const reviewApp = buildAppServerTurnConfig(baseSprintJob, jobFile);
+  assert.equal(reviewApp.threadParams.sandbox, 'read-only');
+  assert.equal(reviewApp.threadParams.serviceTier, 'fast');
+  assert.equal(reviewApp.threadParams.config.service_tier, 'fast');
+  assert.equal(reviewApp.threadParams.config.features.fast_mode, true);
+  assert.equal(reviewApp.turnParams.serviceTier, 'fast');
+  assert.equal(reviewApp.turnParams.effort, 'max');
+
+  // Execute stage during active sprint unlocks host sandbox and fast mode
+  const execFastJob = { ...baseSprintJob, stage: 'execute', plan_review: { status: 'approved', plan_sha256: 'deadbeef' } };
+  const execFast = buildCodexExecArgs(execFastJob, jobFile);
+  assert.equal(execFast.context.stageSandbox, 'danger-full-access');
+  assert.ok(execFast.args.includes('service_tier="fast"'));
+  assert.ok(execFast.args.includes('features.fast_mode=true'));
+
+  // Slowdown phase (remaining <= 20%): reverts to service_tier="default" + fast_mode=false while retaining model & max
+  const execSlowJob = {
+    ...execFastJob,
+    codex_sprint: { active: true, effective_service_tier: 'default', slowdown_active: true },
+    settings: { ...execFastJob.settings, service_tier: 'default' }
+  };
+  const execSlow = buildCodexExecArgs(execSlowJob, jobFile);
+  assert.equal(execSlow.context.stageSandbox, 'danger-full-access');
+  assert.equal(execSlow.context.serviceTier, 'default');
+  assert.ok(execSlow.args.includes('service_tier="default"'));
+  assert.ok(execSlow.args.includes('features.fast_mode=false'));
+  assert.ok(execSlow.args.includes('model_reasoning_effort="max"'));
+
+  const appSlow = buildAppServerTurnConfig(execSlowJob, jobFile);
+  assert.equal(appSlow.threadParams.serviceTier, 'default');
+  assert.equal(appSlow.threadParams.config.service_tier, 'default');
+  assert.equal(appSlow.threadParams.config.features.fast_mode, false);
+  assert.equal(appSlow.turnParams.serviceTier, 'default');
+  assert.equal(appSlow.turnParams.effort, 'max');
+
+  // Without active sprint, review-only model cannot execute even if service_tier='fast' was injected
+  assert.throws(
+    () => resolveStageContext({ ...execFastJob, codex_sprint: { active: false } }, jobFile),
+    /Review-only model cannot enter execution/
+  );
+  // Without active sprint, normal execution forces default service_tier even if settings.service_tier='fast'
+  const staleFastNormalJob = {
+    ...execFastJob,
+    codex_sprint: undefined,
+    settings: { ...execFastJob.settings, model: 'exec-m', sprint_allow_review_only_execution: false }
+  };
+  const normalArgs = buildCodexExecArgs(staleFastNormalJob, jobFile);
+  assert.equal(normalArgs.context.serviceTier, 'default');
+  assert.ok(normalArgs.args.includes('service_tier="default"'));
+  assert.ok(normalArgs.args.includes('features.fast_mode=false'));
+});

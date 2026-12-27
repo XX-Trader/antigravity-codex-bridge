@@ -501,7 +501,7 @@ exit 0
     });
     await t.test('planner model selection, explicit Medium CLI args and per-matter background continuation', async () => {
       assert.equal(settings.model, 'fixture-terra'); assert.equal(settings.reasoning_effort, 'medium'); assert.equal(settings.service_tier, 'default');
-      for (const input of [{ model: 'bad model' }, { model: '__proto__' }, { reasoning_effort: 'max' }, { wait: 'false' }, { topic: '' }]) {
+      for (const input of [{ model: 'bad model' }, { model: '__proto__' }, { reasoning_effort: 'invalid_effort' }, { wait: 'false' }, { topic: '' }]) {
         assert.throws(() => broker.start({ prompt: 'x', ...input }), /model|reasoning_effort|wait|topic/);
       }
       const chat = 'abababab-abab-abab-abab-abababababab';
@@ -1177,4 +1177,205 @@ test('worker timeout diagnostics', async t => {
       assert.equal(rebuilt.find(e => e.job_id === ids[2]).topic, 'manually-edited');
     });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('codex_sprint end-to-end: boosts new jobs to top model+max+fast, slows down at <=20% remaining, keeps continuation model, supports skip_review, and restores guards when off', async t => {
+  assert.ok(process.env.CODEX_EXECUTOR_TEST_ROOT, 'Set CODEX_EXECUTOR_TEST_ROOT to an external test directory');
+  const { defaultPolicy, saveRoutingPolicy, writeQuotaCache } = require('../src/routing-policy.cjs');
+  const root = fs.mkdtempSync(path.join(process.env.CODEX_EXECUTOR_TEST_ROOT, 'sprint-e2e-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+
+  const project = path.join(root, 'proj');
+  const runtimeRoot = path.join(root, 'runtime');
+  const data = path.join(runtimeRoot, 'proj');
+  const policyPath = path.join(runtimeRoot, 'routing-policy.json');
+  const quotaCachePath = path.join(runtimeRoot, 'quota-cache.json');
+  const modelsCachePath = path.join(root, 'models_cache.json');
+  fs.mkdirSync(project, { recursive: true });
+  fs.mkdirSync(data, { recursive: true });
+
+  fs.writeFileSync(modelsCachePath, JSON.stringify({
+    models: [
+      { slug: 'fixture-astra', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }, { effort: 'max' }] },
+      { slug: 'fixture-sol', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }, { effort: 'max' }] },
+      { slug: 'fixture-terra', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }] },
+      { slug: 'fixture-luna', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }, { effort: 'max' }] },
+      { slug: 'fixture-custom-sprint', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }, { effort: 'max' }] }
+    ]
+  }), 'utf8');
+
+  const entry = path.join(root, 'fake-sprint-codex.ps1');
+  fs.writeFileSync(entry, `
+$OutputEncoding=[Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$argv = @($args)
+if ($argv -contains 'app-server') {
+  while ($null -ne ($line = [Console]::ReadLine())) {
+    $request = $line | ConvertFrom-Json
+    if ($null -eq $request.id) { continue }
+    $result = @{}
+    if ($request.method -eq 'thread/read') {
+      $result = @{ thread = @{ id = $request.params.threadId; cwd = (Get-Location).Path; name = $null } }
+    }
+    [Console]::WriteLine((@{ jsonrpc = '2.0'; id = $request.id; result = $result } | ConvertTo-Json -Depth 8 -Compress))
+  }
+  exit 0
+}
+$prompt = $input -join "\n"
+$oi = [Array]::IndexOf($argv, '-o')
+$mi = [Array]::IndexOf($argv, '-m')
+$si = [Array]::IndexOf($argv, '--sandbox')
+$ec = @($argv | Where-Object { $_ -like 'model_reasoning_effort=*' }) -join ','
+$tier = @($argv | Where-Object { $_ -like 'service_tier=*' }) -join ','
+$fastFlag = @($argv | Where-Object { $_ -like 'features.fast_mode=*' }) -join ','
+$tid = if ($argv -contains 'resume') { $argv[[Array]::IndexOf($argv, 'resume')+1] } else { [guid]::NewGuid().ToString() }
+if ($prompt.Contains('当前是独立审核阶段（stage=review）')) {
+  $version = [regex]::Match($prompt, '本轮方案版本：([a-f0-9]{64})').Groups[1].Value
+  $review = @{ plan_sha256 = $version; evidence = @('sprint fixture checked'); allowed_scope = @('implement safely'); reason = "review_model=$($argv[$mi+1]) sandbox=$($argv[$si+1]) $tier $fastFlag $ec" }
+  [IO.File]::WriteAllText($argv[$oi+1], "[CODEX_REVIEW_APPROVED]\n" + ($review | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+  '{"type":"thread.started","thread_id":"' + $tid + '"}'
+  '{"type":"item.completed","item":{"type":"command_execution","command":"read","exit_code":0}}'
+  '{"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":5}}'
+  exit 0
+}
+$text = "EXEC_OK model=$($argv[$mi+1]) sandbox=$($argv[$si+1]) $tier $fastFlag $ec resume=$($argv -contains 'resume')"
+[IO.File]::WriteAllText($argv[$oi+1], $text, [Text.UTF8Encoding]::new($false))
+'{"type":"thread.started","thread_id":"' + $tid + '"}'
+'{"type":"item.completed","item":{"type":"command_execution","command":"run","exit_code":0}}'
+'{"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":5}}'
+exit 0
+`, 'utf8');
+
+  const baseSettings = parseConfig({
+    CODEX_EXECUTOR_PROJECT: project,
+    CODEX_EXECUTOR_DATA: data,
+    CODEX_EXECUTOR_ENTRY: entry,
+    CODEX_EXECUTOR_PWSH: process.env.ComSpec ? 'pwsh.exe' : 'pwsh',
+    CODEX_EXECUTOR_MODEL: 'terra',
+    CODEX_EXECUTOR_REASONING_EFFORT: 'medium',
+    CODEX_EXECUTOR_SERVICE_TIER: 'fast',
+    CODEX_EXECUTOR_MODEL_ALIASES: JSON.stringify(fixtureAliases),
+    CODEX_EXECUTOR_EXECUTION_MODELS: '{"simple":"luna","standard":"terra","complex":"sol"}',
+    CODEX_EXECUTOR_REVIEW_MODEL: 'astra',
+    CODEX_EXECUTOR_QUANT_REVIEW_MODEL: 'astra',
+    CODEX_EXECUTOR_REVIEW_ONLY_MODELS: '["astra"]',
+    CODEX_EXECUTOR_MODELS_CACHE: modelsCachePath,
+    CODEX_EXECUTOR_ROUTING_CONFIG: policyPath
+  });
+  const broker = new Broker(baseSettings);
+
+  const now = Date.now();
+  const writeSprintPolicy = (enabled, extra = {}) => {
+    const base = defaultPolicy();
+    saveRoutingPolicy(policyPath, {
+      ...base,
+      codex_sprint: {
+        ...base.codex_sprint,
+        enabled,
+        enabled_at: enabled ? new Date(now).toISOString() : null,
+        expires_at: enabled ? new Date(now + 24 * 3600000).toISOString() : null,
+        baseline_resets_at: enabled ? new Date(now + 48 * 3600000).toISOString() : null,
+        opened_used_percent: enabled ? 25 : null,
+        peak_used_percent: enabled ? 25 : null,
+        ...extra
+      }
+    }, { nowMs: now });
+  };
+  const writeCodexSnapshot = usedPct => {
+    writeQuotaCache(quotaCachePath, {
+      codex_pacing: {
+        available: true,
+        window_active: true,
+        used_percent: usedPct,
+        remaining_percent: Math.round((100 - usedPct) * 100) / 100,
+        resets_at: new Date(now + 48 * 3600000).toISOString(),
+        hours_until_reset: 48,
+        hard_limited: false,
+        exhausted: usedPct >= 100,
+        band: usedPct >= 97 ? 'codex_protected' : 'balanced'
+      },
+      agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+      fetched_at: new Date().toISOString()
+    });
+  };
+
+  // 1) Pre-sprint baseline task on standard tier (terra / medium / default)
+  writeSprintPolicy(false);
+  writeCodexSnapshot(25);
+  const normalJob = await broker.run({ wait: true, execution_tier: 'standard', prompt: '常规基准任务' });
+  assert.equal(normalJob.status, 'completed');
+  assert.equal(normalJob.model, 'fixture-terra');
+  assert.equal(normalJob.service_tier, 'default');
+  assert.equal(normalJob.reasoning_effort, 'medium');
+  assert.match(normalJob.final_response, /model=fixture-terra sandbox=danger-full-access service_tier="default" features\.fast_mode=false model_reasoning_effort="medium"/);
+
+  // 2) Turn ON sprint at 25% used => new job upgrades to fixture-astra + max + fast, review stays read-only, execute unlocks danger-full-access
+  writeSprintPolicy(true);
+  const fastSprint = await broker.run({ wait: true, execution_tier: 'standard', prompt: '冲刺全速任务' });
+  assert.equal(fastSprint.status, 'completed');
+  assert.equal(fastSprint.model, 'fixture-astra');
+  assert.equal(fastSprint.service_tier, 'fast');
+  assert.equal(fastSprint.reasoning_effort, 'max');
+  assert.equal(fastSprint.codex_sprint?.active, true);
+  assert.match(fastSprint.plan_review.reason, /review_model=fixture-astra sandbox=read-only service_tier="fast" features\.fast_mode=true model_reasoning_effort="max"/);
+  assert.match(fastSprint.final_response, /model=fixture-astra sandbox=danger-full-access service_tier="fast" features\.fast_mode=true model_reasoning_effort="max"/);
+
+  // 3) Simple skip_review compatible with active sprint
+  const simpleSprint = await broker.run({ wait: true, execution_tier: 'simple', skip_review: true, prompt: '清理临时日志' });
+  assert.equal(simpleSprint.status, 'completed');
+  assert.equal(simpleSprint.skip_review, true);
+  assert.equal(simpleSprint.model, 'fixture-astra');
+  assert.equal(simpleSprint.service_tier, 'fast');
+
+  // 4) Continuation of pre-sprint normalJob during active sprint preserves fixture-terra (prompt cache) and auto-clamps max->high + fast
+  const contNormal = await broker.run({ wait: true, topic_id: normalJob.topic_id, prompt: '在原普通会话继续' });
+  assert.equal(contNormal.status, 'completed');
+  assert.equal(contNormal.model, 'fixture-terra');
+  assert.equal(contNormal.service_tier, 'fast');
+  assert.equal(contNormal.reasoning_effort, 'high');
+  assert.match(contNormal.final_response, /model=fixture-terra sandbox=danger-full-access service_tier="fast" features\.fast_mode=true model_reasoning_effort="high" resume=True/);
+
+  // 4b) Explicit codex_sprint.model outside execution_models & review_only_models runs full review->execute cleanly
+  writeSprintPolicy(true, { model: 'fixture-custom-sprint' });
+  const customSprint = await broker.run({ wait: true, execution_tier: 'standard', prompt: '指定冲刺模型执行' });
+  assert.equal(customSprint.status, 'completed');
+  assert.equal(customSprint.model, 'fixture-custom-sprint');
+  assert.equal(customSprint.reasoning_effort, 'max');
+  assert.equal(customSprint.service_tier, 'fast');
+  assert.match(customSprint.final_response, /model=fixture-custom-sprint sandbox=danger-full-access service_tier="fast" features\.fast_mode=true model_reasoning_effort="max"/);
+
+  // 5) Remaining <= 20% (used_percent = 82) => slowdown drops speed to default while preserving fixture-astra + max
+  writeSprintPolicy(true, { model: null });
+  writeCodexSnapshot(82);
+  const slowSprint = await broker.run({ wait: true, topic_id: fastSprint.topic_id, prompt: '剩余不足20%降常速保质量' });
+  assert.equal(slowSprint.status, 'completed');
+  assert.equal(slowSprint.model, 'fixture-astra');
+  assert.equal(slowSprint.service_tier, 'default');
+  assert.equal(slowSprint.reasoning_effort, 'max');
+  assert.equal(slowSprint.codex_sprint?.slowdown_active, true);
+  assert.match(slowSprint.final_response, /model=fixture-astra sandbox=danger-full-access service_tier="default" features\.fast_mode=false model_reasoning_effort="max" resume=True/);
+
+  // 6) Quota hits 100% => sprint auto-disables on disk, subsequent task reverts to fixture-terra/default and sprint overrides are blocked again
+  writeCodexSnapshot(100);
+  const postExhaust = await broker.run({ wait: true, execution_tier: 'standard', prompt: '耗尽后恢复常规' });
+  assert.equal(postExhaust.status, 'completed');
+  assert.equal(postExhaust.model, 'fixture-terra');
+  assert.equal(postExhaust.service_tier, 'default');
+  assert.equal(postExhaust.reasoning_effort, 'medium');
+  assert.equal(postExhaust.codex_sprint, undefined);
+  assert.throws(() => broker.start({ prompt: '关闭后禁续接审核模型', topic_id: fastSprint.topic_id }), /review-only/);
+  assert.throws(() => broker.start({ prompt: '关闭后禁续接自定义冲刺模型', topic_id: customSprint.topic_id }), /outside the configured execution tiers/);
+  assert.throws(() => broker.start({ prompt: '关闭后禁显式选审核模型', model: 'astra' }), /review-only/);
+
+  // [P1] Switching a post-sprint topic back to fixture-terra must NOT inherit sprint-injected 'max' and throw ModelPolicyError
+  const switchedAfterEnd = broker.start({
+    prompt: '关闭后切回常规模型',
+    topic_id: fastSprint.topic_id,
+    execution_tier: 'standard',
+    user_followup: '冲刺结束后改回常规模型继续'
+  });
+  assert.equal(switchedAfterEnd.model, 'fixture-terra');
+  assert.equal(switchedAfterEnd.reasoning_effort, 'medium');
+  try { broker.cancel(switchedAfterEnd.job_id); } catch {}
+  await broker.wait(switchedAfterEnd.job_id);
 });

@@ -199,6 +199,25 @@ const DEFAULT_EXTERNAL_CLAUDE = Object.freeze({
   forbidden_block_threshold: 2
 });
 
+const DEFAULT_CODEX_SPRINT = Object.freeze({
+  enabled: false,
+  model: null,
+  reasoning_effort: 'max',
+  speed_tier: 'fast',
+  slowdown_remaining_percent: 20,
+  usage_drop_reset_percent: 10,
+  allow_review_only_model: true,
+  override_locked_agy: false,
+  ttl_hours: 24,
+  enabled_at: null,
+  expires_at: null,
+  baseline_resets_at: null,
+  opened_used_percent: null,
+  peak_used_percent: null,
+  auto_disabled_at: null,
+  auto_disabled_reason: null
+});
+
 const PARAM_CATALOG = Object.freeze([
   // 1. Global routing
   { key: 'default_mode', group: 'routing', type: 'enum', values: ['auto', 'agy', 'codex'], default: 'auto', unit: '', desc: '默认全局执行模式（auto 双引擎均衡 / agy 仅本地 / codex 仅 Codex）' },
@@ -328,7 +347,18 @@ const PARAM_CATALOG = Object.freeze([
   { key: 'external_claude.network_cooldown_threshold', group: 'external_claude', type: 'integer', min: 1, max: 10, default: DEFAULT_EXTERNAL_CLAUDE.network_cooldown_threshold, unit: 'times', desc: '触发外部 Claude CLI 网络冷却所需的连续瞬时故障次数（默认 2，防单路并发偶发抖动误杀整通道）' },
   { key: 'external_claude.rate_limit_initial_seconds', group: 'external_claude', type: 'integer', min: 10, max: 1800, default: DEFAULT_EXTERNAL_CLAUDE.rate_limit_initial_seconds, unit: 's', desc: '外部 Claude CLI 首次触发 429 限流后的短退避秒数（默认 60s，适配合并高并发探顶）' },
   { key: 'external_claude.rate_limit_escalation_threshold', group: 'external_claude', type: 'integer', min: 2, max: 20, default: DEFAULT_EXTERNAL_CLAUDE.rate_limit_escalation_threshold, unit: 'times', desc: '连续跨冷却波次触发 429 达该次数后升级为 5m→10m→15m（上限 30m）长退避（默认 3）' },
-  { key: 'external_claude.forbidden_block_threshold', group: 'external_claude', type: 'integer', min: 1, max: 10, default: DEFAULT_EXTERNAL_CLAUDE.forbidden_block_threshold, unit: 'times', desc: '通用 HTTP 403 连续触发达该次数后自动升级为熔断屏蔽（默认 2；明确欠费/401/402/吊销立即屏蔽）' }
+  { key: 'external_claude.forbidden_block_threshold', group: 'external_claude', type: 'integer', min: 1, max: 10, default: DEFAULT_EXTERNAL_CLAUDE.forbidden_block_threshold, unit: 'times', desc: '通用 HTTP 403 连续触发达该次数后自动升级为熔断屏蔽（默认 2；明确欠费/401/402/吊销立即屏蔽）' },
+
+  // 13. Codex end-of-cycle sprint mode (default off, auto-resets on reset/exhaustion/TTL)
+  { key: 'codex_sprint.enabled', group: 'codex_sprint', type: 'boolean', default: DEFAULT_CODEX_SPRINT.enabled, unit: '', desc: '是否启用 Codex 一次性全力冲刺模式（默认关闭；建议通过 Mode.ps1 codex-sprint --on 开启以记录重置基准与兜底 TTL）' },
+  { key: 'codex_sprint.model', group: 'codex_sprint', type: 'string', nullable: true, default: DEFAULT_CODEX_SPRINT.model, unit: '', desc: '冲刺期覆盖的新任务执行模型或别名（null 表示自动选择本机配置的最高模型）' },
+  { key: 'codex_sprint.reasoning_effort', group: 'codex_sprint', type: 'enum', values: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], default: DEFAULT_CODEX_SPRINT.reasoning_effort, unit: '', desc: '冲刺期使用的推理强度（默认 max）' },
+  { key: 'codex_sprint.speed_tier', group: 'codex_sprint', type: 'enum', values: ['default', 'fast'], default: DEFAULT_CODEX_SPRINT.speed_tier, unit: '', desc: '冲刺期初始速度档位（fast 为快速模式；剩余额度降到阈值以下时自动降回 default）' },
+  { key: 'codex_sprint.slowdown_remaining_percent', group: 'codex_sprint', type: 'number', min: 0, max: 99, default: DEFAULT_CODEX_SPRINT.slowdown_remaining_percent, unit: '%', desc: '冲刺期 Codex 周剩余额度 <= N% 时自动把速度降回 default（默认 20%，保留高模型与高推理）' },
+  { key: 'codex_sprint.usage_drop_reset_percent', group: 'codex_sprint', type: 'number', min: 1, max: 99, default: DEFAULT_CODEX_SPRINT.usage_drop_reset_percent, unit: '%', desc: 'Codex 已用比例相对峰值回落 >= N% 或归零时判定为外部周期重置并自动关闭冲刺（默认 10%）' },
+  { key: 'codex_sprint.allow_review_only_model', group: 'codex_sprint', type: 'boolean', default: DEFAULT_CODEX_SPRINT.allow_review_only_model, unit: '', desc: '仅冲刺激活期间是否允许已配置的 review_only 顶级模型参与执行（审核阶段仍强锁 read-only）' },
+  { key: 'codex_sprint.override_locked_agy', group: 'codex_sprint', type: 'boolean', default: DEFAULT_CODEX_SPRINT.override_locked_agy, unit: '', desc: '冲刺激活期间是否临时覆盖项目级 agy 锁定优先走 Codex（默认 false，关闭冲刺后自动还原）' },
+  { key: 'codex_sprint.ttl_hours', group: 'codex_sprint', type: 'number', min: 1, max: 72, default: DEFAULT_CODEX_SPRINT.ttl_hours, unit: 'h', desc: '冲刺模式最长兜底存活小时数，到期自动关闭（默认 24h）' }
 ]);
 
 const PARAM_BY_KEY = Object.freeze(Object.fromEntries(PARAM_CATALOG.map(spec => [spec.key, spec])));
@@ -522,6 +552,7 @@ function buildDefaultTemplate() {
     handoff: { ...DEFAULT_HANDOFF },
     diff_review: { ...DEFAULT_DIFF_REVIEW },
     external_claude: { ...DEFAULT_EXTERNAL_CLAUDE },
+    codex_sprint: { ...DEFAULT_CODEX_SPRINT },
     agy_model_pools: {},
     thinking_models: { general: null, quant: null, backups: [] },
     projects: {}
@@ -539,6 +570,7 @@ module.exports = {
   DEFAULT_HANDOFF,
   DEFAULT_DIFF_REVIEW,
   DEFAULT_EXTERNAL_CLAUDE,
+  DEFAULT_CODEX_SPRINT,
   PARAM_CATALOG,
   PARAM_BY_KEY,
   PARAM_GROUPS,

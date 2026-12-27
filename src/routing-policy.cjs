@@ -16,6 +16,7 @@ const {
   DEFAULT_HANDOFF,
   DEFAULT_DIFF_REVIEW,
   DEFAULT_EXTERNAL_CLAUDE,
+  DEFAULT_CODEX_SPRINT,
   PARAM_CATALOG,
   PARAM_BY_KEY,
   PARAM_GROUPS,
@@ -64,6 +65,8 @@ const HANDOFF_DATE_FOLDERS = new Set(['day', 'month']);
 const DIFF_REVIEW_MODES = new Set(['off', 'advisory', 'auto']);
 const DIFF_REVIEWER_PREFS = new Set(['auto', 'codex', 'subagent', 'pool', 'external_claude']);
 const EXTERNAL_CLAUDE_MODES = new Set(['auto', 'enabled', 'disabled']);
+const CODEX_SPRINT_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const CODEX_SPRINT_SPEEDS = new Set(['default', 'fast']);
 
 const round2 = value => Math.round(value * 100) / 100;
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
@@ -138,6 +141,7 @@ function defaultPolicy() {
     handoff: { ...DEFAULT_HANDOFF },
     diff_review: { ...DEFAULT_DIFF_REVIEW },
     external_claude: { ...DEFAULT_EXTERNAL_CLAUDE },
+    codex_sprint: { ...DEFAULT_CODEX_SPRINT },
     subagent_cleanup: { enabled: true, max_pullbacks_per_set: 1 },
     orphan_task_guard: { enabled: true, error_stall_seconds: 30, idle_stall_seconds: 900, max_pullbacks_per_set: 1 },
     agy_model_pools: {},
@@ -573,6 +577,46 @@ function parsePolicy(raw) {
     }
     policy.external_claude = ec;
   }
+  if (raw.codex_sprint && typeof raw.codex_sprint === 'object' && !Array.isArray(raw.codex_sprint)) {
+    const cs = { ...base.codex_sprint };
+    if (raw.codex_sprint.enabled !== undefined) cs.enabled = Boolean(raw.codex_sprint.enabled);
+    if (raw.codex_sprint.model === null || raw.codex_sprint.model === '') cs.model = null;
+    else if (typeof raw.codex_sprint.model === 'string' && raw.codex_sprint.model.trim()) {
+      cs.model = raw.codex_sprint.model.trim().slice(0, 120);
+    }
+    if (typeof raw.codex_sprint.reasoning_effort === 'string' && CODEX_SPRINT_EFFORTS.has(raw.codex_sprint.reasoning_effort.trim().toLowerCase())) {
+      cs.reasoning_effort = raw.codex_sprint.reasoning_effort.trim().toLowerCase();
+    }
+    if (typeof raw.codex_sprint.speed_tier === 'string' && CODEX_SPRINT_SPEEDS.has(raw.codex_sprint.speed_tier.trim().toLowerCase())) {
+      cs.speed_tier = raw.codex_sprint.speed_tier.trim().toLowerCase();
+    }
+    if (typeof raw.codex_sprint.slowdown_remaining_percent === 'number' && Number.isFinite(raw.codex_sprint.slowdown_remaining_percent) && raw.codex_sprint.slowdown_remaining_percent >= 0 && raw.codex_sprint.slowdown_remaining_percent <= 99) {
+      cs.slowdown_remaining_percent = round2(raw.codex_sprint.slowdown_remaining_percent);
+    }
+    if (typeof raw.codex_sprint.usage_drop_reset_percent === 'number' && Number.isFinite(raw.codex_sprint.usage_drop_reset_percent) && raw.codex_sprint.usage_drop_reset_percent >= 1 && raw.codex_sprint.usage_drop_reset_percent <= 99) {
+      cs.usage_drop_reset_percent = round2(raw.codex_sprint.usage_drop_reset_percent);
+    }
+    if (raw.codex_sprint.allow_review_only_model !== undefined) cs.allow_review_only_model = Boolean(raw.codex_sprint.allow_review_only_model);
+    if (raw.codex_sprint.override_locked_agy !== undefined) cs.override_locked_agy = Boolean(raw.codex_sprint.override_locked_agy);
+    if (typeof raw.codex_sprint.ttl_hours === 'number' && Number.isFinite(raw.codex_sprint.ttl_hours) && raw.codex_sprint.ttl_hours >= 1 && raw.codex_sprint.ttl_hours <= 72) {
+      cs.ttl_hours = round2(raw.codex_sprint.ttl_hours);
+    }
+    for (const tsKey of ['enabled_at', 'expires_at', 'baseline_resets_at', 'auto_disabled_at']) {
+      if (raw.codex_sprint[tsKey] === null || raw.codex_sprint[tsKey] === '') cs[tsKey] = null;
+      else if (typeof raw.codex_sprint[tsKey] === 'string') cs[tsKey] = normalizeOptionalResetIso(raw.codex_sprint[tsKey]);
+    }
+    for (const pctKey of ['opened_used_percent', 'peak_used_percent']) {
+      if (raw.codex_sprint[pctKey] === null) cs[pctKey] = null;
+      else if (typeof raw.codex_sprint[pctKey] === 'number' && Number.isFinite(raw.codex_sprint[pctKey]) && raw.codex_sprint[pctKey] >= 0 && raw.codex_sprint[pctKey] <= 100) {
+        cs[pctKey] = round2(raw.codex_sprint[pctKey]);
+      }
+    }
+    if (raw.codex_sprint.auto_disabled_reason === null || raw.codex_sprint.auto_disabled_reason === '') cs.auto_disabled_reason = null;
+    else if (typeof raw.codex_sprint.auto_disabled_reason === 'string' && raw.codex_sprint.auto_disabled_reason.trim()) {
+      cs.auto_disabled_reason = raw.codex_sprint.auto_disabled_reason.trim().slice(0, 120);
+    }
+    policy.codex_sprint = cs;
+  }
   if (raw.subagent_cleanup && typeof raw.subagent_cleanup === 'object' && !Array.isArray(raw.subagent_cleanup)) {
     const sc = { ...base.subagent_cleanup };
     if (raw.subagent_cleanup.enabled !== undefined) sc.enabled = Boolean(raw.subagent_cleanup.enabled);
@@ -852,6 +896,7 @@ function resolveProjectPolicy(policy, projectScope) {
     handoff: { ...base.handoff },
     diff_review: { ...base.diff_review },
     external_claude: { ...base.external_claude },
+    codex_sprint: { ...base.codex_sprint },
     subagent_cleanup: { ...base.subagent_cleanup },
     orphan_task_guard: { ...base.orphan_task_guard },
     agy_model_pools: Object.fromEntries(Object.entries(base.agy_model_pools || {}).map(([k, v]) => [k, { ...v }])),
@@ -1046,6 +1091,250 @@ function recomputeCodexPacing(cachedCodexPacing, pacingCfg = DEFAULT_PACING, now
     ...(cachedCodexPacing.observed_at ? { observed_at: cachedCodexPacing.observed_at } : {}),
     ...(cachedCodexPacing.stale !== undefined ? { stale: cachedCodexPacing.stale } : {}),
     ...(cachedCodexPacing.fallback_after_timeout !== undefined ? { fallback_after_timeout: cachedCodexPacing.fallback_after_timeout } : {})
+  };
+}
+
+function maxFinitePct(a, b) {
+  const va = typeof a === 'number' && Number.isFinite(a) ? a : null;
+  const vb = typeof b === 'number' && Number.isFinite(b) ? b : null;
+  if (va === null) return vb;
+  if (vb === null) return va;
+  return Math.max(va, vb);
+}
+
+function evaluateCodexSprintState({ codexSprint, codexPacing, nowMs = Date.now() } = {}) {
+  const cfg = { ...DEFAULT_CODEX_SPRINT, ...(codexSprint || {}) };
+  const expiresMs = cfg.expires_at ? Date.parse(cfg.expires_at) : NaN;
+  const baseResetMs = cfg.baseline_resets_at ? Date.parse(cfg.baseline_resets_at) : NaN;
+  const curUsed = codexPacing?.available && typeof codexPacing.used_percent === 'number' && Number.isFinite(codexPacing.used_percent)
+    ? round2(clamp(codexPacing.used_percent, 0, 100))
+    : null;
+  const curRemaining = codexPacing?.available
+    ? (typeof codexPacing.remaining_percent === 'number' && Number.isFinite(codexPacing.remaining_percent)
+      ? round2(clamp(codexPacing.remaining_percent, 0, 100))
+      : (curUsed !== null ? round2(Math.max(0, 100 - curUsed)) : null))
+    : null;
+  const curResetMs = codexPacing?.resets_at ? Date.parse(codexPacing.resets_at) : NaN;
+  const prevPeak = maxFinitePct(cfg.opened_used_percent, cfg.peak_used_percent);
+
+  if (!cfg.enabled) {
+    return {
+      enabled: false,
+      active: false,
+      should_disable: false,
+      disable_reason: null,
+      model: cfg.model,
+      reasoning_effort: cfg.reasoning_effort,
+      configured_speed_tier: cfg.speed_tier,
+      effective_service_tier: 'default',
+      slowdown_active: false,
+      slowdown_remaining_percent: cfg.slowdown_remaining_percent,
+      usage_drop_reset_percent: cfg.usage_drop_reset_percent,
+      allow_review_only_model: cfg.allow_review_only_model,
+      override_locked_agy: cfg.override_locked_agy,
+      ttl_hours: cfg.ttl_hours,
+      enabled_at: cfg.enabled_at,
+      expires_at: cfg.expires_at,
+      hours_remaining: null,
+      baseline_resets_at: cfg.baseline_resets_at,
+      opened_used_percent: cfg.opened_used_percent,
+      peak_used_percent: cfg.peak_used_percent,
+      current_used_percent: curUsed,
+      current_remaining_percent: curRemaining,
+      next_peak_used_percent: cfg.peak_used_percent,
+      next_baseline_resets_at: cfg.baseline_resets_at,
+      next_opened_used_percent: cfg.opened_used_percent,
+      next_enabled_at: cfg.enabled_at,
+      next_expires_at: cfg.expires_at,
+      needs_snapshot_update: false,
+      auto_disabled_at: cfg.auto_disabled_at,
+      auto_disabled_reason: cfg.auto_disabled_reason
+    };
+  }
+
+  let disableReason = null;
+  if (codexIsExhausted(codexPacing)) {
+    disableReason = 'quota_exhausted';
+  } else if (Number.isFinite(expiresMs) && nowMs >= expiresMs) {
+    disableReason = 'ttl_expired';
+  } else if (
+    (Number.isFinite(baseResetMs) && nowMs >= baseResetMs)
+    || (Number.isFinite(baseResetMs) && Number.isFinite(curResetMs) && Math.abs(curResetMs - baseResetMs) > 60000)
+    || (Number.isFinite(baseResetMs) && codexPacing?.available && codexPacing.window_active === false && curUsed === 0)
+  ) {
+    disableReason = 'cycle_reset';
+  } else if (
+    curUsed !== null
+    && prevPeak !== null
+    && ((prevPeak > 0 && curUsed === 0) || (prevPeak - curUsed >= cfg.usage_drop_reset_percent))
+  ) {
+    disableReason = 'usage_drop_reset';
+  }
+
+  if (disableReason) {
+    return {
+      enabled: true,
+      active: false,
+      should_disable: true,
+      disable_reason: disableReason,
+      model: cfg.model,
+      reasoning_effort: cfg.reasoning_effort,
+      configured_speed_tier: cfg.speed_tier,
+      effective_service_tier: 'default',
+      slowdown_active: false,
+      slowdown_remaining_percent: cfg.slowdown_remaining_percent,
+      usage_drop_reset_percent: cfg.usage_drop_reset_percent,
+      allow_review_only_model: cfg.allow_review_only_model,
+      override_locked_agy: cfg.override_locked_agy,
+      ttl_hours: cfg.ttl_hours,
+      enabled_at: cfg.enabled_at,
+      expires_at: cfg.expires_at,
+      hours_remaining: 0,
+      baseline_resets_at: cfg.baseline_resets_at,
+      opened_used_percent: cfg.opened_used_percent,
+      peak_used_percent: cfg.peak_used_percent,
+      current_used_percent: curUsed,
+      current_remaining_percent: curRemaining,
+      next_peak_used_percent: cfg.peak_used_percent,
+      next_baseline_resets_at: cfg.baseline_resets_at,
+      next_opened_used_percent: cfg.opened_used_percent,
+      next_enabled_at: cfg.enabled_at,
+      next_expires_at: cfg.expires_at,
+      needs_snapshot_update: false,
+      auto_disabled_at: cfg.auto_disabled_at,
+      auto_disabled_reason: cfg.auto_disabled_reason
+    };
+  }
+
+  const nextPeak = curUsed !== null
+    ? (prevPeak === null ? curUsed : round2(Math.max(prevPeak, curUsed)))
+    : cfg.peak_used_percent;
+  const nextBaselineResetsAt = (!cfg.baseline_resets_at && codexPacing?.resets_at)
+    ? normalizeOptionalResetIso(codexPacing.resets_at)
+    : cfg.baseline_resets_at;
+  const nextOpenedUsedPercent = (cfg.opened_used_percent === null && curUsed !== null)
+    ? curUsed
+    : cfg.opened_used_percent;
+  const nextEnabledAt = cfg.enabled_at || new Date(nowMs).toISOString();
+  const nextExpiresAt = Number.isFinite(expiresMs)
+    ? cfg.expires_at
+    : new Date(nowMs + cfg.ttl_hours * 3600000).toISOString();
+  const effExpiresMs = Date.parse(nextExpiresAt);
+  const needsSnapshotUpdate = (
+    nextPeak !== cfg.peak_used_percent
+    || nextBaselineResetsAt !== cfg.baseline_resets_at
+    || nextOpenedUsedPercent !== cfg.opened_used_percent
+    || nextEnabledAt !== cfg.enabled_at
+    || nextExpiresAt !== cfg.expires_at
+  );
+  const effectiveRemaining = curRemaining !== null
+    ? curRemaining
+    : (prevPeak !== null ? round2(Math.max(0, 100 - prevPeak)) : null);
+  const slowdownActive = Boolean(effectiveRemaining !== null && effectiveRemaining <= cfg.slowdown_remaining_percent);
+  const effectiveServiceTier = (cfg.speed_tier === 'fast' && !slowdownActive) ? 'fast' : 'default';
+  const hoursRemaining = Number.isFinite(effExpiresMs) ? round2(Math.max(0, (effExpiresMs - nowMs) / 3600000)) : null;
+
+  return {
+    enabled: true,
+    active: true,
+    should_disable: false,
+    disable_reason: null,
+    model: cfg.model,
+    reasoning_effort: cfg.reasoning_effort,
+    configured_speed_tier: cfg.speed_tier,
+    effective_service_tier: effectiveServiceTier,
+    slowdown_active: slowdownActive,
+    slowdown_remaining_percent: cfg.slowdown_remaining_percent,
+    usage_drop_reset_percent: cfg.usage_drop_reset_percent,
+    allow_review_only_model: cfg.allow_review_only_model,
+    override_locked_agy: cfg.override_locked_agy,
+    ttl_hours: cfg.ttl_hours,
+    enabled_at: nextEnabledAt,
+    expires_at: nextExpiresAt,
+    hours_remaining: hoursRemaining,
+    baseline_resets_at: nextBaselineResetsAt,
+    opened_used_percent: nextOpenedUsedPercent,
+    peak_used_percent: nextPeak,
+    current_used_percent: curUsed,
+    current_remaining_percent: curRemaining,
+    next_peak_used_percent: nextPeak,
+    next_baseline_resets_at: nextBaselineResetsAt,
+    next_opened_used_percent: nextOpenedUsedPercent,
+    next_enabled_at: nextEnabledAt,
+    next_expires_at: nextExpiresAt,
+    needs_snapshot_update: needsSnapshotUpdate,
+    auto_disabled_at: null,
+    auto_disabled_reason: null
+  };
+}
+
+function buildNextSprintRecord(currentSprint, evalState, nowMs) {
+  const base = { ...DEFAULT_CODEX_SPRINT, ...(currentSprint || {}) };
+  if (evalState.should_disable) {
+    return {
+      ...base,
+      enabled: false,
+      enabled_at: evalState.next_enabled_at ?? base.enabled_at,
+      expires_at: evalState.next_expires_at ?? base.expires_at,
+      peak_used_percent: evalState.next_peak_used_percent ?? base.peak_used_percent,
+      baseline_resets_at: evalState.next_baseline_resets_at ?? base.baseline_resets_at,
+      opened_used_percent: evalState.next_opened_used_percent ?? base.opened_used_percent,
+      auto_disabled_at: new Date(nowMs).toISOString(),
+      auto_disabled_reason: evalState.disable_reason
+    };
+  }
+  return {
+    ...base,
+    enabled_at: evalState.next_enabled_at ?? base.enabled_at,
+    expires_at: evalState.next_expires_at ?? base.expires_at,
+    peak_used_percent: evalState.next_peak_used_percent ?? base.peak_used_percent,
+    baseline_resets_at: evalState.next_baseline_resets_at ?? base.baseline_resets_at,
+    opened_used_percent: evalState.next_opened_used_percent ?? base.opened_used_percent
+  };
+}
+
+function reconcileCodexSprintState({ policyPath = null, policy = null, codexPacing = null, nowMs = Date.now() } = {}) {
+  const currentSprint = policy?.codex_sprint || null;
+  let evalState = evaluateCodexSprintState({ codexSprint: currentSprint, codexPacing, nowMs });
+  let persistedUpdate = false;
+
+  if (currentSprint?.enabled && (evalState.should_disable || evalState.needs_snapshot_update)) {
+    const nextMem = buildNextSprintRecord(currentSprint, evalState, nowMs);
+    if (policy && typeof policy === 'object') {
+      policy.codex_sprint = nextMem;
+    }
+    if (policyPath && fs.existsSync(policyPath)) {
+      try {
+        const diskPolicy = loadRoutingPolicy(policyPath, { forceReload: true, nowMs });
+        if (diskPolicy?.codex_sprint?.enabled) {
+          const diskEval = evaluateCodexSprintState({ codexSprint: diskPolicy.codex_sprint, codexPacing, nowMs });
+          if (diskEval.should_disable || diskEval.needs_snapshot_update) {
+            diskPolicy.codex_sprint = buildNextSprintRecord(diskPolicy.codex_sprint, diskEval, nowMs);
+            saveRoutingPolicy(policyPath, diskPolicy, { nowMs });
+            persistedUpdate = true;
+          }
+          if (policy && typeof policy === 'object') {
+            policy.codex_sprint = { ...diskPolicy.codex_sprint };
+          }
+          evalState = evaluateCodexSprintState({ codexSprint: diskPolicy.codex_sprint, codexPacing, nowMs });
+        } else {
+          // Already disabled/updated concurrently on disk: adopt disk state cleanly.
+          if (policy && typeof policy === 'object') {
+            policy.codex_sprint = { ...diskPolicy.codex_sprint };
+          }
+          evalState = evaluateCodexSprintState({ codexSprint: diskPolicy.codex_sprint, codexPacing, nowMs });
+        }
+      } catch {
+        evalState = evaluateCodexSprintState({ codexSprint: nextMem, codexPacing, nowMs });
+      }
+    } else {
+      evalState = evaluateCodexSprintState({ codexSprint: nextMem, codexPacing, nowMs });
+    }
+  }
+
+  return {
+    ...evalState,
+    persisted_update: persistedUpdate
   };
 }
 
@@ -2055,6 +2344,16 @@ function buildAgyKeyringScript(options = {}) {
   return { pwsh, script };
 }
 
+const DEFAULT_AGY_KEYRING_TIMEOUT_MS = 30000;
+
+function resolveAgyKeyringTimeoutMs(timeoutMs) {
+  if (timeoutMs === null || timeoutMs === undefined || timeoutMs === '' || typeof timeoutMs === 'boolean') {
+    return DEFAULT_AGY_KEYRING_TIMEOUT_MS;
+  }
+  const num = Number(timeoutMs);
+  return Number.isFinite(num) && num > 0 ? Math.max(100, Math.floor(num)) : DEFAULT_AGY_KEYRING_TIMEOUT_MS;
+}
+
 function detectAgyKeyringLastWrittenMs(options = {}) {
   if (options.keyringLastWrittenMs !== undefined) return options.keyringLastWrittenMs;
   if (process.platform !== 'win32' || process.env.CODEX_EXECUTOR_TEST_ROOT) return null;
@@ -2063,7 +2362,7 @@ function detectAgyKeyringLastWrittenMs(options = {}) {
     const res = spawnSync(pwsh, ['-NoProfile', '-NonInteractive', '-Command', script], {
       encoding: 'utf8',
       windowsHide: true,
-      timeout: 5000
+      timeout: resolveAgyKeyringTimeoutMs(options.timeoutMs)
     });
     if (res.status !== 0) return null;
     const parsed = Number(String(res.stdout || '').trim());
@@ -2082,6 +2381,7 @@ function detectAgyKeyringLastWrittenMsAsync(options = {}) {
   } catch {
     return Promise.resolve(null);
   }
+  const timeoutMs = resolveAgyKeyringTimeoutMs(options.timeoutMs);
   return new Promise(resolve => {
     let stdout = '', settled = false, timer = null;
     const finish = val => {
@@ -2103,7 +2403,8 @@ function detectAgyKeyringLastWrittenMsAsync(options = {}) {
     timer = setTimeout(() => {
       try { killChildTree(child); } catch {}
       finish(null);
-    }, 5000);
+    }, timeoutMs);
+    timer.unref?.();
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', chunk => { stdout += chunk; });
     child.on('error', () => finish(null));
@@ -2927,7 +3228,9 @@ function decideRoute(input = {}) {
   const agyConstrained = agy5hLimited || agy7dProtected;
   const agyExhausted = Boolean(agyPacing.exhausted);
   const codexExhausted = codexIsExhausted(codexPacing);
-  const codexHardBlocked = codexCooling || codexPacing.hard_limited === true || codexPacing.band === 'codex_protected';
+  const codexSprint = evaluateCodexSprintState({ codexSprint: policy.codex_sprint, codexPacing, nowMs });
+  const sprintOverridesAgy = Boolean(mode === 'agy' && codexSprint.active && codexSprint.override_locked_agy);
+  const codexHardBlocked = codexCooling || codexPacing.hard_limited === true || (!codexSprint.active && codexPacing.band === 'codex_protected');
   const dualMargin = policy.agy_pacing?.dual_compare_margin ?? DEFAULT_AGY_PACING.dual_compare_margin;
 
   const resetCandidates = [
@@ -2941,13 +3244,19 @@ function decideRoute(input = {}) {
   let fallbackEngine = 'codex';
   let reason = 'default_codex_first';
   let agyAllowed = mode !== 'codex';
-  let codexAllowed = mode !== 'agy';
+  let codexAllowed = mode !== 'agy' || sprintOverridesAgy;
   let emergencyRationing = false;
 
   if (mode === 'codex') {
     preferredEngine = 'codex';
     fallbackEngine = null;
     reason = 'locked_codex_mode';
+  } else if (codexSprint.active && !codexExhausted && !codexCooling && (mode === 'auto' || sprintOverridesAgy)) {
+    preferredEngine = 'codex';
+    fallbackEngine = 'codex';
+    agyAllowed = !agyConstrained;
+    codexAllowed = true;
+    reason = 'codex_sprint_active';
   } else if (mode === 'agy') {
     preferredEngine = 'agy';
     fallbackEngine = 'codex';
@@ -3150,9 +3459,11 @@ function decideRoute(input = {}) {
         ? `应急省流 → ${preferredEngine === 'agy' ? 'AGY 剩余缓冲' : 'Codex 剩余缓冲'}`
         : `应急缓冲保质接管 → ${preferredEngine === 'agy' ? 'AGY 剩余缓冲' : 'Codex 剩余缓冲'}`)
       : preferredEngine === 'codex'
-        ? (reason === 'codex_end_of_window_drain'
-          ? `优先 Codex 到期清仓（距重置 ${codexPacing.hours_until_reset ?? '?'}h，已解锁 100%）`
-          : '优先 Codex（Codex 兜底）')
+        ? (reason === 'codex_sprint_active'
+          ? `全力冲刺 Codex（${codexSprint.reasoning_effort}/${codexSprint.effective_service_tier === 'fast' ? 'Fast快速' : (codexSprint.slowdown_active ? `Normal降速(剩≤${codexSprint.slowdown_remaining_percent}%)` : 'Normal常速')}，解除保护限流）`
+          : (reason === 'codex_end_of_window_drain'
+            ? `优先 Codex 到期清仓（距重置 ${codexPacing.hours_until_reset ?? '?'}h，已解锁 100%）`
+            : '优先 Codex（Codex 兜底）'))
         : preferredEngine === 'balanced'
           ? 'Codex 与 AGY 混合均衡（Codex 兜底）'
           : codexExhausted
@@ -3166,7 +3477,13 @@ function decideRoute(input = {}) {
     : agyHealth?.status === 'quota_unreachable'
       ? `｜告警=AGY额度连续${agyHealth.consecutive_failures}次查询失败`
       : '';
-  const summaryLine = `模式=${mode}｜路由=${engineLabel}｜${codexText}｜${agy7dText}｜${agy5hText}${agyHealthTag}${activeTasks.count ? `｜在途Codex任务=${activeTasks.count}` : ''}`;
+  const sprintSpeedLabel = codexSprint.effective_service_tier === 'fast'
+    ? 'Fast'
+    : (codexSprint.slowdown_active ? `Normal(剩≤${codexSprint.slowdown_remaining_percent}%)` : 'Normal');
+  const sprintTag = codexSprint.active
+    ? `｜冲刺=ON(${codexSprint.reasoning_effort}/${sprintSpeedLabel}${typeof codexSprint.hours_remaining === 'number' ? `, 剩${codexSprint.hours_remaining}h` : ''})`
+    : '';
+  const summaryLine = `模式=${mode}｜路由=${engineLabel}｜${codexText}｜${agy7dText}｜${agy5hText}${agyHealthTag}${sprintTag}${activeTasks.count ? `｜在途Codex任务=${activeTasks.count}` : ''}`;
 
   const handoverGuidance = preferredEngine === 'paused'
     ? `Codex 与 AGY 当前均已耗尽可用额度（最快重置倒计时：${earliestResetHours ?? '未知'}h）。已停止自动派发与空转重试；请向用户展示三个选项：① 等待最快窗口重置；② 在 CC Switch 切换到备用账号（自动共享生效）；③ 是否授权使用额外 Credits / 重置券。`
@@ -3193,6 +3510,7 @@ function decideRoute(input = {}) {
     codex_allowed: codexAllowed,
     emergency_rationing: emergencyRationing,
     reason,
+    codex_sprint: codexSprint,
     codex_pacing: codexPacing,
     agy_pacing: agyPacing,
     agy_usage: agyUsage,
@@ -3512,8 +3830,21 @@ const ALLOW_EXTRA_CREDITS_RE = /CODEX_ALLOW_EXTRA_CREDITS/i;
 const HEAVY_AGY_EXEC_RE = /(?:^|[_/.:-])(?:invoke_subagent|send_message|run_workflow|run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|apply_patch)$/i;
 const SAFE_HANDOFF_CMD_RE = /^\s*git\s+(?:status|diff|log)\b(?![^|;&]*[|;&>])|\bMode\.ps1\b|\bmode\.cjs\b/i;
 
-function evaluateCodexConcurrencyGate({ args = {}, projectPolicy, codexPacing, agyPacing, totalActiveCodexTasks = 0 }) {
-  if (!projectPolicy || projectPolicy.mode !== 'auto') return { blocked: false };
+function evaluateCodexConcurrencyGate({ args = {}, projectPolicy, codexPacing, agyPacing, totalActiveCodexTasks = 0, nowMs = Date.now() }) {
+  const sprintState = evaluateCodexSprintState({ codexSprint: projectPolicy?.codex_sprint, codexPacing, nowMs });
+  const sprintOverrideAgyExhausted = Boolean(
+    projectPolicy?.mode === 'agy'
+    && projectPolicy?.codex_sprint?.override_locked_agy
+    && codexIsExhausted(codexPacing)
+    && (
+      sprintState.disable_reason === 'quota_exhausted'
+      || projectPolicy?.codex_sprint?.auto_disabled_reason === 'quota_exhausted'
+    )
+  );
+  const effectiveMode = (projectPolicy?.mode === 'agy' && ((sprintState.active && sprintState.override_locked_agy) || sprintOverrideAgyExhausted))
+    ? 'auto'
+    : projectPolicy?.mode;
+  if (!projectPolicy || effectiveMode !== 'auto') return { blocked: false };
   if (!codexPacing?.available) return { blocked: false };
 
   const cfg = { ...DEFAULT_PACING, ...(projectPolicy.pacing || {}) };
@@ -3545,6 +3876,7 @@ function evaluateCodexConcurrencyGate({ args = {}, projectPolicy, codexPacing, a
     };
   }
 
+  if (sprintState.active) return { blocked: false };
   if (args.review_only === true) return { blocked: false };
   if (agyPacing?.limited) return { blocked: false }; // AGY is limited & Codex < 100% => Codex acts as fallback.
 
@@ -3683,7 +4015,8 @@ const DIAGNOSTIC_OR_HISTORY_CLAUSE_RE = new RegExp(
 const CODEX_PRIORITY_ROUTE_REASONS = new Set([
   'dual_7d_codex_further_behind_pace',
   'codex_below_7d_pace',
-  'codex_end_of_window_drain'
+  'codex_end_of_window_drain',
+  'codex_sprint_active'
 ]);
 const ASK_QUESTION_TOOL_RE = /(?:^|[_/.:-])ask_question$/i;
 const ASK_QUESTION_ANSWER_PREFIX_RE = /^A\d+:\s*\S/;
@@ -3848,7 +4181,11 @@ function extractCurrentTurnAskQuestionAnswers(transcriptPath, options = {}) {
 }
 
 function evaluateAgyQuotaGate({ toolName = '', args = {}, lastUserInput = '', transcriptPath = '', projectPolicy, codexPacing, agyPacing, route = null, nowMs = Date.now() }) {
-  if (!projectPolicy || projectPolicy.mode !== 'auto') return { blocked: false };
+  const sprintState = evaluateCodexSprintState({ codexSprint: projectPolicy?.codex_sprint, codexPacing, nowMs });
+  const effectiveMode = (projectPolicy?.mode === 'agy' && sprintState.active && sprintState.override_locked_agy)
+    ? 'auto'
+    : projectPolicy?.mode;
+  if (!projectPolicy || effectiveMode !== 'auto') return { blocked: false };
   if (!HEAVY_AGY_EXEC_RE.test(toolName)) return { blocked: false };
 
   let explicitAgyChecked = false;
@@ -3921,8 +4258,10 @@ function evaluateAgyQuotaGate({ toolName = '', args = {}, lastUserInput = '', tr
   const aheadUsedPct = projectPolicy?.pacing?.ahead_used_percent ?? DEFAULT_PACING.ahead_used_percent;
   const codexBehindOrHealthy = Boolean(
     codexHasRoom
-    && codexPacing.band !== 'codex_protected'
-    && ((codexPacing.used_percent ?? 0) < aheadUsedPct || codexPacing.band === 'codex_drain')
+    && (sprintState.active || (
+      codexPacing.band !== 'codex_protected'
+      && ((codexPacing.used_percent ?? 0) < aheadUsedPct || codexPacing.band === 'codex_drain')
+    ))
   );
   let advisoryCodexNote = null;
   if ((enforceMode === 'advisory' || enforceMode === 'writes' || enforceMode === 'strict') && codexBehindOrHealthy) {
@@ -3938,7 +4277,7 @@ function evaluateAgyQuotaGate({ toolName = '', args = {}, lastUserInput = '', tr
         : '';
       const drainPart = effectiveRoute.reason === 'codex_end_of_window_drain' && typeof codexPacing.hours_until_reset === 'number'
         ? `，距重置 ${codexPacing.hours_until_reset}h 到期清仓`
-        : '';
+        : (effectiveRoute.reason === 'codex_sprint_active' ? '，Codex 冲刺模式激活中' : '');
       if (enforceMode === 'advisory') {
         advisoryCodexNote = `[优先 Codex 引导] 当前处于 auto 双引擎模式，路由建议【优先 Codex】（Codex 已用 ${codexPacing.used_percent}%${targetPart}${deltaPart}${drainPart}）。本次 AGY 操作已放行不拦截；后续常规改码或新批次建议优先调用 codex_run 分摊额度（如需强制导流可设 pacing.enforce_codex_priority=writes）。`;
       } else {
@@ -3963,8 +4302,10 @@ function evaluateAgyQuotaGate({ toolName = '', args = {}, lastUserInput = '', tr
   );
   const codexPlenty = Boolean(
     codexHasRoom
-    && (codexPacing.used_percent ?? 0) < (projectPolicy?.pacing?.ahead_used_percent ?? DEFAULT_PACING.ahead_used_percent)
-    && (codexPacing.pacing_delta === null || codexPacing.pacing_delta === undefined || codexPacing.pacing_delta <= (projectPolicy?.pacing?.balanced_upper_margin ?? DEFAULT_PACING.balanced_upper_margin))
+    && (sprintState.active || (
+      (codexPacing.used_percent ?? 0) < aheadUsedPct
+      && (codexPacing.pacing_delta === null || codexPacing.pacing_delta === undefined || codexPacing.pacing_delta <= (projectPolicy?.pacing?.balanced_upper_margin ?? DEFAULT_PACING.balanced_upper_margin))
+    ))
   );
   if (agyAheadLinear10 && codexPlenty) {
     const isBatchDelegation = (isInvokeSubagent && !isReadOnlyResearch && !['browser', 'image-generator'].includes(subType))
@@ -4056,8 +4397,12 @@ function resolveSharedQuotaSnapshot(scope, projectPolicy, options = {}) {
   // Fast path across all Antigravity windows: reuse shared quota-cache.json with zero scans/subprocesses,
   // recomputing codex pacing purely in memory so policy parameter edits apply immediately without extra IO.
   if (fresh && (fresh.codex_pacing?.available || !options.codexSessionsDir) && fresh.agy_usage) {
+    const codexPacing = recomputeCodexPacing(fresh.codex_pacing || { available: false }, projectPolicy?.pacing, nowMs);
+    if (projectPolicy?.codex_sprint?.enabled) {
+      reconcileCodexSprintState({ policyPath, policy: projectPolicy, codexPacing, nowMs });
+    }
     return {
-      codexPacing: recomputeCodexPacing(fresh.codex_pacing || { available: false }, projectPolicy?.pacing, nowMs),
+      codexPacing,
       agyUsage: fresh.agy_usage,
       agyExternal: fresh.agy_external || null,
       agyHealth: fresh.agy_health || null,
@@ -4108,6 +4453,9 @@ function resolveSharedQuotaSnapshot(scope, projectPolicy, options = {}) {
       agy_health: agyHealth,
       fetched_at: new Date(nowMs).toISOString()
     });
+    if (projectPolicy?.codex_sprint?.enabled) {
+      reconcileCodexSprintState({ policyPath, policy: projectPolicy, codexPacing, nowMs });
+    }
     return { codexPacing, agyUsage, agyExternal, agyHealth, reused_shared_cache: false };
   } finally {
     release();
@@ -5366,6 +5714,8 @@ module.exports = {
   resolveProjectPolicy,
   evaluateCodexPacing,
   recomputeCodexPacing,
+  evaluateCodexSprintState,
+  reconcileCodexSprintState,
   evaluateAgyPacing,
   evaluateAgyModelPools,
   compareEndOfWindowDrainUrgency,
@@ -5381,6 +5731,7 @@ module.exports = {
   scanAgyTranscriptUsage,
   resolveRealAgyBin,
   inspectAgyCliLog,
+  DEFAULT_AGY_KEYRING_TIMEOUT_MS,
   detectCcSwitchAccountsMtimeMs,
   detectAgyKeyringLastWrittenMs,
   detectAgyKeyringLastWrittenMsAsync,

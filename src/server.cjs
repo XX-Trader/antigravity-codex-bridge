@@ -13,7 +13,7 @@ const backgroundTask = require('./background.cjs');
 const { startUsage, recordUsage, usageFields } = require('./usage.cjs');
 const { buildCodexInstruction, buildCodexExecArgs, isDirectNativeExecutable } = require('./codex-prompt.cjs');
 const { AppServerClient, runAppServerAttempt, startSharedRunnerDaemon, sendRunnerIpcRequest, runnerDescriptorPath } = require('./app-server-pool.cjs');
-const { ModelPolicyError, selectedModel, modelPolicy, executionRoute, assertAvailable, validateJobModels, unsupportedModel } = require('./model-policy.cjs');
+const { ModelPolicyError, selectedModel, modelPolicy, executionRoute, assertAvailable, assertEffortSupported, clampEffortForModels, resolveSprintModel, validateJobModels, unsupportedModel } = require('./model-policy.cjs');
 const {
   defaultPolicyPath,
   defaultQuotaCachePath,
@@ -24,6 +24,8 @@ const {
   resolveProjectPolicy,
   evaluateCodexPacing,
   recomputeCodexPacing,
+  reconcileCodexSprintState,
+  resolveSharedQuotaSnapshot,
   scanAgyTranscriptUsage,
   detectCcSwitchAccountsMtimeMs,
   detectAgyKeyringLastWrittenMsAsync,
@@ -52,7 +54,7 @@ const terminal = new Set(['completed', 'failed', 'cancelled', 'timed_out', 'need
 const capacityMessage = 'Selected model is at capacity. Please try a different model';
 const isCapacity = message => typeof message === 'string' && message.trim().replace(/\.$/, '') === capacityMessage;
 const VERSION = require('../package.json').version;
-const efforts = new Set(['low', 'medium', 'high']);
+const efforts = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 const sandboxModes = ['read-only', 'workspace-write', 'danger-full-access'];
 const maxTimeoutSeconds = 2147483647;
 const maxTimerMs = 2147483647;
@@ -476,7 +478,7 @@ function config(env = process.env, options = {}) {
   if (!entry || !path.isAbsolute(entry)) throw new Error('CODEX_EXECUTOR_ENTRY must name the absolute Codex executable or PowerShell entry point');
   if (!fs.existsSync(entry)) throw new Error(`Codex CLI entry does not exist: ${entry}`);
   const reasoning_effort = env.CODEX_EXECUTOR_REASONING_EFFORT || 'medium';
-  if (!efforts.has(reasoning_effort)) throw new Error('reasoning_effort must be low, medium or high');
+  if (!efforts.has(reasoning_effort)) throw new Error('reasoning_effort must be low, medium, high, xhigh, max or ultra');
   const model_aliases = JSON.parse(env.CODEX_EXECUTOR_MODEL_ALIASES || '{}');
   if (!model_aliases || Array.isArray(model_aliases) || typeof model_aliases !== 'object' || Object.keys(model_aliases).length > 20) throw new Error('model aliases must be a JSON object with at most 20 entries');
   for (const key of Object.keys(model_aliases)) selectedModel(key, model_aliases);
@@ -809,7 +811,7 @@ class Broker {
     } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   }
   summary(job, sharedNotificationContext = null) {
-    return { ...Object.fromEntries(['job_id', 'status', 'cwd', 'sandbox', 'thread_id', 'topic_id', 'topic', 'conversation_id', 'created_at', 'started_at', 'ended_at', 'exit_code', 'error', 'worker_pid', 'child_pid', 'parent_job_id', 'attempt', 'capacity_retry_at', 'execution_used_ms', 'timeout_seconds', 'termination', 'prior_status', 'chat_title', 'notification_error', 'concurrency', 'handoff', 'plan_decision', 'stage', 'plan_review', 'review_followup', 'execution_block', 'execution_followup', 'execution_constraints', 'execution_state', 'verification_state', 'background_commands', 'execution_route', 'configuration_error', 'context_review', 'review_route', 'review_only', 'skip_review', 'loop_guard', 'loop_reset', 'execution_report', 'repair_round_failed', 'workspace_fingerprint'].filter(k => job[k] !== undefined).map(k => [k, job[k]])), request_context: requestContextSummary(job), execution_environment: job.sandbox === 'danger-full-access' ? 'host' : 'sandbox', chat: chatAccess(job.thread_id), notification: job.job_id ? notificationSummary(this.jobPath(job.job_id), sharedNotificationContext) : null, model: job.settings?.model || null, reasoning_effort: job.settings?.reasoning_effort || null, service_tier: job.settings?.service_tier || null, web_search: job.settings?.web_search || null, attempt_total: job.attempts?.length || 0, attempts: (job.attempts || []).slice(-6) };
+    return { ...Object.fromEntries(['job_id', 'status', 'cwd', 'sandbox', 'thread_id', 'topic_id', 'topic', 'conversation_id', 'created_at', 'started_at', 'ended_at', 'exit_code', 'error', 'worker_pid', 'child_pid', 'parent_job_id', 'attempt', 'capacity_retry_at', 'execution_used_ms', 'timeout_seconds', 'termination', 'prior_status', 'chat_title', 'notification_error', 'concurrency', 'handoff', 'plan_decision', 'stage', 'plan_review', 'review_followup', 'execution_block', 'execution_followup', 'execution_constraints', 'execution_state', 'verification_state', 'background_commands', 'execution_route', 'configuration_error', 'context_review', 'review_route', 'review_only', 'skip_review', 'codex_sprint', 'loop_guard', 'loop_reset', 'execution_report', 'repair_round_failed', 'workspace_fingerprint'].filter(k => job[k] !== undefined).map(k => [k, job[k]])), request_context: requestContextSummary(job), execution_environment: job.sandbox === 'danger-full-access' ? 'host' : 'sandbox', chat: chatAccess(job.thread_id), notification: job.job_id ? notificationSummary(this.jobPath(job.job_id), sharedNotificationContext) : null, model: job.settings?.model || null, reasoning_effort: job.settings?.reasoning_effort || null, service_tier: job.settings?.service_tier || null, web_search: job.settings?.web_search || null, attempt_total: job.attempts?.length || 0, attempts: (job.attempts || []).slice(-6) };
   }
   start(input, resumption = null) {
     if (process.env.CODEX_EXECUTOR_CHILD === '1') throw new Error('Recursive Codex delegation is disabled');
@@ -819,7 +821,7 @@ class Broker {
     if (input.topic_id !== undefined && (typeof input.topic_id !== 'string' || !/^[a-f0-9]{24}$/.test(input.topic_id))) throw new Error('Invalid topic_id; use a returned topic_id');
     if (input.topic !== undefined && (typeof input.topic !== 'string' || !input.topic.trim() || input.topic.length > 120)) throw new Error('topic must contain 1..120 characters');
     if (input.wait !== undefined && typeof input.wait !== 'boolean') throw new Error('wait must be boolean');
-    if (input.reasoning_effort !== undefined && !efforts.has(input.reasoning_effort)) throw new Error('reasoning_effort must be low, medium or high');
+    if (input.reasoning_effort !== undefined && !efforts.has(input.reasoning_effort)) throw new Error('reasoning_effort must be low, medium, high, xhigh, max or ultra');
     if (input.model !== undefined) selectedModel(input.model, this.settings.model_aliases);
     if (input.review_only !== undefined && typeof input.review_only !== 'boolean') throw new Error('review_only must be boolean');
     if (input.skip_review !== undefined && typeof input.skip_review !== 'boolean') throw new Error('skip_review must be boolean');
@@ -838,10 +840,80 @@ class Broker {
     if (input.topic_id && !topicParent) throw new Error('Unknown topic_id; omit it to create a new matter');
     if (input.topic && (parent?.topic || topicParent?.topic) && input.topic.trim() !== (parent?.topic || topicParent?.topic)) throw new Error('A different matter needs a new topic, not an existing topic_id/session_id');
     const currentPolicy = liveReviewSettings(this.settings);
-    const execution_route = executionRoute(input, currentPolicy, parent || topicParent);
-    const taskSettings = { ...currentPolicy, service_tier: 'default', model: execution_route.model, reasoning_effort: input.reasoning_effort || parent?.settings?.reasoning_effort || this.settings.reasoning_effort || 'medium' };
-    const review_route = reviewRoute(input, taskSettings, parent || topicParent);
     const review_only = input.review_only ?? parent?.review_only ?? topicParent?.review_only ?? false;
+    const routeParent = parent || topicParent;
+    const isContinuation = Boolean(routeParent || resumption);
+    const policyPath = defaultPolicyPath(currentPolicy);
+    const rawRoutingPolicy = (policyPath && fs.existsSync(policyPath))
+      ? loadRoutingPolicy(policyPath, { reloadIntervalSeconds: 0 })
+      : null;
+    let sprintReconciled = null;
+    let sprintApplicable = false;
+    if (rawRoutingPolicy?.codex_sprint?.enabled) {
+      const effProjPolicy = resolveProjectPolicy(rawRoutingPolicy, this.settings);
+      const quotaSnap = resolveSharedQuotaSnapshot(this.settings, effProjPolicy, { policyPath });
+      sprintReconciled = reconcileCodexSprintState({ policyPath, policy: effProjPolicy, codexPacing: quotaSnap.codexPacing });
+      sprintApplicable = Boolean(sprintReconciled?.active);
+    }
+    const allowParentSprintReviewOnly = Boolean(
+      sprintApplicable
+      && sprintReconciled.allow_review_only_model
+      && routeParent?.settings?.sprint_allow_review_only_execution
+    );
+    const allowParentSprintOverride = Boolean(
+      sprintApplicable
+      && routeParent?.execution_route?.sprint_override
+    );
+    const baseRoute = executionRoute(input, currentPolicy, routeParent, {
+      allowSprintReviewOnly: allowParentSprintReviewOnly,
+      allowSprintOverride: allowParentSprintOverride
+    });
+    let execution_route = baseRoute;
+    if (sprintApplicable && isContinuation && routeParent?.execution_route?.sprint_override && execution_route.model === routeParent.settings?.model && !execution_route.sprint_override) {
+      execution_route = { ...execution_route, sprint_override: true };
+    }
+    if (sprintApplicable && !isContinuation && !review_only && !input.model) {
+      const candidateModel = resolveSprintModel(currentPolicy, sprintReconciled);
+      const candidateIsReviewOnly = Boolean(candidateModel && currentPolicy.review_only_models?.includes(candidateModel));
+      const fallbackExecModel = [
+        currentPolicy.execution_models?.expert,
+        currentPolicy.execution_models?.complex,
+        currentPolicy.execution_models?.standard,
+        currentPolicy.execution_models?.simple,
+        baseRoute.model
+      ].find(m => m && !currentPolicy.review_only_models?.includes(m)) || baseRoute.model;
+      const resolvedModel = (candidateIsReviewOnly && !sprintReconciled.allow_review_only_model)
+        ? fallbackExecModel
+        : (candidateModel || baseRoute.model);
+      if (resolvedModel && resolvedModel !== baseRoute.model) {
+        execution_route = { ...baseRoute, model: resolvedModel, sprint_override: true };
+      }
+    }
+    const sprintAllowReviewOnly = Boolean(
+      sprintApplicable
+      && sprintReconciled.allow_review_only_model
+      && currentPolicy.review_only_models?.includes(execution_route.model)
+    );
+    const inheritedEffort = sourceJob => (
+      sourceJob?.codex_sprint?.active === true && sourceJob?.codex_sprint?.effort_source !== 'explicit'
+        ? null
+        : sourceJob?.settings?.reasoning_effort || null
+    );
+    let effectiveEffort = input.reasoning_effort
+      || (sprintApplicable ? sprintReconciled.reasoning_effort : null)
+      || inheritedEffort(parent)
+      || inheritedEffort(topicParent)
+      || this.settings.reasoning_effort
+      || 'medium';
+    const effectiveServiceTier = sprintApplicable ? sprintReconciled.effective_service_tier : 'default';
+    const taskSettings = {
+      ...currentPolicy,
+      service_tier: effectiveServiceTier,
+      model: execution_route.model,
+      reasoning_effort: effectiveEffort,
+      ...(sprintAllowReviewOnly ? { sprint_allow_review_only_execution: true } : {})
+    };
+    const review_route = reviewRoute(input, taskSettings, routeParent);
     if (!review_only && (parent?.review_only || topicParent?.review_only) && (typeof input.user_followup !== 'string' || !input.user_followup.trim())) throw new Error('Moving from review-only to execution requires the actual human instruction in user_followup');
     const skip_review = input.skip_review === true;
     if (skip_review) {
@@ -873,6 +945,18 @@ class Broker {
       if (taskSettings.execution_models) {
         if (!review_only) assertAvailable(taskSettings, taskSettings.model);
         if (!context_review && !skip_review) assertAvailable(taskSettings, review_route.model);
+        const modelsForEffort = [];
+        if (!review_only && taskSettings.model) modelsForEffort.push(taskSettings.model);
+        if (!context_review && !skip_review && review_route.model) modelsForEffort.push(review_route.model);
+        if (!input.reasoning_effort && (sprintApplicable || !new Set(['low', 'medium', 'high']).has(effectiveEffort)) && modelsForEffort.length) {
+          effectiveEffort = clampEffortForModels(taskSettings, modelsForEffort, effectiveEffort);
+          taskSettings.reasoning_effort = effectiveEffort;
+        }
+        if (sprintApplicable || !new Set(['low', 'medium', 'high']).has(taskSettings.reasoning_effort)) {
+          for (const m of new Set(modelsForEffort)) {
+            assertEffortSupported(taskSettings, m, taskSettings.reasoning_effort);
+          }
+        }
       }
       const decided = new Set(matterJobs.map(j => j.plan_decision?.refusal_job_id).filter(Boolean));
       const resetAt = matterJobs.filter(j => j.loop_reset).map(j => j.created_at).sort().at(-1);
@@ -929,7 +1013,22 @@ class Broker {
       fs.mkdirSync(dir);
       const job = {
         job_id: id, status: 'queued', created_at: stamp(), cwd, sandbox,
-        prompt: input.prompt, request_context, stage: (context_review || skip_review) ? 'execute' : 'review', ...(context_review ? { context_review } : {}), ...(skip_review ? { skip_review: true } : {}), ...(humanReset ? { loop_reset: { human_reply_job_id: id, refusal_job_id: plan_decision.refusal_job_id } } : {}), ...(review_followup ? { review_followup } : {}), ...(plan_decision ? { plan_decision } : {}), ...(execution_followup ? { execution_followup, execution_constraints } : {}), timeout_seconds: input.timeout_seconds ?? 0,
+        prompt: input.prompt, request_context, stage: (context_review || skip_review) ? 'execute' : 'review', ...(context_review ? { context_review } : {}), ...(skip_review ? { skip_review: true } : {}), ...(sprintApplicable ? {
+          codex_sprint: {
+            active: true,
+            model: sprintReconciled.model || null,
+            resolved_model: execution_route.model,
+            reasoning_effort: effectiveEffort,
+            effort_source: input.reasoning_effort ? 'explicit' : 'sprint',
+            effective_service_tier: effectiveServiceTier,
+            slowdown_active: sprintReconciled.slowdown_active,
+            slowdown_remaining_percent: sprintReconciled.slowdown_remaining_percent,
+            allow_review_only_model: sprintReconciled.allow_review_only_model,
+            override_locked_agy: sprintReconciled.override_locked_agy,
+            enabled_at: sprintReconciled.enabled_at,
+            expires_at: sprintReconciled.expires_at
+          }
+        } : {}), ...(humanReset ? { loop_reset: { human_reply_job_id: id, refusal_job_id: plan_decision.refusal_job_id } } : {}), ...(review_followup ? { review_followup } : {}), ...(plan_decision ? { plan_decision } : {}), ...(execution_followup ? { execution_followup, execution_constraints } : {}), timeout_seconds: input.timeout_seconds ?? 0,
         settings: taskSettings, execution_route, review_route, review_only, concurrency: 'unlimited', notification_schema: 2, topic_id: topicId, topic: parent?.topic || topicParent?.topic || input.topic?.trim() || taskTitle({ prompt: input.prompt }),
         ...(input.conversation_id ? { conversation_id: input.conversation_id } : {}),
         ...(parent ? { parent_job_id: parent.job_id, thread_id: parent.thread_id, ...(parent.chat_title ? { chat_title: parent.chat_title } : {}) } : {}),
@@ -1031,7 +1130,7 @@ class Broker {
       exit_code: job.exit_code ?? null, ...(job.error ? { error: job.error } : {}),
       background_wait: job.background_wait || null, background_result: job.background_result || null,
       ...timeoutDetails,
-      execution_route: job.execution_route || null, configuration_error: job.configuration_error || null, context_review: job.context_review || null, review_route: job.review_route || null, review_only: job.review_only === true, loop_guard: job.loop_guard || null, workspace_fingerprint: job.workspace_fingerprint || null, execution_report: job.execution_report || null, request_context: requestContextSummary(job), stage: job.stage || null, plan_review: job.plan_review || null, review_followup: job.review_followup || null, handoff: job.handoff || null, plan_decision: job.plan_decision || null, execution_block: job.execution_block || null, execution_followup: job.execution_followup || null, execution_constraints: job.execution_constraints || [], execution_state: job.execution_state || (terminal.has(job.status) ? 'cli_finished' : 'running'), verification_state: job.verification_state || 'not_verified', background_commands: job.background_commands || [],
+      execution_route: job.execution_route || null, ...(job.codex_sprint ? { codex_sprint: job.codex_sprint } : {}), configuration_error: job.configuration_error || null, context_review: job.context_review || null, review_route: job.review_route || null, review_only: job.review_only === true, ...(job.skip_review ? { skip_review: true } : {}), loop_guard: job.loop_guard || null, workspace_fingerprint: job.workspace_fingerprint || null, execution_report: job.execution_report || null, request_context: requestContextSummary(job), stage: job.stage || null, plan_review: job.plan_review || null, review_followup: job.review_followup || null, handoff: job.handoff || null, plan_decision: job.plan_decision || null, execution_block: job.execution_block || null, execution_followup: job.execution_followup || null, execution_constraints: job.execution_constraints || [], execution_state: job.execution_state || (terminal.has(job.status) ? 'cli_finished' : 'running'), verification_state: job.verification_state || 'not_verified', background_commands: job.background_commands || [],
       final_response: tail(resultFile, 8000), result_truncated: size > 8000,
       progress, notification: notificationSummary(this.jobPath(id)),
       ...(usage ? { usage } : {}),
@@ -1089,6 +1188,10 @@ class Broker {
     if (cached) {
       const active = activeCodexTasks(this.settings);
       const codexPacing = recomputeCodexPacing(cached.codex_pacing || { available: false }, projectPolicy.pacing, nowMs);
+      if (policy?.codex_sprint?.enabled) {
+        reconcileCodexSprintState({ policyPath, policy: projectPolicy, codexPacing, nowMs });
+        policy.codex_sprint = { ...projectPolicy.codex_sprint };
+      }
       const route = decideRoute({
         policy,
         projectPolicy,
@@ -1112,6 +1215,10 @@ class Broker {
         if (shared) {
           const active = activeCodexTasks(this.settings);
           const codexPacing = recomputeCodexPacing(shared.codex_pacing || { available: false }, projectPolicy.pacing, nowMs);
+          if (policy?.codex_sprint?.enabled) {
+            reconcileCodexSprintState({ policyPath, policy: projectPolicy, codexPacing, nowMs });
+            policy.codex_sprint = { ...projectPolicy.codex_sprint };
+          }
           const route = decideRoute({
             policy,
             projectPolicy,
@@ -1264,6 +1371,10 @@ class Broker {
       release?.();
     }
 
+    if (policy?.codex_sprint?.enabled) {
+      reconcileCodexSprintState({ policyPath, policy: projectPolicy, codexPacing, nowMs });
+      policy.codex_sprint = { ...projectPolicy.codex_sprint };
+    }
     const active = activeCodexTasks(this.settings);
     const route = decideRoute({
       policy,
@@ -1713,7 +1824,8 @@ async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay
   let policySettings;
   try {
     policySettings = liveReviewSettings(job.settings);
-    update({ settings: { ...job.settings, service_tier: 'default', normal_mode_models: policySettings.normal_mode_models, review_only_models: policySettings.review_only_models } });
+    const keepSprintTier = Boolean(job.codex_sprint?.active === true && ['default', 'fast'].includes(job.settings?.service_tier));
+    update({ settings: { ...job.settings, service_tier: keepSprintTier ? job.settings.service_tier : 'default', normal_mode_models: policySettings.normal_mode_models, review_only_models: policySettings.review_only_models } });
     if (job.stage === 'review' && !job.review_route) update({ review_route: reviewRoute(job, policySettings) });
     validateJobModels(job, policySettings);
     const history = broker.listIndex()
@@ -2002,7 +2114,7 @@ const requestFields = {
   execution_followup: { ...object({ blocked_job_ids: { type: 'array', items: idSchema, minItems: 1, maxItems: 20, uniqueItems: true }, intent: { type: 'string', enum: ['diagnose', 'continue_unblocked', 'resume_after_resolution'] }, resolution: object({ kind: { type: 'string', enum: ['formal_approval', 'policy_fix'] }, evidence: { type: 'string', minLength: 1, maxLength: 4000 } }, ['kind', 'evidence']) }, ['blocked_job_ids', 'intent']), description: 'Execution-policy denial is not plan rejection. Diagnose read-only or continue only unaffected work without retrying equivalent denied actions. Resume only with evidence of normal authorization/policy repair; this record itself grants no permissions.' }
 };
 const tools = [
-  { name: 'codex_run', description: 'Codex first independently reviews the verbatim user request and planner proposal against current evidence. Only an approved version automatically executes in the same native session; technical revisions/evidence gaps return for review_followup, user scope/authorization changes require a human decision. Start one matter in the host current-user environment and return immediately by default, leaving Antigravity free for normal chat. Read-only diagnostics are prompt constraints, not a sandbox choice. Antigravity plans/reviews only: commands, edits, tests and execution belong to Codex. If subagents are needed, request Codex-native subagents in the prompt, never Antigravity native subagents. Choose execution_tier=simple|standard|complex|expert under the configured role policy. Omit it on continuation to keep its model. The model parameter is legacy compatibility and cannot bypass role or availability validation. Reasoning defaults to Medium. Reuse topic_id only for the same matter; another subject needs a new topic. Independent matters may run concurrently in the same worktree without a numeric task cap. Ask the user worktree versus waiting for tightly coupled/overlapping work. No auto-upgrade or model-based timers/polling. wait=true only if the user explicitly wants to wait.', inputSchema: object({ ...requestFields, prompt: { type: 'string' }, topic: { type: 'string', maxLength: 120, description: 'Concrete execution task shown as the native Codex chat title, not a generic executor identity or the whole Antigravity conversation' }, topic_id: { type: 'string', description: 'Returned matter ID for same-topic continuation; omit for a different matter' }, model: { type: 'string', description: 'Legacy compatibility: only an execution-role model or alias allowed by the configured tier map. Prefer execution_tier. Review-only models cannot select execution. Omit on continuation to retain its prior model.' }, reasoning_effort: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Default medium; do not increase automatically' }, wait: { type: 'boolean', default: false, description: 'False returns background acknowledgment. True waits for completion and can occupy this chat turn.' }, cwd: { type: 'string' }, sandbox: { type: 'string', enum: sandboxModes, default: 'danger-full-access', description: 'Available only after local CODEX_EXECUTOR_ALLOW_SANDBOX=1 opt-in for user-requested isolation. Omit for host execution; read-only task constraints belong in prompt.' }, timeout_seconds: { type: 'integer', minimum: 0, maximum: maxTimeoutSeconds, default: 0, description: '0 means unlimited (default); otherwise an integer of at least 30 seconds.' }, session_id: { type: 'string', description: 'Exact Codex session ID, separate from Antigravity conversation_id; do not reuse it for an unrelated matter' }, conversation_id: { type: 'string', description: 'Optional actual originating Antigravity UUID. One chat may have many topic IDs; never invent an ID.' } }, ['prompt']) },
+  { name: 'codex_run', description: 'Codex first independently reviews the verbatim user request and planner proposal against current evidence. Only an approved version automatically executes in the same native session; technical revisions/evidence gaps return for review_followup, user scope/authorization changes require a human decision. Start one matter in the host current-user environment and return immediately by default, leaving Antigravity free for normal chat. Read-only diagnostics are prompt constraints, not a sandbox choice. Antigravity plans/reviews only: commands, edits, tests and execution belong to Codex. If subagents are needed, request Codex-native subagents in the prompt, never Antigravity native subagents. Choose execution_tier=simple|standard|complex|expert under the configured role policy. Omit it on continuation to keep its model. The model parameter is legacy compatibility and cannot bypass role or availability validation. Reasoning defaults to Medium. Reuse topic_id only for the same matter; another subject needs a new topic. Independent matters may run concurrently in the same worktree without a numeric task cap. Ask the user worktree versus waiting for tightly coupled/overlapping work. No auto-upgrade or model-based timers/polling. wait=true only if the user explicitly wants to wait.', inputSchema: object({ ...requestFields, prompt: { type: 'string' }, topic: { type: 'string', maxLength: 120, description: 'Concrete execution task shown as the native Codex chat title, not a generic executor identity or the whole Antigravity conversation' }, topic_id: { type: 'string', description: 'Returned matter ID for same-topic continuation; omit for a different matter' }, model: { type: 'string', description: 'Legacy compatibility: only an execution-role model or alias allowed by the configured tier map. Prefer execution_tier. Review-only models cannot select execution. Omit on continuation to retain its prior model.' }, reasoning_effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], description: 'Default medium; do not increase automatically unless codex_sprint is active' }, wait: { type: 'boolean', default: false, description: 'False returns background acknowledgment. True waits for completion and can occupy this chat turn.' }, cwd: { type: 'string' }, sandbox: { type: 'string', enum: sandboxModes, default: 'danger-full-access', description: 'Available only after local CODEX_EXECUTOR_ALLOW_SANDBOX=1 opt-in for user-requested isolation. Omit for host execution; read-only task constraints belong in prompt.' }, timeout_seconds: { type: 'integer', minimum: 0, maximum: maxTimeoutSeconds, default: 0, description: '0 means unlimited (default); otherwise an integer of at least 30 seconds.' }, session_id: { type: 'string', description: 'Exact Codex session ID, separate from Antigravity conversation_id; do not reuse it for an unrelated matter' }, conversation_id: { type: 'string', description: 'Optional actual originating Antigravity UUID. One chat may have many topic IDs; never invent an ID.' } }, ['prompt']) },
   { name: 'codex_wait', description: 'Wait for an already submitted job and collect its receipt once. Used after interruption, never submit the task again or schedule polling. Closing this wait does not cancel Codex.', inputSchema: object({ job_id: idSchema }, ['job_id']) },
   { name: 'codex_sessions', description: 'Read a small page of current-project local Codex session IDs and brief titles and clickable native chat links, including exec/app-server tasks, without calling a model or reading full conversations. Select an exact session_id for codex_run; this does not switch, submit or run anything.', inputSchema: object({ cwd: { type: 'string', description: 'Explicit registered project root; required for multi-folder Antigravity projects' }, include_native: { type: 'boolean', default: true }, cursor: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 20, default: 10 } }) },
   { name: 'codex_start', description: 'Delegate a concrete task to the real local Codex CLI in the host current-user environment. Returns immediately with job_id. Codex performs commands, edits and tests; do not submit duplicate jobs. Local saved Codex login is reused.', inputSchema: object({ ...requestFields, prompt: { type: 'string', description: 'Goal, evidence/context, scope, constraints, acceptance checks and authorization boundaries' }, cwd: { type: 'string', description: 'Absolute working directory within the configured project; defaults to project root' }, sandbox: { type: 'string', enum: sandboxModes, default: 'danger-full-access' }, timeout_seconds: { type: 'integer', minimum: 0, maximum: maxTimeoutSeconds, default: 0, description: '0 means unlimited (default); otherwise an integer of at least 30 seconds.' } }, ['prompt']) },

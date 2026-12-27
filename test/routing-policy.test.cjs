@@ -11,6 +11,9 @@ const {
   saveRoutingPolicy,
   resolveProjectPolicy,
   evaluateCodexPacing,
+  evaluateCodexSprintState,
+  reconcileCodexSprintState,
+  evaluateCodexConcurrencyGate,
   evaluateAgyPacing,
   scanAgyTranscriptUsage,
   runExternalAgyProbe,
@@ -2154,7 +2157,13 @@ test('apply_to_unregistered_projects enables flexible local AGY guard across unr
 });
 
 test('advanceResetAnchor is O(1) across huge epochs, detectAgyKeyringLastWrittenMsAsync works, and agy-guard skips unnecessary job scans + reclaims stale locks', async t => {
-  const { advanceResetAnchor, detectAgyKeyringLastWrittenMsAsync, resolveInterceptGraceMs } = require('../src/routing-policy.cjs');
+  const {
+    DEFAULT_AGY_KEYRING_TIMEOUT_MS,
+    advanceResetAnchor,
+    detectAgyKeyringLastWrittenMs,
+    detectAgyKeyringLastWrittenMsAsync,
+    resolveInterceptGraceMs
+  } = require('../src/routing-policy.cjs');
   const { withGuardLock, checkAgyExecutionGate, recordToolOutcome, loadGuardState } = require('../src/agy-guard.cjs');
 
   // 0. Slow silent OAuth refresh grace window (>=8s gets 25s silent write-back grace; <8s fast auth drop stays 600ms)
@@ -2177,9 +2186,12 @@ test('advanceResetAnchor is O(1) across huge epochs, detectAgyKeyringLastWritten
   assert.equal(advanceResetAnchor(2000, 500, 1500), 2000);
   assert.equal(advanceResetAnchor(NaN, 500, 1500), null);
 
-  // 2. Async keyring helper honors explicit override and test-root guard
-  assert.equal(await detectAgyKeyringLastWrittenMsAsync({ keyringLastWrittenMs: 123456789 }), 123456789);
-  assert.equal(await detectAgyKeyringLastWrittenMsAsync({}), null);
+  // 2. Sync & async keyring helpers use 30s default timeout, honor overrides, and obey test-root guard
+  assert.equal(DEFAULT_AGY_KEYRING_TIMEOUT_MS, 30000);
+  assert.equal(detectAgyKeyringLastWrittenMs({ keyringLastWrittenMs: 123456789, timeoutMs: 15000 }), 123456789);
+  assert.equal(detectAgyKeyringLastWrittenMs({ timeoutMs: 15000 }), null);
+  assert.equal(await detectAgyKeyringLastWrittenMsAsync({ keyringLastWrittenMs: 123456789, timeoutMs: 15000 }), 123456789);
+  assert.equal(await detectAgyKeyringLastWrittenMsAsync({ timeoutMs: 15000 }), null);
 
   // 3. agy-guard skips jobs/ directory scan in advisory mode for general projects
   const f = fixture(t);
@@ -3813,4 +3825,475 @@ test('24h end-of-window drain unlocks Codex to 100%, stages AGY & Claude pools (
   });
   assert.equal(routeNullCodexDelta.preferred_engine, 'agy');
   assert.equal(routeNullCodexDelta.reason, 'agy_end_of_window_drain');
+});
+
+test('codex_sprint state machine handles fast/slowdown tiers, 4-way auto-disable, concurrency gates, locked agy override, and Mode.ps1 CLI', async t => {
+  const f = fixture(t);
+  const now = anchorNowMs();
+  const baseResetIso = relIso(now, 48 * HOUR_MS);
+  const expiresIso = relIso(now, 24 * HOUR_MS);
+  const makePacing = (usedPct, overrides = {}) => ({
+    available: true,
+    window_active: true,
+    used_percent: usedPct,
+    remaining_percent: Math.round((100 - usedPct) * 100) / 100,
+    resets_at: baseResetIso,
+    hours_until_reset: 48,
+    hard_limited: false,
+    exhausted: usedPct >= 100,
+    band: usedPct >= 97 ? 'codex_protected' : (usedPct >= 92 ? 'agy_priority' : 'balanced'),
+    has_extra_credits: true,
+    credits: { has_credits: true, unlimited: false, balance: '500.0' },
+    ...overrides
+  });
+
+  const activeSprintCfg = {
+    enabled: true,
+    model: null,
+    reasoning_effort: 'max',
+    speed_tier: 'fast',
+    slowdown_remaining_percent: 20,
+    usage_drop_reset_percent: 10,
+    allow_review_only_model: true,
+    override_locked_agy: false,
+    ttl_hours: 24,
+    enabled_at: relIso(now, -HOUR_MS),
+    expires_at: expiresIso,
+    baseline_resets_at: baseResetIso,
+    opened_used_percent: 15,
+    peak_used_percent: 45
+  };
+
+  // 1) 0%..79% => fast active, no slowdown
+  const sFast = evaluateCodexSprintState({ codexSprint: activeSprintCfg, codexPacing: makePacing(79), nowMs: now });
+  assert.equal(sFast.active, true);
+  assert.equal(sFast.slowdown_active, false);
+  assert.equal(sFast.effective_service_tier, 'fast');
+  assert.equal(sFast.next_peak_used_percent, 79);
+  assert.equal(sFast.needs_snapshot_update, true);
+
+  // 2) 80%..99% (remaining <= 20%) => slowdown to default speed while keeping sprint active & max effort
+  const sSlow80 = evaluateCodexSprintState({ codexSprint: activeSprintCfg, codexPacing: makePacing(80), nowMs: now });
+  assert.equal(sSlow80.active, true);
+  assert.equal(sSlow80.slowdown_active, true);
+  assert.equal(sSlow80.effective_service_tier, 'default');
+  assert.equal(sSlow80.reasoning_effort, 'max');
+
+  const sSlow98 = evaluateCodexSprintState({ codexSprint: activeSprintCfg, codexPacing: makePacing(98), nowMs: now });
+  assert.equal(sSlow98.active, true);
+  assert.equal(sSlow98.slowdown_active, true);
+  assert.equal(sSlow98.effective_service_tier, 'default');
+
+  // 3) Concurrency gate bypasses 85%/92%/97% throttles during active sprint, still hard-blocks at 100%
+  const polWithSprint = {
+    ...defaultPolicy(),
+    codex_sprint: activeSprintCfg
+  };
+  const sprintProjPolicy = resolveProjectPolicy(polWithSprint, { project: f.project });
+  const gateAt98 = evaluateCodexConcurrencyGate({
+    args: { prompt: '正常继续冲刺任务' },
+    projectPolicy: sprintProjPolicy,
+    codexPacing: makePacing(98),
+    agyPacing: { exhausted: false },
+    totalActiveCodexTasks: 10,
+    nowMs: now
+  });
+  assert.equal(gateAt98.blocked, false);
+
+  const gateAt100 = evaluateCodexConcurrencyGate({
+    args: { prompt: '禁止偷烧 credits' },
+    projectPolicy: sprintProjPolicy,
+    codexPacing: makePacing(100),
+    agyPacing: { exhausted: false },
+    totalActiveCodexTasks: 0,
+    nowMs: now
+  });
+  assert.equal(gateAt100.blocked, true);
+  assert.equal(gateAt100.kind, 'codex_exhausted_handover');
+
+  // 4) Reconcile 4-way auto-disable persistence
+  const persistDisableCase = (label, sprintPatch, pacing, checkNow, expectedReason) => {
+    const p = {
+      ...defaultPolicy(),
+      codex_sprint: { ...activeSprintCfg, ...sprintPatch }
+    };
+    saveRoutingPolicy(f.policyPath, p, { nowMs: now });
+    const loaded = loadRoutingPolicy(f.policyPath, { forceReload: true, nowMs: checkNow });
+    const res = reconcileCodexSprintState({ policyPath: f.policyPath, policy: loaded, codexPacing: pacing, nowMs: checkNow });
+    assert.equal(res.active, false, `${label}: active should be false`);
+    assert.equal(res.enabled, false, `${label}: enabled should persist false`);
+    assert.equal(res.auto_disabled_reason, expectedReason, `${label}: expected ${expectedReason}`);
+    const reread = loadRoutingPolicy(f.policyPath, { forceReload: true, nowMs: checkNow });
+    assert.equal(reread.codex_sprint.enabled, false, `${label}: disk enabled must be false`);
+    assert.equal(reread.codex_sprint.auto_disabled_reason, expectedReason, `${label}: disk reason`);
+  };
+
+  persistDisableCase('100% quota_exhausted', {}, makePacing(100), now, 'quota_exhausted');
+  persistDisableCase('TTL expired', {}, makePacing(50), now + 25 * HOUR_MS, 'ttl_expired');
+  persistDisableCase('cycle_reset past baseline_resets_at', { expires_at: relIso(now, 72 * HOUR_MS), ttl_hours: 72 }, makePacing(30), now + 49 * HOUR_MS, 'cycle_reset');
+  persistDisableCase('cycle_reset shifted future resets_at', {}, makePacing(10, { resets_at: relIso(now, 168 * HOUR_MS) }), now, 'cycle_reset');
+  persistDisableCase('usage_drop_reset external reset to 0%', { peak_used_percent: 45 }, makePacing(0), now, 'usage_drop_reset');
+  persistDisableCase('usage_drop_reset drop >= 10%', { peak_used_percent: 45 }, makePacing(5), now, 'usage_drop_reset');
+
+  // Monotonic peak update persists without disabling
+  saveRoutingPolicy(f.policyPath, polWithSprint, { nowMs: now });
+  const peakTarget = loadRoutingPolicy(f.policyPath, { forceReload: true, nowMs: now });
+  const peakRes = reconcileCodexSprintState({ policyPath: f.policyPath, policy: peakTarget, codexPacing: makePacing(68), nowMs: now });
+  assert.equal(peakRes.active, true);
+  assert.equal(peakRes.persisted_update, true);
+  assert.equal(loadRoutingPolicy(f.policyPath, { forceReload: true, nowMs: now }).codex_sprint.peak_used_percent, 68);
+
+  // 5) override_locked_agy: false preserves project agy lock, true temporarily routes to codex
+  const lockedAgyPolicy = {
+    ...defaultPolicy(),
+    projects: { [f.project]: { mode: 'agy' } },
+    codex_sprint: { ...activeSprintCfg, override_locked_agy: false }
+  };
+  const routeKeepAgy = decideRoute({
+    policy: lockedAgyPolicy,
+    projectPolicy: resolveProjectPolicy(lockedAgyPolicy, { project: f.project }),
+    projectScope: { project: f.project },
+    codexPacing: makePacing(50),
+    nowMs: now
+  });
+  assert.equal(routeKeepAgy.preferred_engine, 'agy');
+  assert.equal(routeKeepAgy.codex_sprint.active, true);
+
+  const lockedOverridePolicy = {
+    ...lockedAgyPolicy,
+    codex_sprint: { ...activeSprintCfg, override_locked_agy: true }
+  };
+  const routeOverrideAgy = decideRoute({
+    policy: lockedOverridePolicy,
+    projectPolicy: resolveProjectPolicy(lockedOverridePolicy, { project: f.project }),
+    projectScope: { project: f.project },
+    codexPacing: makePacing(50),
+    nowMs: now
+  });
+  assert.equal(routeOverrideAgy.preferred_engine, 'codex');
+  assert.equal(routeOverrideAgy.reason, 'codex_sprint_active');
+  assert.match(routeOverrideAgy.summary_line, /冲刺=ON\(max\/Fast/);
+
+  // Slowdown route summary check
+  const routeSlow = decideRoute({
+    policy: polWithSprint,
+    projectPolicy: resolveProjectPolicy(polWithSprint, { project: f.project }),
+    projectScope: { project: f.project },
+    codexPacing: makePacing(85),
+    nowMs: now
+  });
+  assert.equal(routeSlow.preferred_engine, 'codex');
+  assert.equal(routeSlow.codex_sprint.slowdown_active, true);
+  assert.equal(routeSlow.codex_sprint.effective_service_tier, 'default');
+  assert.match(routeSlow.summary_line, /Normal\(剩≤20%\)/);
+
+  // 6) Mode.ps1 codex-sprint CLI --on / --off / status / params
+  const quotaCachePath = path.join(path.dirname(f.policyPath), 'quota-cache.json');
+  writeQuotaCache(quotaCachePath, {
+    codex_pacing: makePacing(22),
+    agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+    fetched_at: new Date(now).toISOString()
+  });
+  saveRoutingPolicy(f.policyPath, defaultPolicy(), { nowMs: now });
+
+  const cliOn = JSON.parse(await runModeCli(['codex-sprint', '--on', '--hours', '12', '--include-agy', '--policy', f.policyPath]));
+  assert.equal(cliOn.state, 'enabled');
+  assert.equal(cliOn.codex_sprint.enabled, true);
+  assert.equal(cliOn.codex_sprint.ttl_hours, 12);
+  assert.equal(cliOn.codex_sprint.override_locked_agy, true);
+  assert.equal(cliOn.codex_sprint.opened_used_percent, 22);
+  assert.equal(cliOn.status.effective_service_tier, 'fast');
+
+  const cliOff = JSON.parse(await runModeCli(['codex-sprint', '--off', '--policy', f.policyPath]));
+  assert.equal(cliOff.state, 'disabled');
+  assert.equal(cliOff.codex_sprint.enabled, false);
+  assert.equal(cliOff.codex_sprint.auto_disabled_reason, 'manual_off');
+
+  // Exhausted quota must reject --on
+  writeQuotaCache(quotaCachePath, {
+    codex_pacing: makePacing(100),
+    agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+    fetched_at: new Date(now).toISOString()
+  });
+  await assert.rejects(() => runModeCli(['codex-sprint', '--on', '--policy', f.policyPath]), /\[CODEX_SPRINT_REJECTED\]/);
+
+  // 7) [P0] Locked agy + --include-agy reaching 100% exhaustion MUST trigger hard block in both evaluateCodexConcurrencyGate and bindOrigin
+  const agyInclude100Pre = resolveProjectPolicy({
+    ...defaultPolicy(),
+    projects: { [f.project]: { mode: 'agy' } },
+    codex_sprint: { ...activeSprintCfg, override_locked_agy: true }
+  }, { project: f.project });
+  const gateInclude100Pre = evaluateCodexConcurrencyGate({
+    args: { prompt: '禁绕过100%硬熔断' },
+    projectPolicy: agyInclude100Pre,
+    codexPacing: makePacing(100),
+    agyPacing: { exhausted: false },
+    totalActiveCodexTasks: 0,
+    nowMs: now
+  });
+  assert.equal(gateInclude100Pre.blocked, true);
+  assert.equal(gateInclude100Pre.kind, 'codex_exhausted_handover');
+
+  const sprintIncludeLockedPolicy = {
+    ...defaultPolicy(),
+    projects: { [f.project]: { mode: 'agy' } },
+    codex_sprint: { ...activeSprintCfg, override_locked_agy: true }
+  };
+  saveRoutingPolicy(f.policyPath, sprintIncludeLockedPolicy, { nowMs: now });
+  writeQuotaCache(quotaCachePath, {
+    codex_pacing: makePacing(100),
+    agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+    fetched_at: new Date(now).toISOString()
+  });
+  const bindInclude100 = bindOrigin({
+    toolCall: { name: 'codex_run', args: { prompt: '触发100%熔断拦截' } },
+    conversationId: '33333333-3333-3333-3333-333333333333',
+    workspacePaths: [f.project]
+  }, [{ project: f.project, data: f.data }], { nowMs: now });
+  assert.equal(bindInclude100.decision, 'deny');
+  assert.match(bindInclude100.reason, /CODEX_EXHAUSTED_HANDOVER/);
+
+  // Re-calling bindOrigin or evaluateCodexConcurrencyGate right after quota_exhausted persistence (still 100% exhausted) still hard-blocks, then stops blocking once cycle resets
+  const bindInclude100Second = bindOrigin({
+    toolCall: { name: 'codex_run', args: { prompt: '第二次仍然拦截' } },
+    conversationId: '33333333-3333-3333-3333-333333333333',
+    workspacePaths: [f.project]
+  }, [{ project: f.project, data: f.data }], { nowMs: now });
+  assert.equal(bindInclude100Second.decision, 'deny');
+  writeQuotaCache(quotaCachePath, {
+    codex_pacing: makePacing(10),
+    agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+    fetched_at: new Date(now).toISOString()
+  });
+  const bindAfterReset = bindOrigin({
+    toolCall: { name: 'codex_run', args: { prompt: '重置后恢复locked agy显式调用' } },
+    conversationId: '33333333-3333-3333-3333-333333333333',
+    workspacePaths: [f.project]
+  }, [{ project: f.project, data: f.data }], { nowMs: now });
+  assert.equal(bindAfterReset.decision, 'allow');
+
+  // 8) [P1] --hours on an expired sprint must NOT revive it; read-only status on expired sprint returns state: 'auto_updated'
+  writeQuotaCache(quotaCachePath, {
+    codex_pacing: makePacing(22),
+    agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+    fetched_at: new Date(now).toISOString()
+  });
+  const expiredSprintPolicy = {
+    ...defaultPolicy(),
+    codex_sprint: {
+      ...activeSprintCfg,
+      enabled: true,
+      enabled_at: relIso(now, -30 * HOUR_MS),
+      expires_at: relIso(now, -2 * HOUR_MS)
+    }
+  };
+  saveRoutingPolicy(f.policyPath, expiredSprintPolicy, { nowMs: now });
+  const cliHoursOnExpired = JSON.parse(await runModeCli(['codex-sprint', '--hours', '12', '--policy', f.policyPath]));
+  assert.equal(cliHoursOnExpired.state, 'auto_updated');
+  assert.equal(cliHoursOnExpired.codex_sprint.enabled, false);
+  assert.equal(cliHoursOnExpired.codex_sprint.auto_disabled_reason, 'ttl_expired');
+  assert.equal(cliHoursOnExpired.codex_sprint.ttl_hours, 12);
+
+  saveRoutingPolicy(f.policyPath, expiredSprintPolicy, { nowMs: now });
+  const cliReadExpired = JSON.parse(await runModeCli(['codex-sprint', '--policy', f.policyPath]));
+  assert.equal(cliReadExpired.state, 'auto_updated');
+  assert.equal(cliReadExpired.codex_sprint.enabled, false);
+  assert.equal(cliReadExpired.codex_sprint.auto_disabled_reason, 'ttl_expired');
+
+  // 9) [P1] params set codex_sprint.enabled=true resets stale anchors, enforces 100% guard, and reconcile backfills missing TTL
+  saveRoutingPolicy(f.policyPath, {
+    ...defaultPolicy(),
+    codex_sprint: {
+      ...activeSprintCfg,
+      enabled: false,
+      expires_at: relIso(now, -5 * HOUR_MS),
+      peak_used_percent: 88,
+      opened_used_percent: 50,
+      auto_disabled_at: relIso(now, -5 * HOUR_MS),
+      auto_disabled_reason: 'ttl_expired'
+    }
+  }, { nowMs: now });
+  const paramsOn = JSON.parse(await runModeCli(['params', 'set', '--key', 'codex_sprint.enabled', '--value', 'true', '--policy', f.policyPath]));
+  assert.equal(paramsOn.value, true);
+  const loadedAfterParamsOn = loadRoutingPolicy(f.policyPath, { forceReload: true, nowMs: now });
+  assert.ok(loadedAfterParamsOn.codex_sprint.expires_at && Date.parse(loadedAfterParamsOn.codex_sprint.expires_at) > now);
+  assert.equal(loadedAfterParamsOn.codex_sprint.peak_used_percent, 22);
+  assert.equal(loadedAfterParamsOn.codex_sprint.auto_disabled_reason, null);
+
+  saveRoutingPolicy(f.policyPath, defaultPolicy(), { nowMs: now });
+  writeQuotaCache(quotaCachePath, {
+    codex_pacing: makePacing(100),
+    agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+    fetched_at: new Date(now).toISOString()
+  });
+  await assert.rejects(() => runModeCli(['params', 'set', '--key', 'codex_sprint.enabled', '--value', 'true', '--policy', f.policyPath]), /\[CODEX_SPRINT_REJECTED\]/);
+
+  saveRoutingPolicy(f.policyPath, {
+    ...defaultPolicy(),
+    codex_sprint: { ...activeSprintCfg, enabled: true, enabled_at: null, expires_at: null }
+  }, { nowMs: now });
+  const loadedNoTtl = loadRoutingPolicy(f.policyPath, { forceReload: true, nowMs: now });
+  const backfilledTtl = reconcileCodexSprintState({ policyPath: f.policyPath, policy: loadedNoTtl, codexPacing: makePacing(50), nowMs: now });
+  assert.equal(backfilledTtl.active, true);
+  assert.equal(backfilledTtl.persisted_update, true);
+  assert.ok(backfilledTtl.expires_at && Date.parse(backfilledTtl.expires_at) > now);
+
+  // 10) [P2] Transient unavailable quota preserves slowdown state; earlier resets_at triggers cycle_reset; explicit default speed avoids false slowdown copy
+  const transientSlow = evaluateCodexSprintState({
+    codexSprint: { ...activeSprintCfg, peak_used_percent: 85 },
+    codexPacing: { available: false },
+    nowMs: now
+  });
+  assert.equal(transientSlow.active, true);
+  assert.equal(transientSlow.slowdown_active, true);
+  assert.equal(transientSlow.effective_service_tier, 'default');
+
+  const earlyReset = evaluateCodexSprintState({
+    codexSprint: activeSprintCfg,
+    codexPacing: makePacing(50, { resets_at: relIso(now, 40 * HOUR_MS) }),
+    nowMs: now
+  });
+  assert.equal(earlyReset.active, false);
+  assert.equal(earlyReset.should_disable, true);
+  assert.equal(earlyReset.disable_reason, 'cycle_reset');
+
+  const explicitDefaultPol = {
+    ...defaultPolicy(),
+    codex_sprint: { ...activeSprintCfg, speed_tier: 'default' }
+  };
+  const routeExplicitDefault = decideRoute({
+    policy: explicitDefaultPol,
+    projectPolicy: resolveProjectPolicy(explicitDefaultPol, { project: f.project }),
+    projectScope: { project: f.project },
+    codexPacing: makePacing(50),
+    nowMs: now
+  });
+  assert.equal(routeExplicitDefault.codex_sprint.slowdown_active, false);
+  assert.equal(routeExplicitDefault.codex_sprint.effective_service_tier, 'default');
+  assert.doesNotMatch(routeExplicitDefault.summary_line, /剩≤|降速/);
+  assert.match(routeExplicitDefault.summary_line, /Normal常速/);
+  saveRoutingPolicy(f.policyPath, explicitDefaultPol, { nowMs: now });
+  writeQuotaCache(quotaCachePath, {
+    codex_pacing: makePacing(50),
+    agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+    fetched_at: new Date(now).toISOString()
+  });
+  const ctxHookRes = contextHook({
+    workspacePaths: [f.project],
+    conversationId: '44444444-4444-4444-4444-444444444444'
+  }, [{ project: f.project, data: f.data }], { nowMs: now });
+  const ctxText = ctxHookRes.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.match(ctxText, /Normal常速/);
+  assert.doesNotMatch(ctxText, /已自动降速/);
+
+  // 11) [P2] Simultaneous TTL expiry + 100% quota exhaustion must report quota_exhausted and hard-block mode:agy + override_locked_agy
+  const ttlPlus100Cfg = {
+    ...activeSprintCfg,
+    override_locked_agy: true,
+    enabled_at: relIso(now, -30 * HOUR_MS),
+    expires_at: relIso(now, -2 * HOUR_MS)
+  };
+  const ttlPlus100Eval = evaluateCodexSprintState({
+    codexSprint: ttlPlus100Cfg,
+    codexPacing: makePacing(100),
+    nowMs: now
+  });
+  assert.equal(ttlPlus100Eval.should_disable, true);
+  assert.equal(ttlPlus100Eval.disable_reason, 'quota_exhausted');
+
+  const ttlPlus100Proj = resolveProjectPolicy({
+    ...defaultPolicy(),
+    projects: { [f.project]: { mode: 'agy' } },
+    codex_sprint: ttlPlus100Cfg
+  }, { project: f.project });
+  const gateTtlPlus100 = evaluateCodexConcurrencyGate({
+    args: { prompt: '同时过期与耗尽也必须硬熔断' },
+    projectPolicy: ttlPlus100Proj,
+    codexPacing: makePacing(100),
+    agyPacing: { exhausted: false },
+    totalActiveCodexTasks: 0,
+    nowMs: now
+  });
+  assert.equal(gateTtlPlus100.blocked, true);
+  assert.equal(gateTtlPlus100.kind, 'codex_exhausted_handover');
+
+  saveRoutingPolicy(f.policyPath, {
+    ...defaultPolicy(),
+    projects: { [f.project]: { mode: 'agy' } },
+    codex_sprint: ttlPlus100Cfg
+  }, { nowMs: now });
+  writeQuotaCache(quotaCachePath, {
+    codex_pacing: makePacing(100),
+    agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+    fetched_at: new Date(now).toISOString()
+  });
+  const bindTtlPlus100 = bindOrigin({
+    toolCall: { name: 'codex_run', args: { prompt: 'TTL过期且100%耗尽下禁止放行' } },
+    conversationId: '55555555-5555-5555-5555-555555555555',
+    workspacePaths: [f.project]
+  }, [{ project: f.project, data: f.data }], { nowMs: now });
+  assert.equal(bindTtlPlus100.decision, 'deny');
+  assert.match(bindTtlPlus100.reason, /CODEX_EXHAUSTED_HANDOVER/);
+
+  // 12) [P2] params set codex_sprint.enabled=true on stale un-reconciled expired enabled=true refreshes TTL/anchors and rejects at 100%
+  saveRoutingPolicy(f.policyPath, {
+    ...defaultPolicy(),
+    codex_sprint: {
+      ...activeSprintCfg,
+      enabled: true,
+      enabled_at: relIso(now, -30 * HOUR_MS),
+      expires_at: relIso(now, -2 * HOUR_MS),
+      peak_used_percent: 88,
+      opened_used_percent: 50
+    }
+  }, { nowMs: now });
+  writeQuotaCache(quotaCachePath, {
+    codex_pacing: makePacing(22),
+    agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+    fetched_at: new Date(now).toISOString()
+  });
+  const paramsRefreshRes = JSON.parse(await runModeCli(['params', 'set', '--key', 'codex_sprint.enabled', '--value', 'true', '--policy', f.policyPath]));
+  assert.equal(paramsRefreshRes.value, true);
+  const refreshedPolicy = loadRoutingPolicy(f.policyPath, { forceReload: true, nowMs: now });
+  assert.ok(refreshedPolicy.codex_sprint.expires_at && Date.parse(refreshedPolicy.codex_sprint.expires_at) > now);
+  assert.equal(refreshedPolicy.codex_sprint.peak_used_percent, 22);
+
+  saveRoutingPolicy(f.policyPath, {
+    ...defaultPolicy(),
+    codex_sprint: {
+      ...activeSprintCfg,
+      enabled: true,
+      enabled_at: relIso(now, -30 * HOUR_MS),
+      expires_at: relIso(now, -2 * HOUR_MS)
+    }
+  }, { nowMs: now });
+  writeQuotaCache(quotaCachePath, {
+    codex_pacing: makePacing(100),
+    agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+    fetched_at: new Date(now).toISOString()
+  });
+  await assert.rejects(() => runModeCli(['params', 'set', '--key', 'codex_sprint.enabled', '--value', 'true', '--policy', f.policyPath]), /\[CODEX_SPRINT_REJECTED\]/);
+
+  // 13) [P2] params set codex_sprint.enabled=true while already active preserves snapshot updates (peak_used_percent & backfilled TTL)
+  saveRoutingPolicy(f.policyPath, {
+    ...defaultPolicy(),
+    codex_sprint: {
+      ...activeSprintCfg,
+      enabled: true,
+      enabled_at: null,
+      expires_at: null,
+      peak_used_percent: 25,
+      opened_used_percent: 25
+    }
+  }, { nowMs: now });
+  writeQuotaCache(quotaCachePath, {
+    codex_pacing: makePacing(65),
+    agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+    fetched_at: new Date(now).toISOString()
+  });
+  const paramsKeepSnapshotRes = JSON.parse(await runModeCli(['params', 'set', '--key', 'codex_sprint.enabled', '--value', 'true', '--policy', f.policyPath]));
+  assert.equal(paramsKeepSnapshotRes.value, true);
+  const keptPolicy = loadRoutingPolicy(f.policyPath, { forceReload: true, nowMs: now });
+  assert.equal(keptPolicy.codex_sprint.peak_used_percent, 65);
+  assert.ok(keptPolicy.codex_sprint.expires_at && Date.parse(keptPolicy.codex_sprint.expires_at) > now);
 });

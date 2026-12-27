@@ -20,10 +20,16 @@ function resolveStageContext(job, requestPath) {
   const stageModel = (reviewing && job.review_route?.model) ? job.review_route.model : (job.settings?.model || null);
   const reviewOnlyModels = Array.isArray(job.settings?.review_only_models) ? job.settings.review_only_models : [];
   const reviewModelOnly = Boolean(stageModel && reviewOnlyModels.includes(stageModel));
-  if (reviewModelOnly && !reviewing) {
+  const sprintBypass = !reviewing
+    && job.settings?.sprint_allow_review_only_execution === true
+    && job.codex_sprint?.active === true;
+  if (reviewModelOnly && !reviewing && !sprintBypass) {
     throw new Error('Review-only model cannot enter execution');
   }
-  const stageSandbox = reviewModelOnly ? 'read-only' : job.sandbox;
+  const stageSandbox = (reviewing || (reviewModelOnly && !sprintBypass)) ? 'read-only' : job.sandbox;
+  const serviceTier = (job.codex_sprint?.active === true && job.settings?.service_tier === 'fast')
+    ? 'fast'
+    : 'default';
   const attempt = job.attempt ? Number(job.attempt) : 1;
   const resultName = reviewing ? `review-attempt-${attempt}.result.txt` : `attempt-${attempt}.result.txt`;
   const resultPath = path.join(path.dirname(requestPath), resultName);
@@ -34,11 +40,12 @@ function resolveStageContext(job, requestPath) {
     || (!reviewing && job.plan_review?.status === 'approved')
     || (attempt > 1 && job.thread_id)
   );
-  return { reviewing, stageModel, reviewModelOnly, stageSandbox, attempt, resultName, resultPath, effort, resumeThread };
+  return { reviewing, stageModel, reviewModelOnly, sprintBypass, stageSandbox, serviceTier, attempt, resultName, resultPath, effort, resumeThread };
 }
 
 function buildCodexExecArgs(job, requestPath) {
   const ctx = resolveStageContext(job, requestPath);
+  const fastModeFlag = ctx.serviceTier === 'fast' ? 'true' : 'false';
   const cliArgs = [
     '--no-daemon', 'exec', '-C', job.cwd, '--json', '--color', 'never',
     '--sandbox', ctx.stageSandbox, '-o', ctx.resultPath,
@@ -48,8 +55,8 @@ function buildCodexExecArgs(job, requestPath) {
     '-c', 'features.apps=false',
     '-c', 'features.prefer_mxc=true',
     '-c', 'features.multi_agent=true',
-    '-c', 'service_tier="default"',
-    '-c', 'features.fast_mode=false',
+    '-c', `service_tier=${JSON.stringify(ctx.serviceTier)}`,
+    '-c', `features.fast_mode=${fastModeFlag}`,
     '-c', 'features.unified_exec=false'
   ];
   if (ctx.stageModel) cliArgs.push('-m', ctx.stageModel);
@@ -72,13 +79,13 @@ function buildAppServerTurnConfig(job, requestPath) {
       ? { type: 'workspaceWrite', writableRoots: [job.settings.data], networkAccess: false }
       : { type: 'readOnly', networkAccess: false };
   const threadConfig = {
-    service_tier: 'default',
+    service_tier: ctx.serviceTier,
     web_search: 'live',
     features: {
       apps: false,
       prefer_mxc: true,
       multi_agent: true,
-      fast_mode: false,
+      fast_mode: ctx.serviceTier === 'fast',
       unified_exec: false
     },
     ...(ctx.stageSandbox === 'workspace-write'
@@ -92,6 +99,7 @@ function buildAppServerTurnConfig(job, requestPath) {
       sandbox: ctx.stageSandbox,
       approvalPolicy: 'on-request',
       approvalsReviewer: 'auto_review',
+      serviceTier: ctx.serviceTier,
       ...(ctx.stageModel ? { model: ctx.stageModel } : {}),
       config: threadConfig
     },
@@ -100,6 +108,7 @@ function buildAppServerTurnConfig(job, requestPath) {
       sandboxPolicy,
       approvalPolicy: 'on-request',
       approvalsReviewer: 'auto_review',
+      serviceTier: ctx.serviceTier,
       ...(ctx.stageModel ? { model: ctx.stageModel } : {}),
       effort: ctx.effort
     }

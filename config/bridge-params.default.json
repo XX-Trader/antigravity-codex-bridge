@@ -133,6 +133,24 @@
     "rate_limit_escalation_threshold": 3,
     "forbidden_block_threshold": 2
   },
+  "codex_sprint": {
+    "enabled": false,
+    "model": null,
+    "reasoning_effort": "max",
+    "speed_tier": "fast",
+    "slowdown_remaining_percent": 20,
+    "usage_drop_reset_percent": 10,
+    "allow_review_only_model": true,
+    "override_locked_agy": false,
+    "ttl_hours": 24,
+    "enabled_at": null,
+    "expires_at": null,
+    "baseline_resets_at": null,
+    "opened_used_percent": null,
+    "peak_used_percent": null,
+    "auto_disabled_at": null,
+    "auto_disabled_reason": null
+  },
   "agy_model_pools": {},
   "thinking_models": {
     "general": null,

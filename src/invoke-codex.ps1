@@ -71,15 +71,18 @@ $job = Get-Content -LiteralPath $RequestPath -Raw -Encoding UTF8 | ConvertFrom-J
 $reviewing = $job.stage -eq 'review'
 $stageModel = if ($reviewing -and $job.review_route.model) { $job.review_route.model } else { $job.settings.model }
 $reviewModelOnly = $stageModel -and @($job.settings.review_only_models) -contains $stageModel
-if ($reviewModelOnly -and -not $reviewing) { throw 'Review-only model cannot enter execution' }
-$stageSandbox = if ($reviewModelOnly) { 'read-only' } else { $job.sandbox }
+$sprintBypass = (-not $reviewing) -and ($job.settings.sprint_allow_review_only_execution -eq $true) -and ($job.codex_sprint.active -eq $true)
+if ($reviewModelOnly -and -not $reviewing -and -not $sprintBypass) { throw 'Review-only model cannot enter execution' }
+$stageSandbox = if ($reviewing -or ($reviewModelOnly -and -not $sprintBypass)) { 'read-only' } else { $job.sandbox }
+$serviceTier = if (($job.codex_sprint.active -eq $true) -and ($job.settings.service_tier -eq 'fast')) { 'fast' } else { 'default' }
+$fastModeFlag = if ($serviceTier -eq 'fast') { 'true' } else { 'false' }
 $attempt = if ($job.attempt) { [int]$job.attempt } else { 1 }
 $resultName = if ($reviewing) { "review-attempt-$attempt.result.txt" } else { "attempt-$attempt.result.txt" }
 $result = Join-Path (Split-Path -Parent $RequestPath) $resultName
 $commandShell = Join-Path $PSHOME 'pwsh.exe'
 $cliArgs = @('--no-daemon', 'exec', '-C', $job.cwd, '--json', '--color', 'never', '--sandbox', $stageSandbox, '-o', $result,
     '-c', 'approval_policy="on-request"', '-c', 'approvals_reviewer="auto_review"', '-c', 'web_search="live"', '-c', 'features.apps=false', '-c', 'features.prefer_mxc=true', '-c', 'features.multi_agent=true')
-$cliArgs += @('-c', 'service_tier="default"', '-c', 'features.fast_mode=false')
+$cliArgs += @('-c', ('service_tier=' + (ConvertTo-Json -InputObject $serviceTier -Compress)), '-c', ('features.fast_mode=' + $fastModeFlag))
 # Kept for older CLIs. Modern CLIs may ignore this opt-out; never assume a
 # synchronous shell_command exists merely because the argument was accepted.
 $cliArgs += @('-c', 'features.unified_exec=false')

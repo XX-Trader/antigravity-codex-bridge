@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { modelPolicy, executionRoute, validateJobModels } = require('../src/model-policy.cjs');
+const { modelPolicy, executionRoute, assertEffortSupported, clampEffortForModels, resolveSprintModel, validateJobModels } = require('../src/model-policy.cjs');
 const aliases = { reviewer: 'review-model', worker: 'work-model' };
 const env = { CODEX_EXECUTOR_REVIEW_ONLY_MODELS: '["reviewer","review-model"]', CODEX_EXECUTOR_EXECUTION_MODELS: '{"simple":"worker","standard":"worker","complex":"worker","expert":"reviewer"}' };
 function settings(extra = {}) { return { ...modelPolicy(env, aliases), model_aliases: aliases, model: 'work-model', review_models: { general: 'review-model' }, ...extra }; }
@@ -97,6 +97,167 @@ test('codex_run skip_review fast path is strictly restricted to simple low-risk 
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
     const cur = broker.status(admitted.job_id);
+    if (['completed', 'failed', 'cancelled', 'timed_out', 'needs_input'].includes(cur.status)) break;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
+});
+
+test('codex_sprint model resolution, effort support validation, and review-only sprint override boundaries', t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const os = require('node:os');
+  const base = process.env.CODEX_EXECUTOR_TEST_ROOT || os.tmpdir();
+  fs.mkdirSync(base, { recursive: true });
+  const root = fs.mkdtempSync(path.join(base, 'mp-sprint-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+
+  const cacheFile = path.join(root, 'models_cache.json');
+  fs.writeFileSync(cacheFile, JSON.stringify({
+    models: [
+      { slug: 'review-model', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }, { effort: 'max' }] },
+      { slug: 'work-model', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }] }
+    ]
+  }), 'utf8');
+
+  const pol = settings({ models_cache_file: cacheFile, review_models: { general: 'review-model', quant: 'review-model' } });
+  assert.equal(resolveSprintModel(pol, {}), 'review-model');
+  assert.equal(resolveSprintModel(pol, { model: 'worker' }), 'work-model');
+  assert.equal(resolveSprintModel({ execution_models: { simple: 'work-model', standard: 'work-model', complex: 'work-model' } }, {}), 'work-model');
+
+  assert.doesNotThrow(() => assertEffortSupported(pol, 'review-model', 'max'));
+  assert.throws(() => assertEffortSupported(pol, 'work-model', 'max'), /unsupported by model work-model/);
+
+  // Active sprint + explicit sprint override allows review-only model in execute stage
+  const validSprintJob = {
+    stage: 'execute',
+    review_only: false,
+    codex_sprint: { active: true },
+    execution_route: { tier: 'standard', model: 'review-model', sprint_override: true },
+    settings: { ...pol, model: 'review-model', sprint_allow_review_only_execution: true }
+  };
+  assert.doesNotThrow(() => validateJobModels(validSprintJob, pol));
+
+  // Forged override without active codex_sprint metadata MUST throw
+  assert.throws(
+    () => validateJobModels({ ...validSprintJob, codex_sprint: { active: false } }, pol),
+    /requires active codex_sprint metadata/
+  );
+  assert.throws(
+    () => validateJobModels({
+      stage: 'execute',
+      review_only: false,
+      settings: { ...pol, model: 'review-model' },
+      execution_route: { tier: 'standard', model: 'review-model' }
+    }, pol),
+    /review-only/
+  );
+
+  // Sprint continuation on review_only_model succeeds only when allowSprintReviewOnly is true
+  const sprintParent = { review_only: false, settings: { model: 'review-model', sprint_allow_review_only_execution: true } };
+  assert.throws(() => executionRoute({}, pol, sprintParent), /review-only/);
+  assert.equal(executionRoute({}, pol, sprintParent, { allowSprintReviewOnly: true }).model, 'review-model');
+
+  // clampEffortForModels clamps heterogeneous model sets down to the highest mutually supported effort
+  assert.equal(clampEffortForModels(pol, ['work-model', 'review-model'], 'max'), 'high');
+  assert.equal(clampEffortForModels(pol, ['review-model'], 'max'), 'max');
+
+  // Explicit custom sprint model (neither in execution_models nor in review_only_models) succeeds only with active sprint_override
+  fs.writeFileSync(cacheFile, JSON.stringify({
+    models: [
+      { slug: 'review-model', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }, { effort: 'max' }] },
+      { slug: 'work-model', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }] },
+      { slug: 'custom-sprint', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }, { effort: 'max' }] }
+    ]
+  }), 'utf8');
+  const customSprintJob = {
+    stage: 'execute',
+    review_only: false,
+    codex_sprint: { active: true },
+    execution_route: { tier: null, model: 'custom-sprint', sprint_override: true },
+    settings: { ...pol, model: 'custom-sprint' }
+  };
+  assert.doesNotThrow(() => validateJobModels(customSprintJob, pol));
+  assert.throws(
+    () => validateJobModels({ ...customSprintJob, codex_sprint: { active: false } }, pol),
+    /requires active codex_sprint metadata/
+  );
+  // sprint_override alone must NEVER bypass review_only_models without sprint_allow_review_only_execution
+  assert.throws(
+    () => validateJobModels({
+      stage: 'execute',
+      review_only: false,
+      codex_sprint: { active: true },
+      execution_route: { tier: null, model: 'review-model', sprint_override: true },
+      settings: { ...pol, model: 'review-model' }
+    }, pol),
+    /restricted to review-only/
+  );
+
+  // When allow_review_only_model=false and execution_models.expert is in review_only_models, Broker.start fallback skips review_only_models
+  const { Broker } = require('../src/server.cjs');
+  const { defaultPolicy, saveRoutingPolicy, writeQuotaCache } = require('../src/routing-policy.cjs');
+  const projDir = path.join(root, 'proj');
+  const dataDir = path.join(root, 'runtime', 'proj');
+  const policyPath = path.join(root, 'runtime', 'routing-policy.json');
+  const quotaCachePath = path.join(root, 'runtime', 'quota-cache.json');
+  const dummyEntry = path.join(root, 'noop.cmd');
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(dummyEntry, '@echo off\r\nexit /b 0\r\n', 'utf8');
+  const now = Date.now();
+  const basePol = defaultPolicy();
+  saveRoutingPolicy(policyPath, {
+    ...basePol,
+    codex_sprint: {
+      ...basePol.codex_sprint,
+      enabled: true,
+      allow_review_only_model: false,
+      enabled_at: new Date(now).toISOString(),
+      expires_at: new Date(now + 24 * 3600000).toISOString(),
+      baseline_resets_at: new Date(now + 48 * 3600000).toISOString(),
+      opened_used_percent: 25,
+      peak_used_percent: 25
+    }
+  }, { nowMs: now });
+  writeQuotaCache(quotaCachePath, {
+    codex_pacing: {
+      available: true,
+      window_active: true,
+      used_percent: 25,
+      remaining_percent: 75,
+      resets_at: new Date(now + 48 * 3600000).toISOString(),
+      hours_until_reset: 48,
+      hard_limited: false,
+      exhausted: false,
+      band: 'balanced'
+    },
+    agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+    fetched_at: new Date(now).toISOString()
+  });
+  const sprintBroker = new Broker({
+    ...pol,
+    project: projDir,
+    data: dataDir,
+    entry: dummyEntry,
+    pwsh: 'pwsh.exe',
+    reasoning_effort: 'medium',
+    service_tier: 'default',
+    web_search: 'live',
+    allow_sandbox: false,
+    review_category: 'general',
+    routing_config_file: policyPath
+  });
+  const admittedFallback = sprintBroker.start({
+    prompt: '验证 allow_review_only_model=false 回退非审核模型',
+    user_request: '验证回退工作模型',
+    execution_tier: 'standard'
+  });
+  assert.equal(admittedFallback.model, 'work-model');
+  assert.equal(admittedFallback.reasoning_effort, 'high');
+  try { sprintBroker.cancel(admittedFallback.job_id); } catch {}
+  const dl = Date.now() + 8000;
+  while (Date.now() < dl) {
+    const cur = sprintBroker.status(admittedFallback.job_id);
     if (['completed', 'failed', 'cancelled', 'timed_out', 'needs_input'].includes(cur.status)) break;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
   }

@@ -71,7 +71,9 @@ worker 先保存终态再释放事项登记；状态更新与崩溃恢复共用�
 
 可选 `--model-aliases '{"quick":"MODEL_ID","deep":"OTHER_MODEL_ID"}'` 定义本机别名，再用 `--model quick`。不要将账号专有的映射硬编码到公共规则中。
 
-思考强度默认 Medium，支持 low/medium/high。所有审核、执行与续接统一使用普通模式：启动层始终传入 `service_tier="default"` 和 `features.fast_mode=false`，覆盖 Codex 全局 Fast 设置。安装器将旧的 Fast 配置归一为 default；旧 `--service-tier fast` 参数仅兼容解析，不再开启 Fast。
+思考强度默认 Medium，支持 `low/medium/high/xhigh/max/ultra`。平时所有审核、执行与续接统一使用普通模式：启动层默认传入 `service_tier="default"` 和 `features.fast_mode=false`，覆盖 Codex 全局 Fast 设置；安装器将旧的 Fast 配置归一为 `default`，旧 `--service-tier fast` 参数仅兼容解析，不再长期开启 Fast。
+
+如需在周额度重置前集中消化余量，可通过 `Mode.ps1 codex-sprint --on` 临时开启一次性冲刺开关（默认关闭）：冲刺激活期间，新任务自动升配最高模型 + `max` 推理 + `Fast`（旧会话续接保持原模型不破缓存），并解除 85%/92%/97% 软限流；周剩余额度降至 `<= 20%` 时自动降回 `default` 正常速度但保留最高模型与 `max`；命中 100% 耗尽（防静默消耗额外 Credits）、周期重置、用量断崖回落或 TTL（默认 24h）到期任一条件即自动关闭并落盘还原。
 
 ## 手动 MCP 配置
 

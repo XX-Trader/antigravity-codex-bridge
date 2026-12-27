@@ -360,6 +360,11 @@ pwsh -NoProfile -File scripts/Mode.ps1 claude-status
 pwsh -NoProfile -File scripts/Mode.ps1 claude-status --mode auto --disable-hooks true --disable-mcp true --network-cooldown-minutes 10 --network-cooldown-threshold 2
 pwsh -NoProfile -File scripts/Mode.ps1 claude-status --reset-health
 pwsh -NoProfile -File scripts/Mode.ps1 claude-run --cwd 'C:/work/my-project' --exec-mode plan --prompt '只读检查模块边界'
+
+# 11. Codex 重置前一次性全力冲刺开关（默认关闭；自动升配最高模型 + max 推理 + Fast，剩余 <= 20% 自动降回常速，命中重置/100%耗尽/用量回落/24h TTL 自动关闭）
+pwsh -NoProfile -File scripts/Mode.ps1 codex-sprint
+pwsh -NoProfile -File scripts/Mode.ps1 codex-sprint --on [--hours 24] [--include-agy]
+pwsh -NoProfile -File scripts/Mode.ps1 codex-sprint --off
 ```
 
 ---
