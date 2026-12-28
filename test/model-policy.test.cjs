@@ -194,7 +194,7 @@ test('codex_sprint model resolution, effort support validation, and review-only 
   );
 
   // When allow_review_only_model=false and execution_models.expert is in review_only_models, Broker.start fallback skips review_only_models
-  const { Broker } = require('../src/server.cjs');
+  const { Broker, save } = require('../src/server.cjs');
   const { defaultPolicy, saveRoutingPolicy, writeQuotaCache } = require('../src/routing-policy.cjs');
   const projDir = path.join(root, 'proj');
   const dataDir = path.join(root, 'runtime', 'proj');
@@ -252,12 +252,130 @@ test('codex_sprint model resolution, effort support validation, and review-only 
     user_request: '验证回退工作模型',
     execution_tier: 'standard'
   });
+  const admittedSaved = sprintBroker.get(admittedFallback.job_id);
+  assert.deepEqual(
+    {
+      model: admittedSaved.sprint_baseline?.model,
+      reasoning_effort: admittedSaved.sprint_baseline?.reasoning_effort,
+      explicit_model: admittedSaved.sprint_baseline?.explicit_model,
+      explicit_effort: admittedSaved.sprint_baseline?.explicit_effort,
+      is_continuation: admittedSaved.sprint_baseline?.is_continuation
+    },
+    {
+      model: 'work-model',
+      reasoning_effort: 'medium',
+      explicit_model: false,
+      explicit_effort: false,
+      is_continuation: false
+    }
+  );
+  assert.equal(admittedSaved.sprint_baseline?.execution_route?.model, 'work-model');
   assert.equal(admittedFallback.model, 'work-model');
   assert.equal(admittedFallback.reasoning_effort, 'high');
   try { sprintBroker.cancel(admittedFallback.job_id); } catch {}
   const dl = Date.now() + 8000;
   while (Date.now() < dl) {
     const cur = sprintBroker.status(admittedFallback.job_id);
+    if (['completed', 'failed', 'cancelled', 'timed_out', 'needs_input'].includes(cur.status)) break;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
+
+  const baselinePolicy = settings();
+  assert.throws(
+    () => validateJobModels({
+      stage: 'execute',
+      codex_sprint: { active: false },
+      sprint_baseline: { execution_route: { model: 'work-model', tier: 'standard', source: 'task_tier' } },
+      execution_route: { model: 'other-work-model', tier: 'standard', source: 'task_tier' },
+      settings: { ...baselinePolicy, model: 'other-work-model' }
+    }, baselinePolicy),
+    /diverges from saved sprint baseline/
+  );
+  assert.doesNotThrow(() => validateJobModels({
+    stage: 'execute',
+    codex_sprint: { active: false },
+    sprint_baseline: { execution_route: { model: 'review-model', tier: 'standard', source: 'task_tier' } },
+    execution_route: { model: 'work-model', tier: 'standard', source: 'sprint_downgrade_fallback' },
+    settings: { ...baselinePolicy, model: 'work-model' }
+  }, baselinePolicy));
+  assert.throws(
+    () => validateJobModels({
+      stage: 'execute',
+      codex_sprint: { active: false },
+      sprint_baseline: { execution_route: { model: 'review-model', tier: 'standard', source: 'task_tier' } },
+      execution_route: { model: 'review-model', tier: 'standard', source: 'sprint_downgrade_fallback' },
+      settings: { ...baselinePolicy, model: 'review-model' }
+    }, baselinePolicy),
+    /restricted to review-only/
+  );
+  // P1 #4: Non-sprint job or still-valid baseline cannot abuse source='sprint_downgrade_fallback' to bypass baseline
+  assert.throws(
+    () => validateJobModels({
+      stage: 'execute',
+      sprint_baseline: { execution_route: { model: 'work-model', tier: 'simple', source: 'task_tier' } },
+      execution_route: { model: 'other-work-model', tier: 'simple', source: 'sprint_downgrade_fallback' },
+      settings: { ...baselinePolicy, model: 'other-work-model' }
+    }, baselinePolicy),
+    /diverges from saved sprint baseline/
+  );
+  assert.throws(
+    () => validateJobModels({
+      stage: 'execute',
+      codex_sprint: { active: false },
+      sprint_baseline: { execution_route: { model: 'work-model', tier: 'standard', source: 'task_tier' } },
+      execution_route: { model: 'work-model-2', tier: 'standard', source: 'sprint_downgrade_fallback' },
+      settings: { ...baselinePolicy, model: 'work-model-2' }
+    }, baselinePolicy),
+    /diverges from saved sprint baseline/
+  );
+
+  // P1 #5: Continuation started during active sprint keeps original regular sprint_baseline instead of overwriting with review-model
+  saveRoutingPolicy(policyPath, {
+    ...basePol,
+    codex_sprint: {
+      ...basePol.codex_sprint,
+      enabled: true,
+      allow_review_only_model: true,
+      enabled_at: new Date(now).toISOString(),
+      expires_at: new Date(now + 24 * 3600000).toISOString(),
+      baseline_resets_at: new Date(now + 48 * 3600000).toISOString(),
+      opened_used_percent: 25,
+      peak_used_percent: 25
+    }
+  }, { nowMs: now });
+  const firstSprint = sprintBroker.start({
+    prompt: '父冲刺任务验证基线保留',
+    user_request: '验证冲刺续接基线不被审核模型污染',
+    execution_tier: 'complex'
+  });
+  const firstSaved = sprintBroker.get(firstSprint.job_id);
+  assert.equal(firstSaved.settings.model, 'review-model');
+  assert.equal(firstSaved.sprint_baseline?.execution_route?.model, 'work-model');
+  try { sprintBroker.cancel(firstSprint.job_id); } catch {}
+  const dlFirst = Date.now() + 8000;
+  while (Date.now() < dlFirst) {
+    const cur = sprintBroker.status(firstSprint.job_id);
+    if (['completed', 'failed', 'cancelled', 'timed_out', 'needs_input'].includes(cur.status)) break;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
+  save(sprintBroker.jobPath(firstSprint.job_id), {
+    ...sprintBroker.get(firstSprint.job_id),
+    status: 'completed',
+    thread_id: '12345678-1234-4111-8111-123456789001'
+  });
+  sprintBroker.unlock(firstSprint.job_id);
+  const contSprint = sprintBroker.start({
+    prompt: '继续冲刺子任务',
+    topic_id: firstSprint.topic_id
+  });
+  const contSaved = sprintBroker.get(contSprint.job_id);
+  assert.equal(contSaved.settings.model, 'review-model');
+  assert.equal(contSaved.sprint_baseline?.execution_route?.model, 'work-model');
+  assert.equal(contSaved.sprint_baseline?.default_model, 'work-model');
+  try { sprintBroker.cancel(contSprint.job_id); } catch {}
+  const dlCont = Date.now() + 8000;
+  while (Date.now() < dlCont) {
+    const cur = sprintBroker.status(contSprint.job_id);
     if (['completed', 'failed', 'cancelled', 'timed_out', 'needs_input'].includes(cur.status)) break;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
   }

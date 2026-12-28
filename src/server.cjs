@@ -137,11 +137,14 @@ function liveReviewSettings(settings, file = settings.review_config_file || path
   const aliases = JSON.parse(env.CODEX_EXECUTOR_MODEL_ALIASES || '{}');
   const category = project.review_category || env.CODEX_EXECUTOR_REVIEW_CATEGORY || settings.review_category || 'general';
   if (!['general', 'quant'].includes(category)) throw new Error('Invalid live review category');
-  return { ...settings, ...modelPolicy(env, aliases), review_category: category, review_models: {
-    ...settings.review_models,
-    ...(env.CODEX_EXECUTOR_REVIEW_MODEL ? { general: selectedModel(env.CODEX_EXECUTOR_REVIEW_MODEL, aliases) } : {}),
-    ...(env.CODEX_EXECUTOR_QUANT_REVIEW_MODEL ? { quant: selectedModel(env.CODEX_EXECUTOR_QUANT_REVIEW_MODEL, aliases) } : {})
-  } };
+  return { ...settings, ...modelPolicy(env, aliases), review_category: category,
+    ...(env.CODEX_EXECUTOR_MODEL_ALIASES ? { model_aliases: aliases } : {}),
+    ...(env.CODEX_EXECUTOR_MODEL ? { default_model: selectedModel(env.CODEX_EXECUTOR_MODEL, aliases) } : {}),
+    review_models: {
+      ...settings.review_models,
+      ...(env.CODEX_EXECUTOR_REVIEW_MODEL ? { general: selectedModel(env.CODEX_EXECUTOR_REVIEW_MODEL, aliases) } : {}),
+      ...(env.CODEX_EXECUTOR_QUANT_REVIEW_MODEL ? { quant: selectedModel(env.CODEX_EXECUTOR_QUANT_REVIEW_MODEL, aliases) } : {})
+    } };
 }
 function executionSandbox(input, settings) {
   const sandbox = input.sandbox === undefined ? 'danger-full-access' : input.sandbox;
@@ -206,13 +209,14 @@ function handoffObject(body) {
 const HIGH_RISK_SKIP_REVIEW_RE = /策略|因子|回测|选股|择时|仓位|下单|风控|数据库迁移|架构重构|重设计|删除表|清空数据|(?:^|[^a-zA-Z0-9])(?:strateg(?:y|ies)|alpha|factor(?:s)?|backtest(?:er|ing)?|signal(?:s)?|portfolio|rebalanc(?:e|er|ing)|order|trade|migration|schema|architect(?:ure)?|refactor|drop\s+table|truncate)(?:[^a-zA-Z0-9]|$)/i;
 
 function reviewVersion(job) {
+  const canonicalRoute = job.sprint_baseline?.execution_route || job.execution_route || null;
   return crypto.createHash('sha256').update(JSON.stringify({ job_id: job.job_id, cwd: job.cwd, sandbox: job.sandbox,
     prompt: job.prompt, original: job.request_context?.original_text ?? null,
     followups: (job.request_context?.followups || []).map(row => row.text),
     review_followup: job.review_followup || null, execution_followup: job.execution_followup || null,
     execution_constraints: job.execution_constraints || [], review_route: job.review_route || null, review_only: job.review_only === true,
     ...(job.skip_review ? { skip_review: true } : {}),
-    ...(job.context_review ? { context_review: job.context_review } : {}), ...(job.execution_route ? { execution_route: job.execution_route } : {}) }), 'utf8').digest('hex');
+    ...(job.context_review ? { context_review: job.context_review } : {}), ...(canonicalRoute ? { execution_route: canonicalRoute } : {}) }), 'utf8').digest('hex');
 }
 function contextReview(job, history) {
   if (job.review_only || !job.thread_id) return null;
@@ -852,7 +856,7 @@ class Broker {
     if (rawRoutingPolicy?.codex_sprint?.enabled) {
       const effProjPolicy = resolveProjectPolicy(rawRoutingPolicy, this.settings);
       const quotaSnap = resolveSharedQuotaSnapshot(this.settings, effProjPolicy, { policyPath });
-      sprintReconciled = reconcileCodexSprintState({ policyPath, policy: effProjPolicy, codexPacing: quotaSnap.codexPacing });
+      sprintReconciled = quotaSnap.codexSprint || reconcileCodexSprintState({ policyPath, policy: effProjPolicy, codexPacing: quotaSnap.codexPacing });
       sprintApplicable = Boolean(sprintReconciled?.active);
     }
     const allowParentSprintReviewOnly = Boolean(
@@ -899,15 +903,49 @@ class Broker {
         ? null
         : sourceJob?.settings?.reasoning_effort || null
     );
-    let effectiveEffort = input.reasoning_effort
-      || (sprintApplicable ? sprintReconciled.reasoning_effort : null)
+    const baselineEffort = input.reasoning_effort
       || inheritedEffort(parent)
       || inheritedEffort(topicParent)
       || this.settings.reasoning_effort
       || 'medium';
+    let effectiveEffort = input.reasoning_effort
+      || (sprintApplicable ? sprintReconciled.reasoning_effort : null)
+      || baselineEffort;
+    const parentWasSprint = Boolean(
+      isContinuation
+      && !input.model
+      && !input.execution_tier
+      && routeParent
+      && (routeParent.execution_route?.sprint_override
+        || routeParent.settings?.sprint_allow_review_only_execution
+        || currentPolicy.review_only_models?.includes(baseRoute.model))
+    );
+    const parentRegularRoute = routeParent?.sprint_baseline?.execution_route?.model
+      && !currentPolicy.review_only_models?.includes(routeParent.sprint_baseline.execution_route.model)
+      ? routeParent.sprint_baseline.execution_route
+      : (this.settings.model && !currentPolicy.review_only_models?.includes(this.settings.model)
+        ? {
+            model: this.settings.model,
+            tier: currentPolicy.execution_models
+              ? Object.keys(currentPolicy.execution_models).find(k => currentPolicy.execution_models[k] === this.settings.model) || null
+              : null,
+            source: 'default_tier'
+          }
+        : null);
+    const baselineRoute = (sprintApplicable && parentWasSprint && parentRegularRoute) ? parentRegularRoute : baseRoute;
+    const sprintBaseline = {
+      execution_route: baselineRoute,
+      model: baselineRoute.model,
+      default_model: this.settings.model || null,
+      reasoning_effort: baselineEffort,
+      explicit_model: Boolean(input.model),
+      explicit_effort: Boolean(input.reasoning_effort),
+      is_continuation: isContinuation
+    };
     const effectiveServiceTier = sprintApplicable ? sprintReconciled.effective_service_tier : 'default';
     const taskSettings = {
       ...currentPolicy,
+      default_model: this.settings.model || null,
       service_tier: effectiveServiceTier,
       model: execution_route.model,
       reasoning_effort: effectiveEffort,
@@ -1029,7 +1067,7 @@ class Broker {
             expires_at: sprintReconciled.expires_at
           }
         } : {}), ...(humanReset ? { loop_reset: { human_reply_job_id: id, refusal_job_id: plan_decision.refusal_job_id } } : {}), ...(review_followup ? { review_followup } : {}), ...(plan_decision ? { plan_decision } : {}), ...(execution_followup ? { execution_followup, execution_constraints } : {}), timeout_seconds: input.timeout_seconds ?? 0,
-        settings: taskSettings, execution_route, review_route, review_only, concurrency: 'unlimited', notification_schema: 2, topic_id: topicId, topic: parent?.topic || topicParent?.topic || input.topic?.trim() || taskTitle({ prompt: input.prompt }),
+        settings: taskSettings, execution_route, review_route, review_only, sprint_baseline: sprintBaseline, concurrency: 'unlimited', notification_schema: 2, topic_id: topicId, topic: parent?.topic || topicParent?.topic || input.topic?.trim() || taskTitle({ prompt: input.prompt }),
         ...(input.conversation_id ? { conversation_id: input.conversation_id } : {}),
         ...(parent ? { parent_job_id: parent.job_id, thread_id: parent.thread_id, ...(parent.chat_title ? { chat_title: parent.chat_title } : {}) } : {}),
         ...(!parent && topicParent?.thread_id ? { parent_job_id: topicParent.job_id, thread_id: topicParent.thread_id } : {}),
@@ -1826,6 +1864,271 @@ async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay
     policySettings = liveReviewSettings(job.settings);
     const keepSprintTier = Boolean(job.codex_sprint?.active === true && ['default', 'fast'].includes(job.settings?.service_tier));
     update({ settings: { ...job.settings, service_tier: keepSprintTier ? job.settings.service_tier : 'default', normal_mode_models: policySettings.normal_mode_models, review_only_models: policySettings.review_only_models } });
+    const policyPath = defaultPolicyPath(policySettings);
+    const baseSettingsForSprint = {
+      ...policySettings,
+      execution_models: policySettings.execution_models || job.settings?.execution_models,
+      models_cache_file: Object.hasOwn(policySettings, 'models_cache_file') ? policySettings.models_cache_file : job.settings?.models_cache_file,
+      model_aliases: policySettings.model_aliases || job.settings?.model_aliases,
+      review_models: policySettings.review_models || job.settings?.review_models,
+      review_only_models: policySettings.review_only_models || job.settings?.review_only_models,
+      default_model: policySettings.default_model || job.settings?.default_model || null,
+      routing_config_file: policyPath || job.settings?.routing_config_file || policySettings.routing_config_file
+    };
+    const MAX_SPRINT_REVIEW_INTERRUPTS = 2;
+    let sprintReviewInterrupts = 0;
+    let suppressNextResumedNotice = false;
+    const evaluateLiveSprint = (nowMs = Date.now()) => {
+      if (!policyPath || !fs.existsSync(policyPath)) return null;
+      try {
+        const rawPolicy = loadRoutingPolicy(policyPath, { reloadIntervalSeconds: 0, nowMs });
+        if (!rawPolicy?.codex_sprint?.enabled && job.codex_sprint?.active !== true) return null;
+        const effProjPolicy = resolveProjectPolicy(rawPolicy, baseSettingsForSprint);
+        const quotaSnap = resolveSharedQuotaSnapshot(baseSettingsForSprint, effProjPolicy, { policyPath, nowMs });
+        return quotaSnap.codexSprint || reconcileCodexSprintState({ policyPath, policy: effProjPolicy, codexPacing: quotaSnap.codexPacing, nowMs });
+      } catch {
+        return null;
+      }
+    };
+    const isValidRegularExecModel = m => {
+      if (!m || policySettings.review_only_models?.includes(m)) return false;
+      if (baseSettingsForSprint.execution_models && !Object.values(baseSettingsForSprint.execution_models).includes(m)) return false;
+      if (baseSettingsForSprint.models_cache_file) {
+        try { assertAvailable(baseSettingsForSprint, m); } catch { return false; }
+      }
+      return true;
+    };
+    const syncJobSprintForNextTurn = (trigger = 'attempt_start', nowMs = Date.now()) => {
+      const live = evaluateLiveSprint(nowMs);
+      if (!live) return false;
+      const wasActive = job.codex_sprint?.active === true;
+      const nowActive = live.active === true;
+      if (!wasActive && !nowActive) return false;
+
+      const baseline = job.sprint_baseline || {
+        execution_route: job.execution_route ? { ...job.execution_route } : null,
+        model: job.execution_route?.model || job.settings?.model || null,
+        default_model: baseSettingsForSprint.default_model || null,
+        reasoning_effort: (job.codex_sprint?.active === true && job.codex_sprint?.effort_source !== 'explicit')
+          ? 'medium'
+          : (job.settings?.reasoning_effort || 'medium'),
+        explicit_model: job.execution_route?.source === 'compatible_model_parameter',
+        explicit_effort: job.codex_sprint?.effort_source === 'explicit',
+        is_continuation: Boolean(job.parent_job_id || job.resumed_session || job.context_review)
+      };
+      const nowIso = new Date(nowMs).toISOString();
+
+      // Case 1: ON -> OFF (reset / exhausted / TTL expired / manual off)
+      if (wasActive && !nowActive) {
+        let targetRoute = baseline?.execution_route ? { ...baseline.execution_route } : { ...(job.execution_route || {}) };
+        delete targetRoute.sprint_override;
+        if (!job.review_only && !isValidRegularExecModel(targetRoute.model)) {
+          const tierOrder = [targetRoute.tier, 'standard', 'complex', 'simple'];
+          let fallbackModel = null;
+          let fallbackTier = null;
+          for (const tKey of tierOrder) {
+            const cand = tKey ? baseSettingsForSprint.execution_models?.[tKey] : null;
+            if (cand && isValidRegularExecModel(cand)) {
+              fallbackModel = cand;
+              fallbackTier = tKey;
+              break;
+            }
+          }
+          if (!fallbackModel) {
+            for (const cand of [baseSettingsForSprint.default_model, baseline?.default_model, baseSettingsForSprint.model]) {
+              if (cand && isValidRegularExecModel(cand)) {
+                fallbackModel = cand;
+                break;
+              }
+            }
+          }
+          if (fallbackModel) {
+            targetRoute = { model: fallbackModel, tier: fallbackTier, source: 'sprint_downgrade_fallback' };
+          }
+        }
+        const prevModel = job.settings?.model || null;
+        const hasExplicitEffort = Boolean(baseline?.explicit_effort || job.codex_sprint?.effort_source === 'explicit');
+        const downgradedModelChanged = Boolean(targetRoute.model && prevModel && targetRoute.model !== prevModel);
+        let nextEffort = hasExplicitEffort
+          ? (baseline?.explicit_effort ? baseline.reasoning_effort : (job.settings?.reasoning_effort || 'medium'))
+          : (baseline?.reasoning_effort || 'medium');
+        if (!hasExplicitEffort || downgradedModelChanged) {
+          const effModels = [];
+          if (!job.review_only && targetRoute.model) effModels.push(targetRoute.model);
+          if (job.stage === 'review' && job.review_route?.model) effModels.push(job.review_route.model);
+          if (effModels.length) {
+            try { nextEffort = clampEffortForModels(baseSettingsForSprint, effModels, nextEffort); } catch {}
+          }
+        }
+        const prevTier = job.settings?.service_tier || 'default';
+        const prevEffort = job.settings?.reasoning_effort || 'medium';
+        const nextSettings = { ...job.settings };
+        delete nextSettings.sprint_allow_review_only_execution;
+        nextSettings.service_tier = 'default';
+        if (targetRoute.model) nextSettings.model = targetRoute.model;
+        nextSettings.reasoning_effort = nextEffort;
+        const transitionReason = live.disable_reason || live.auto_disabled_reason || 'manual_off';
+        update({
+          ...(job.sprint_baseline ? {} : { sprint_baseline: baseline }),
+          execution_route: targetRoute,
+          settings: nextSettings,
+          codex_sprint: {
+            ...(job.codex_sprint || {}),
+            active: false,
+            effective_service_tier: 'default',
+            slowdown_active: false,
+            transitioned_at: nowIso,
+            transition_trigger: trigger,
+            transition_reason: transitionReason
+          }
+        });
+        fs.writeSync(events, JSON.stringify({
+          type: 'bridge.sprint.transition',
+          direction: 'downgrade',
+          trigger,
+          stage: job.stage,
+          reason: transitionReason,
+          from_model: prevModel,
+          to_model: nextSettings.model,
+          from_tier: prevTier,
+          to_tier: 'default',
+          from_effort: prevEffort,
+          to_effort: nextEffort,
+          at: nowIso
+        }) + '\n');
+        return true;
+      }
+
+      // Case 2: OFF -> ON (sprint opened while job is queued/running)
+      if (!wasActive && nowActive) {
+        const executeNotStarted = job.stage === 'review' || (job.stage === 'execute' && (job.attempts?.length || 0) === 0);
+        const isCont = Boolean(baseline?.is_continuation || job.parent_job_id || job.resumed_session || job.context_review);
+        const isExplicitModel = Boolean(baseline?.explicit_model || job.execution_route?.source === 'compatible_model_parameter');
+        const canSwitchModel = Boolean(!job.review_only && !isCont && !isExplicitModel && executeNotStarted);
+        const hasExplicitEffort = Boolean(baseline?.explicit_effort || job.codex_sprint?.effort_source === 'explicit');
+        const explicitEffortTarget = baseline?.explicit_effort ? baseline.reasoning_effort : (job.settings?.reasoning_effort || 'medium');
+        let nextRoute = { ...(job.execution_route || {}) };
+        if (canSwitchModel) {
+          const candidateModel = resolveSprintModel(baseSettingsForSprint, live);
+          const candidateIsReviewOnly = Boolean(candidateModel && policySettings.review_only_models?.includes(candidateModel));
+          const fallbackExecModel = [
+            baseSettingsForSprint.execution_models?.expert,
+            baseSettingsForSprint.execution_models?.complex,
+            baseSettingsForSprint.execution_models?.standard,
+            baseSettingsForSprint.execution_models?.simple,
+            nextRoute.model
+          ].find(m => m && !policySettings.review_only_models?.includes(m)) || nextRoute.model;
+          const resolvedModel = (candidateIsReviewOnly && !live.allow_review_only_model)
+            ? fallbackExecModel
+            : (candidateModel || nextRoute.model);
+          let modelCompatible = Boolean(resolvedModel && resolvedModel !== nextRoute.model);
+          if (modelCompatible && baseSettingsForSprint.models_cache_file) {
+            try { assertAvailable(baseSettingsForSprint, resolvedModel); } catch { modelCompatible = false; }
+            if (modelCompatible && hasExplicitEffort) {
+              try { assertEffortSupported(baseSettingsForSprint, resolvedModel, explicitEffortTarget); } catch { modelCompatible = false; }
+            }
+          }
+          if (modelCompatible) {
+            nextRoute = { ...nextRoute, model: resolvedModel, sprint_override: true };
+          }
+        }
+        const sprintAllowReviewOnly = Boolean(
+          live.allow_review_only_model
+          && policySettings.review_only_models?.includes(nextRoute.model)
+        );
+        let nextEffort = hasExplicitEffort
+          ? explicitEffortTarget
+          : (live.reasoning_effort || 'max');
+        const effModels = [];
+        if (!job.review_only && nextRoute.model) effModels.push(nextRoute.model);
+        if (job.stage === 'review' && job.review_route?.model) effModels.push(job.review_route.model);
+        if (effModels.length) {
+          try { nextEffort = clampEffortForModels(baseSettingsForSprint, effModels, nextEffort); } catch {}
+        }
+        const nextTier = live.effective_service_tier === 'fast' ? 'fast' : 'default';
+        const prevModel = job.settings?.model || null;
+        const prevTier = job.settings?.service_tier || 'default';
+        const prevEffort = job.settings?.reasoning_effort || 'medium';
+        const nextSettings = {
+          ...job.settings,
+          model: nextRoute.model || prevModel,
+          reasoning_effort: nextEffort,
+          service_tier: nextTier,
+          ...(sprintAllowReviewOnly ? { sprint_allow_review_only_execution: true } : {})
+        };
+        if (!sprintAllowReviewOnly) delete nextSettings.sprint_allow_review_only_execution;
+        const upgradedMidJob = Boolean(prevModel !== nextSettings.model || prevTier !== nextTier || prevEffort !== nextEffort);
+        update({
+          ...(job.sprint_baseline ? {} : { sprint_baseline: baseline }),
+          execution_route: nextRoute,
+          settings: nextSettings,
+          codex_sprint: {
+            active: true,
+            model: live.model || null,
+            resolved_model: nextSettings.model,
+            reasoning_effort: nextEffort,
+            effort_source: hasExplicitEffort ? 'explicit' : 'sprint',
+            effective_service_tier: nextTier,
+            slowdown_active: Boolean(live.slowdown_active),
+            slowdown_remaining_percent: live.slowdown_remaining_percent,
+            allow_review_only_model: live.allow_review_only_model,
+            override_locked_agy: live.override_locked_agy,
+            enabled_at: live.enabled_at,
+            expires_at: live.expires_at,
+            upgraded_mid_job: upgradedMidJob,
+            transitioned_at: nowIso,
+            transition_trigger: trigger
+          }
+        });
+        fs.writeSync(events, JSON.stringify({
+          type: 'bridge.sprint.transition',
+          direction: 'upgrade',
+          trigger,
+          stage: job.stage,
+          from_model: prevModel,
+          to_model: nextSettings.model,
+          from_tier: prevTier,
+          to_tier: nextTier,
+          from_effort: prevEffort,
+          to_effort: nextEffort,
+          at: nowIso
+        }) + '\n');
+        return true;
+      }
+
+      // Case 3: ON -> ON (slowdown tier adjust across 80% threshold)
+      const targetTier = live.effective_service_tier === 'fast' ? 'fast' : 'default';
+      const tierChanged = (
+        job.settings?.service_tier !== targetTier
+        || job.codex_sprint?.effective_service_tier !== targetTier
+        || Boolean(job.codex_sprint?.slowdown_active) !== Boolean(live.slowdown_active)
+      );
+      if (tierChanged) {
+        const prevTier = job.settings?.service_tier || 'default';
+        update({
+          settings: { ...job.settings, service_tier: targetTier },
+          codex_sprint: {
+            ...job.codex_sprint,
+            effective_service_tier: targetTier,
+            slowdown_active: Boolean(live.slowdown_active),
+            transitioned_at: nowIso,
+            transition_trigger: trigger
+          }
+        });
+        fs.writeSync(events, JSON.stringify({
+          type: 'bridge.sprint.transition',
+          direction: 'tier_adjust',
+          trigger,
+          stage: job.stage,
+          from_tier: prevTier,
+          to_tier: targetTier,
+          slowdown_active: Boolean(live.slowdown_active),
+          at: nowIso
+        }) + '\n');
+        return true;
+      }
+      return false;
+    };
     if (job.stage === 'review' && !job.review_route) update({ review_route: reviewRoute(job, policySettings) });
     validateJobModels(job, policySettings);
     const history = broker.listIndex()
@@ -1867,6 +2170,7 @@ async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay
     for (let attempt = recovery ? (job.attempt || 0) + 1 : 1; ; attempt++) {
       if (fs.existsSync(path.join(dir, 'cancel'))) { stopReason = 'cancelled'; break; }
       if (job.timeout_seconds > 0 && executionUsed >= job.timeout_seconds * 1000) { stopReason = 'timed_out'; break; }
+      if (syncJobSprintForNextTurn(suppressNextResumedNotice ? 'review_interrupted' : 'attempt_start', clock.now())) validateJobModels(job, policySettings);
       const started = clock.now(), deadline = job.timeout_seconds > 0 ? Date.now() + job.timeout_seconds * 1000 - executionUsed : null;
       const reviewing = job.stage === 'review';
       const attemptModel = reviewing ? job.review_route?.model || job.settings.model : job.settings.model;
@@ -1888,7 +2192,21 @@ async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay
         if (!(job.context_review ? validContext : (validSimpleFastPath || job.plan_review.status === 'approved')) || job.plan_review.plan_sha256 !== reviewVersion(job)) throw new Error('Review or saved session context does not match this execution input; execution was not started');
       }
       update({ attempt, status: 'running', capacity_retry_at: null });
-      if (attempt > 1) notify(`resumed-${attempt}`, 'resumed', `原模型、原会话续跑，第 ${attempt} 次启动。`);
+      if (attempt > 1 && !suppressNextResumedNotice) notify(`resumed-${attempt}`, 'resumed', `原模型、原会话续跑，第 ${attempt} 次启动。`);
+      suppressNextResumedNotice = false;
+      let lastSprintPollWallMs = Date.now();
+      const sprintPollIntervalMs = Math.max(10, Number(clock.sprintPollIntervalMs ?? 1000));
+      const checkReviewSprintTransition = () => {
+        if (!reviewing || !policyPath || sprintReviewInterrupts >= MAX_SPRINT_REVIEW_INTERRUPTS) return null;
+        const wallNow = Date.now();
+        if ((wallNow - lastSprintPollWallMs) < sprintPollIntervalMs) return null;
+        lastSprintPollWallMs = wallNow;
+        const live = evaluateLiveSprint(clock.now());
+        if (!live) return null;
+        const wasActive = job.codex_sprint?.active === true;
+        const nowActive = live.active === true;
+        return wasActive !== nowActive ? 'sprint_transition' : null;
+      };
       fs.rmSync(path.join(dir, 'result.txt'), { force: true });
       fs.writeSync(events, JSON.stringify({ type: 'bridge.attempt', stage: job.stage, attempt, model: attemptModel }) + '\n');
       let child, timer, killSent = false, turnCompleted = false, turnFailed = false, lastError = '', businessStarted = false, observed = false, reviewWrite = false, usage;
@@ -1932,7 +2250,8 @@ async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay
         try {
           const appRes = await runAppServerAttempt(clock.appServerClient, job, file, {
             deadline,
-            shouldStop: () => (fs.existsSync(path.join(dir, 'cancel')) ? 'cancelled' : null),
+            ...(clock.appServerPollIntervalMs !== undefined ? { pollIntervalMs: clock.appServerPollIntervalMs } : {}),
+            shouldStop: () => (fs.existsSync(path.join(dir, 'cancel')) ? 'cancelled' : checkReviewSprintTransition()),
             onStderr: text => { try { fs.writeSync(stderr, text); } catch {} },
             onEvent: ev => {
               if (clock.appServerClient.pid && job.child_pid !== clock.appServerClient.pid) {
@@ -1985,11 +2304,44 @@ async function worker(file, clock = { now: () => Date.now(), wait: capacityDelay
               if (action?.stop) stop(action.stop);
             } catch { /* Keep unknown output verbatim; never classify a quoted tool result as a capacity failure. */ }
           });
-          timer = setInterval(() => { if (fs.existsSync(path.join(dir, 'cancel'))) stop('cancelled'); else if (deadline !== null && Date.now() >= deadline) stop('timed_out'); }, 500);
+          timer = setInterval(() => {
+            if (fs.existsSync(path.join(dir, 'cancel'))) stop('cancelled');
+            else if (deadline !== null && Date.now() >= deadline) stop('timed_out');
+            else {
+              const sprintStop = checkReviewSprintTransition();
+              if (sprintStop) stop(sprintStop);
+            }
+          }, 500);
           outcome = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', (code, signal) => resolve({ code, signal })); });
         } finally { clearInterval(timer); }
       }
       const output = path.join(dir, (reviewing ? 'review-' : '') + 'attempt-' + attempt + '.result.txt');
+      if (stopReason === 'sprint_transition') {
+        if (reviewWrite) {
+          stopReason = 'review_needs_evidence';
+        } else if (outcome.code === 0 && turnCompleted && !turnFailed && fs.existsSync(output)) {
+          stopReason = null;
+          terminationRequested = false;
+        } else {
+          if (usage) {
+            recordUsage(accounting, job.thread_id, usage, freshThreads.has(job.thread_id));
+            update({ ...usageFields(accounting) });
+          }
+          executionUsed += Math.max(0, clock.now() - started);
+          if (naming) await naming;
+          sprintReviewInterrupts += 1;
+          stopReason = null;
+          terminationRequested = false;
+          suppressNextResumedNotice = true;
+          fs.writeSync(events, JSON.stringify({
+            type: 'bridge.sprint.review_interrupted',
+            attempt,
+            model: attemptModel,
+            at: stamp()
+          }) + '\n');
+          continue;
+        }
+      }
       const successful = !stopReason && outcome.code === 0 && turnCompleted && !turnFailed && fs.existsSync(output);
       const attemptStderr = readFromOffset(path.join(dir, 'stderr.log'), stderrOffset);
       const capacity = !successful && !stopReason && !executionBlock(null, attemptStderr) && isCapacity(lastError);

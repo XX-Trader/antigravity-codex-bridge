@@ -4398,11 +4398,12 @@ function resolveSharedQuotaSnapshot(scope, projectPolicy, options = {}) {
   // recomputing codex pacing purely in memory so policy parameter edits apply immediately without extra IO.
   if (fresh && (fresh.codex_pacing?.available || !options.codexSessionsDir) && fresh.agy_usage) {
     const codexPacing = recomputeCodexPacing(fresh.codex_pacing || { available: false }, projectPolicy?.pacing, nowMs);
-    if (projectPolicy?.codex_sprint?.enabled) {
-      reconcileCodexSprintState({ policyPath, policy: projectPolicy, codexPacing, nowMs });
-    }
+    const codexSprint = projectPolicy?.codex_sprint?.enabled
+      ? reconcileCodexSprintState({ policyPath, policy: projectPolicy, codexPacing, nowMs })
+      : null;
     return {
       codexPacing,
+      codexSprint,
       agyUsage: fresh.agy_usage,
       agyExternal: fresh.agy_external || null,
       agyHealth: fresh.agy_health || null,
@@ -4453,10 +4454,10 @@ function resolveSharedQuotaSnapshot(scope, projectPolicy, options = {}) {
       agy_health: agyHealth,
       fetched_at: new Date(nowMs).toISOString()
     });
-    if (projectPolicy?.codex_sprint?.enabled) {
-      reconcileCodexSprintState({ policyPath, policy: projectPolicy, codexPacing, nowMs });
-    }
-    return { codexPacing, agyUsage, agyExternal, agyHealth, reused_shared_cache: false };
+    const codexSprint = projectPolicy?.codex_sprint?.enabled
+      ? reconcileCodexSprintState({ policyPath, policy: projectPolicy, codexPacing, nowMs })
+      : null;
+    return { codexPacing, codexSprint, agyUsage, agyExternal, agyHealth, reused_shared_cache: false };
   } finally {
     release();
   }

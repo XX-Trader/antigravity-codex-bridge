@@ -986,3 +986,853 @@ test('codex-prompt respects codex_sprint fast tier, slowdown default tier, revie
   assert.ok(normalArgs.args.includes('service_tier="default"'));
   assert.ok(normalArgs.args.includes('features.fast_mode=false'));
 });
+
+test('worker supports bidirectional codex_sprint transitions: review interrupt ON<->OFF, lossless review->execute upgrade/downgrade, 80% tier_adjust, execute non-interruption, and interrupt cap', async t => {
+  const { reviewVersion } = require('../src/server.cjs');
+  const { defaultPolicy, saveRoutingPolicy, writeQuotaCache } = require('../src/routing-policy.cjs');
+  const { root } = makeRoot(t, 'sprint-live-');
+  const project = path.join(root, 'proj');
+  const runtimeRoot = path.join(root, 'runtime');
+  const data = path.join(runtimeRoot, 'proj');
+  const policyPath = path.join(runtimeRoot, 'routing-policy.json');
+  const quotaCachePath = path.join(runtimeRoot, 'quota-cache.json');
+  const modelsCachePath = path.join(root, 'models_cache.json');
+  fs.mkdirSync(project, { recursive: true });
+  fs.mkdirSync(data, { recursive: true });
+
+  fs.writeFileSync(modelsCachePath, JSON.stringify({
+    models: [
+      { slug: 'fixture-astra', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }, { effort: 'max' }] },
+      { slug: 'fixture-sol', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }, { effort: 'max' }] },
+      { slug: 'fixture-terra', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }] },
+      { slug: 'fixture-luna', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }, { effort: 'max' }] }
+    ]
+  }), 'utf8');
+
+  const fakeEntry = path.join(root, 'must-never-spawn-codex.ps1');
+  fs.writeFileSync(fakeEntry, 'throw "must never spawn"\n', 'utf8');
+  const aliases = { astra: 'fixture-astra', sol: 'fixture-sol', terra: 'fixture-terra', luna: 'fixture-luna' };
+  const baseSettings = config({
+    CODEX_EXECUTOR_PROJECT: project,
+    CODEX_EXECUTOR_DATA: data,
+    CODEX_EXECUTOR_ENTRY: fakeEntry,
+    CODEX_EXECUTOR_PWSH: process.execPath,
+    CODEX_EXECUTOR_MODEL: 'terra',
+    CODEX_EXECUTOR_REASONING_EFFORT: 'medium',
+    CODEX_EXECUTOR_SERVICE_TIER: 'fast',
+    CODEX_EXECUTOR_MODEL_ALIASES: JSON.stringify(aliases),
+    CODEX_EXECUTOR_EXECUTION_MODELS: '{"simple":"luna","standard":"terra","complex":"sol"}',
+    CODEX_EXECUTOR_REVIEW_MODEL: 'astra',
+    CODEX_EXECUTOR_QUANT_REVIEW_MODEL: 'astra',
+    CODEX_EXECUTOR_REVIEW_ONLY_MODELS: '["astra"]',
+    CODEX_EXECUTOR_MODELS_CACHE: modelsCachePath,
+    CODEX_EXECUTOR_ROUTING_CONFIG: policyPath
+  });
+
+  const nowMs = Date.now();
+  const writeSprintPolicy = (enabled, extra = {}) => {
+    const base = defaultPolicy();
+    saveRoutingPolicy(policyPath, {
+      ...base,
+      codex_sprint: {
+        ...base.codex_sprint,
+        enabled,
+        enabled_at: enabled ? new Date(nowMs).toISOString() : null,
+        expires_at: enabled ? new Date(nowMs + 24 * 3600000).toISOString() : null,
+        baseline_resets_at: enabled ? new Date(nowMs + 48 * 3600000).toISOString() : null,
+        opened_used_percent: enabled ? 25 : null,
+        peak_used_percent: enabled ? 25 : null,
+        ...extra
+      }
+    }, { nowMs });
+  };
+  const writeCodexSnapshot = usedPct => {
+    writeQuotaCache(quotaCachePath, {
+      codex_pacing: {
+        available: true,
+        window_active: true,
+        used_percent: usedPct,
+        remaining_percent: Math.round((100 - usedPct) * 100) / 100,
+        resets_at: new Date(nowMs + 48 * 3600000).toISOString(),
+        hours_until_reset: 48,
+        hard_limited: false,
+        exhausted: usedPct >= 100,
+        band: usedPct >= 97 ? 'codex_protected' : 'balanced'
+      },
+      agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+      fetched_at: new Date(nowMs).toISOString()
+    });
+  };
+
+  class InProcessMockAppServerClient {
+    constructor(onTurnStart) {
+      this.pid = process.pid;
+      this.activeTurns = new Set();
+      this.threadSubscribers = new Map();
+      this.timers = new Map();
+      this.seq = 0;
+      this.threadCounter = 0;
+      this.turns = [];
+      this.interrupts = [];
+      this.onTurnStart = onTurnStart;
+    }
+    async ensureReady() {}
+    subscribeThread(threadId, handlers) {
+      this.threadSubscribers.set(threadId, handlers);
+      return () => {
+        if (this.threadSubscribers.get(threadId) === handlers) {
+          this.threadSubscribers.delete(threadId);
+        }
+      };
+    }
+    emit(threadId, method, params) {
+      const sub = this.threadSubscribers.get(threadId);
+      if (sub && typeof sub.onNotification === 'function') {
+        sub.onNotification(method, { threadId, ...params });
+      }
+    }
+    async request(method, params) {
+      if (method === 'thread/start') {
+        const id = `11111111-1111-4111-8111-${String(++this.threadCounter).padStart(12, '0')}`;
+        return { thread: { id, cwd: params.cwd } };
+      }
+      if (method === 'thread/resume') {
+        return { thread: { id: params.threadId, cwd: params.cwd } };
+      }
+      if (method === 'turn/interrupt') {
+        const key = `${params.threadId}:${params.turnId}`;
+        const entry = this.timers.get(key);
+        this.interrupts.push({ threadId: params.threadId, turnId: params.turnId });
+        if (entry) {
+          clearTimeout(entry.timer);
+          this.timers.delete(key);
+          this.activeTurns.delete(key);
+          queueMicrotask(() => {
+            if (typeof this.onInterrupt === 'function') {
+              this.onInterrupt({ threadId: params.threadId, turnId: params.turnId, client: this });
+            }
+            this.emit(params.threadId, 'turn/completed', {
+              turn: { id: params.turnId, status: 'interrupted', items: [] }
+            });
+          });
+        }
+        return {};
+      }
+      if (method === 'turn/start') {
+        const turnId = `turn-${++this.seq}`;
+        const threadId = params.threadId;
+        const key = `${threadId}:${turnId}`;
+        const text = params.input?.[0]?.text || '';
+        const isReview = text.includes('当前是独立审核阶段（stage=review）');
+        const sha = text.match(/本轮方案版本：([a-f0-9]+)/)?.[1] || '';
+        const turnInfo = {
+          index: this.turns.length + 1,
+          turnId,
+          threadId,
+          stage: isReview ? 'review' : 'execute',
+          model: params.model,
+          effort: params.effort,
+          serviceTier: params.serviceTier,
+          sha
+        };
+        this.turns.push(turnInfo);
+        this.activeTurns.add(key);
+        queueMicrotask(() => {
+          this.emit(threadId, 'turn/started', { turn: { id: turnId, status: 'inProgress', items: [] } });
+        });
+        const finishTurn = (opts = {}) => {
+          this.timers.delete(key);
+          this.activeTurns.delete(key);
+          const cmdId = `cmd-${turnId}`;
+          const outputText = opts.outputText !== undefined
+            ? opts.outputText
+            : isReview
+              ? `[CODEX_REVIEW_APPROVED]\n${JSON.stringify({ plan_sha256: sha, evidence: ['checked repository files'], allowed_scope: ['apply verified edit'], reason: 'mock approved' })}`
+              : `done\n[CODEX_EXECUTION_REPORT]\n${JSON.stringify({ outcome: 'accepted', reason: 'mock executed', evidence_item_ids: [cmdId], remaining_checks: [] })}`;
+          if (opts.usage) {
+            this.emit(threadId, 'thread/tokenUsage/updated', { turnId, tokenUsage: opts.usage });
+          }
+          this.emit(threadId, 'item/completed', {
+            item: {
+              id: cmdId,
+              type: 'commandExecution',
+              command: 'pwsh -NoProfile -Command "Get-Item ."',
+              exitCode: 0,
+              aggregatedOutput: 'verified-command-output-123456',
+              status: 'completed'
+            }
+          });
+          this.emit(threadId, 'item/completed', {
+            item: { id: `msg-${turnId}`, type: 'agentMessage', text: outputText }
+          });
+          this.emit(threadId, 'turn/completed', {
+            turn: {
+              id: turnId,
+              status: opts.status || 'completed',
+              items: [{ id: `msg-${turnId}`, type: 'agentMessage', text: outputText }]
+            }
+          });
+        };
+        const delayMs = this.onTurnStart({ turnInfo, client: this, finishTurn });
+        const timer = setTimeout(() => {
+          finishTurn(this.onTurnStart({ turnInfo, completeNow: true, client: this }) || {});
+        }, Math.max(5, Number(delayMs) || 10));
+        timer.unref?.();
+        this.timers.set(key, { timer });
+        return { turn: { id: turnId, status: 'inProgress', items: [] } };
+      }
+      throw new Error(`Unexpected app-server method: ${method}`);
+    }
+  }
+
+  const createQueuedJob = (idHex, sprintOn, seqOffset = 0) => {
+    const dir = path.join(data, 'jobs', idHex);
+    const jobFile = path.join(dir, 'job.json');
+    fs.mkdirSync(dir, { recursive: true });
+    const baseRoute = { tier: 'standard', model: 'fixture-terra', source: 'task_tier' };
+    const job = {
+      job_id: idHex,
+      topic_id: idHex,
+      created_at: new Date(nowMs + seqOffset * 1000).toISOString(),
+      cwd: project,
+      status: 'queued',
+      stage: 'review',
+      attempt: 0,
+      attempts: [],
+      sandbox: 'danger-full-access',
+      timeout_seconds: 0,
+      prompt: '实现并验证双向冲刺切换',
+      request_context: { original_text: '测试用户原话：运行双向冲刺切换。', followups: [] },
+      review_only: false,
+      review_route: { category: 'general', model: 'fixture-astra', source: 'default_review' },
+      execution_route: sprintOn
+        ? { ...baseRoute, model: 'fixture-astra', sprint_override: true, source: 'codex_sprint' }
+        : baseRoute,
+      sprint_baseline: {
+        execution_route: baseRoute,
+        model: 'fixture-terra',
+        reasoning_effort: 'medium',
+        explicit_model: false,
+        explicit_effort: false,
+        is_continuation: false
+      },
+      codex_sprint: sprintOn
+        ? {
+            active: true,
+            model: 'fixture-astra',
+            resolved_model: 'fixture-astra',
+            reasoning_effort: 'max',
+            effort_source: 'sprint',
+            effective_service_tier: 'fast',
+            service_tier: 'fast',
+            requested_service_tier: 'fast',
+            slowdown_active: false,
+            slowdown_threshold_percent: 20,
+            slowdown_remaining_percent: 20,
+            remaining_percent: 75,
+            reset_pending_close: false,
+            upgraded_mid_job: false
+          }
+        : undefined,
+      settings: {
+        ...baseSettings,
+        model: sprintOn ? 'fixture-astra' : 'fixture-terra',
+        reasoning_effort: sprintOn ? 'max' : 'medium',
+        service_tier: sprintOn ? 'fast' : 'default',
+        default_service_tier: 'default',
+        sprint_allow_review_only_execution: sprintOn
+      },
+      plan_review: { status: 'pending', plan_sha256: null, attempts: [] }
+    };
+    job.plan_review.plan_sha256 = reviewVersion(job);
+    save(jobFile, job);
+    return jobFile;
+  };
+  const readEvents = jobFile => fs.readFileSync(path.join(path.dirname(jobFile), 'events.jsonl'), 'utf8')
+    .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+  const runClock = client => ({
+    now: () => nowMs,
+    wait: async () => false,
+    appServerClient: client,
+    appServerPollIntervalMs: 15,
+    sprintPollIntervalMs: 10,
+    metadataCall: async (_cfg, tid) => ({ thread: { id: tid, cwd: project, name: 'mock-title' } })
+  });
+
+  // Case A: ON -> OFF during stage=review interrupts cleanly, reruns review at medium/default, completes execute on fixture-terra
+  writeSprintPolicy(true);
+  writeCodexSnapshot(25);
+  const jobA = createQueuedJob('aaaaaaaaaaaaaaaaaaaaaaa1', true, 1);
+  const clientA = new InProcessMockAppServerClient(({ turnInfo, completeNow }) => {
+    if (completeNow) return { usage: { inputTokens: 100, outputTokens: 10 } };
+    if (turnInfo.stage === 'review' && turnInfo.index === 1) {
+      setTimeout(() => writeSprintPolicy(false), 25).unref?.();
+      return 600;
+    }
+    return 15;
+  });
+  await worker(jobA, runClock(clientA));
+  const resA = read(jobA);
+  const evA = readEvents(jobA);
+  assert.equal(resA.status, 'completed');
+  assert.equal(resA.codex_sprint?.active, false);
+  assert.equal(resA.settings.model, 'fixture-terra');
+  assert.equal(resA.settings.reasoning_effort, 'medium');
+  assert.equal(resA.settings.service_tier, 'default');
+  assert.equal(clientA.interrupts.length, 1);
+  assert.equal(clientA.turns.length, 3);
+  assert.deepEqual(clientA.turns.map(x => [x.stage, x.model, x.effort, x.serviceTier]), [
+    ['review', 'fixture-astra', 'max', 'fast'],
+    ['review', 'fixture-astra', 'medium', 'default'],
+    ['execute', 'fixture-terra', 'medium', 'default']
+  ]);
+  assert.ok(evA.some(e => e.type === 'bridge.sprint.review_interrupted'));
+  assert.ok(evA.some(e => e.type === 'bridge.sprint.transition' && e.direction === 'downgrade'));
+  assert.equal(resA.plan_review.attempts.length, 1, 'Interrupted review attempt must not pollute plan_review.attempts or loop_guard');
+
+  // Case B: OFF -> ON during stage=review interrupts cleanly, reruns review at max/fast, upgrades execute to fixture-astra
+  writeSprintPolicy(false);
+  writeCodexSnapshot(25);
+  const jobB = createQueuedJob('aaaaaaaaaaaaaaaaaaaaaaa2', false, 2);
+  const clientB = new InProcessMockAppServerClient(({ turnInfo, completeNow }) => {
+    if (completeNow) return { usage: { inputTokens: 100, outputTokens: 10 } };
+    if (turnInfo.stage === 'review' && turnInfo.index === 1) {
+      setTimeout(() => writeSprintPolicy(true), 25).unref?.();
+      return 600;
+    }
+    return 15;
+  });
+  await worker(jobB, runClock(clientB));
+  const resB = read(jobB);
+  const evB = readEvents(jobB);
+  assert.equal(resB.status, 'completed');
+  assert.equal(resB.codex_sprint?.active, true);
+  assert.equal(resB.codex_sprint?.upgraded_mid_job, true);
+  assert.equal(resB.settings.model, 'fixture-astra');
+  assert.equal(resB.settings.reasoning_effort, 'max');
+  assert.equal(resB.settings.service_tier, 'fast');
+  assert.equal(clientB.interrupts.length, 1);
+  assert.deepEqual(clientB.turns.map(x => [x.stage, x.model, x.effort, x.serviceTier]), [
+    ['review', 'fixture-astra', 'medium', 'default'],
+    ['review', 'fixture-astra', 'max', 'fast'],
+    ['execute', 'fixture-astra', 'max', 'fast']
+  ]);
+  assert.ok(evB.some(e => e.type === 'bridge.sprint.review_interrupted'));
+  assert.ok(evB.some(e => e.type === 'bridge.sprint.transition' && e.direction === 'upgrade'));
+
+  // Case C1: Cross-turn review -> execute ON -> OFF downgrade without interrupting completed review
+  writeSprintPolicy(true);
+  writeCodexSnapshot(25);
+  const jobC1 = createQueuedJob('aaaaaaaaaaaaaaaaaaaaaaa3', true, 3);
+  const clientC1 = new InProcessMockAppServerClient(({ turnInfo, completeNow }) => {
+    if (completeNow) {
+      if (turnInfo.stage === 'review') writeSprintPolicy(false);
+      return {};
+    }
+    return 10;
+  });
+  await worker(jobC1, runClock(clientC1));
+  const resC1 = read(jobC1);
+  assert.equal(resC1.status, 'completed');
+  assert.equal(clientC1.interrupts.length, 0);
+  assert.deepEqual(clientC1.turns.map(x => [x.stage, x.model, x.effort, x.serviceTier]), [
+    ['review', 'fixture-astra', 'max', 'fast'],
+    ['execute', 'fixture-terra', 'medium', 'default']
+  ]);
+  assert.ok(readEvents(jobC1).some(e => e.type === 'bridge.sprint.transition' && e.direction === 'downgrade'));
+
+  // Case C2: Cross-turn review -> execute OFF -> ON upgrade without interrupting completed review
+  writeSprintPolicy(false);
+  writeCodexSnapshot(25);
+  const jobC2 = createQueuedJob('aaaaaaaaaaaaaaaaaaaaaaa4', false, 4);
+  const clientC2 = new InProcessMockAppServerClient(({ turnInfo, completeNow }) => {
+    if (completeNow) {
+      if (turnInfo.stage === 'review') writeSprintPolicy(true);
+      return {};
+    }
+    return 10;
+  });
+  await worker(jobC2, runClock(clientC2));
+  const resC2 = read(jobC2);
+  assert.equal(resC2.status, 'completed');
+  assert.equal(clientC2.interrupts.length, 0);
+  assert.deepEqual(clientC2.turns.map(x => [x.stage, x.model, x.effort, x.serviceTier]), [
+    ['review', 'fixture-astra', 'medium', 'default'],
+    ['execute', 'fixture-astra', 'max', 'fast']
+  ]);
+  assert.equal(resC2.codex_sprint?.upgraded_mid_job, true);
+  assert.ok(readEvents(jobC2).some(e => e.type === 'bridge.sprint.transition' && e.direction === 'upgrade'));
+
+  // Case C3: Cross-turn 85% tier_adjust (fast -> default keeping top model + max)
+  writeSprintPolicy(true);
+  writeCodexSnapshot(25);
+  const jobC3 = createQueuedJob('aaaaaaaaaaaaaaaaaaaaaaa5', true, 5);
+  const clientC3 = new InProcessMockAppServerClient(({ turnInfo, completeNow }) => {
+    if (completeNow) {
+      if (turnInfo.stage === 'review') writeCodexSnapshot(85);
+      return {};
+    }
+    return 10;
+  });
+  await worker(jobC3, runClock(clientC3));
+  const resC3 = read(jobC3);
+  assert.equal(resC3.status, 'completed');
+  assert.equal(clientC3.interrupts.length, 0);
+  assert.deepEqual(clientC3.turns.map(x => [x.stage, x.model, x.effort, x.serviceTier]), [
+    ['review', 'fixture-astra', 'max', 'fast'],
+    ['execute', 'fixture-astra', 'max', 'default']
+  ]);
+  assert.equal(resC3.codex_sprint?.slowdown_active, true);
+  assert.ok(readEvents(jobC3).some(e => e.type === 'bridge.sprint.transition' && e.direction === 'tier_adjust'));
+
+  // Case C4: Flipping sprint during stage=execute must never interrupt in-flight execute turn
+  writeSprintPolicy(true);
+  writeCodexSnapshot(25);
+  const jobC4 = createQueuedJob('aaaaaaaaaaaaaaaaaaaaaaa6', true, 6);
+  const clientC4 = new InProcessMockAppServerClient(({ turnInfo, completeNow }) => {
+    if (completeNow) return {};
+    if (turnInfo.stage === 'execute') {
+      setTimeout(() => writeSprintPolicy(false), 20).unref?.();
+      return 80;
+    }
+    return 10;
+  });
+  await worker(jobC4, runClock(clientC4));
+  const resC4 = read(jobC4);
+  assert.equal(resC4.status, 'completed');
+  assert.equal(clientC4.interrupts.length, 0);
+  assert.equal(clientC4.turns.length, 2);
+  assert.equal(readEvents(jobC4).some(e => e.type === 'bridge.sprint.review_interrupted'), false);
+
+  // Case D: Rapid flip cap during stage=review allows at most 2 interrupts, then 3rd review runs cleanly and execute downgrades
+  writeSprintPolicy(true);
+  writeCodexSnapshot(25);
+  const jobD = createQueuedJob('aaaaaaaaaaaaaaaaaaaaaaa7', true, 7);
+  const clientD = new InProcessMockAppServerClient(({ turnInfo, completeNow }) => {
+    if (completeNow) return {};
+    if (turnInfo.stage === 'review') {
+      if (turnInfo.index === 1) {
+        setTimeout(() => writeSprintPolicy(false), 20).unref?.();
+        return 600;
+      }
+      if (turnInfo.index === 2) {
+        setTimeout(() => writeSprintPolicy(true), 20).unref?.();
+        return 600;
+      }
+      if (turnInfo.index === 3) {
+        setTimeout(() => writeSprintPolicy(false), 20).unref?.();
+        return 80;
+      }
+    }
+    return 10;
+  });
+  await worker(jobD, runClock(clientD));
+  const resD = read(jobD);
+  const evD = readEvents(jobD);
+  assert.equal(resD.status, 'completed');
+  assert.equal(clientD.interrupts.length, 2);
+  assert.equal(evD.filter(e => e.type === 'bridge.sprint.review_interrupted').length, 2);
+  assert.deepEqual(clientD.turns.map(x => [x.stage, x.model, x.effort, x.serviceTier]), [
+    ['review', 'fixture-astra', 'max', 'fast'],
+    ['review', 'fixture-astra', 'medium', 'default'],
+    ['review', 'fixture-astra', 'max', 'fast'],
+    ['execute', 'fixture-terra', 'medium', 'default']
+  ]);
+  assert.equal(resD.codex_sprint?.active, false);
+
+  // Case E1: Continuation OFF -> ON preserves original model (Prompt Cache) while upgrading max->high & fast
+  writeSprintPolicy(true);
+  writeCodexSnapshot(25);
+  const idE1 = 'aaaaaaaaaaaaaaaaaaaaaaa8';
+  const dirE1 = path.join(data, 'jobs', idE1);
+  const jobE1 = path.join(dirE1, 'job.json');
+  fs.mkdirSync(dirE1, { recursive: true });
+  const baseRouteE1 = { tier: 'standard', model: 'fixture-terra', source: 'task_tier' };
+  const payloadE1 = {
+    job_id: idE1,
+    topic_id: resA.topic_id,
+    parent_job_id: resA.job_id,
+    thread_id: resA.thread_id,
+    created_at: new Date(nowMs + 8000).toISOString(),
+    cwd: project,
+    status: 'queued',
+    stage: 'review',
+    attempt: 0,
+    attempts: [],
+    sandbox: 'danger-full-access',
+    timeout_seconds: 0,
+    prompt: '继续原会话完成补充验证',
+    request_context: { original_text: resA.request_context.original_text, followups: [] },
+    review_only: false,
+    review_route: { category: 'general', model: 'fixture-astra', source: 'default_review' },
+    execution_route: baseRouteE1,
+    sprint_baseline: {
+      execution_route: baseRouteE1,
+      model: 'fixture-terra',
+      reasoning_effort: 'medium',
+      explicit_model: false,
+      explicit_effort: false,
+      is_continuation: true
+    },
+    codex_sprint: undefined,
+    settings: {
+      ...baseSettings,
+      model: 'fixture-terra',
+      reasoning_effort: 'medium',
+      service_tier: 'default',
+      default_service_tier: 'default',
+      sprint_allow_review_only_execution: false
+    },
+    plan_review: { status: 'pending', plan_sha256: null, attempts: [] }
+  };
+  payloadE1.plan_review.plan_sha256 = reviewVersion(payloadE1);
+  save(jobE1, payloadE1);
+  const clientE1 = new InProcessMockAppServerClient(({ completeNow }) => (completeNow ? {} : 10));
+  await worker(jobE1, runClock(clientE1));
+  const resE1 = read(jobE1);
+  assert.equal(resE1.status, 'completed');
+  assert.equal(resE1.codex_sprint?.active, true);
+  assert.equal(resE1.codex_sprint?.upgraded_mid_job, true);
+  assert.equal(resE1.settings.model, 'fixture-terra');
+  assert.equal(resE1.settings.reasoning_effort, 'high');
+  assert.equal(resE1.settings.service_tier, 'fast');
+  assert.deepEqual(clientE1.turns.map(x => [x.stage, x.model, x.effort, x.serviceTier]), [
+    ['execute', 'fixture-terra', 'high', 'fast']
+  ]);
+
+  // Case E2: Quota cycle_reset during stage=review auto-disables sprint, interrupts review cleanly, and downgrades
+  writeSprintPolicy(true);
+  writeCodexSnapshot(25);
+  const jobE2 = createQueuedJob('aaaaaaaaaaaaaaaaaaaaaaa9', true, 9);
+  const clientE2 = new InProcessMockAppServerClient(({ turnInfo, completeNow }) => {
+    if (completeNow) return {};
+    if (turnInfo.stage === 'review' && turnInfo.index === 1) {
+      setTimeout(() => {
+        writeQuotaCache(quotaCachePath, {
+          codex_pacing: {
+            available: true,
+            window_active: true,
+            used_percent: 0,
+            remaining_percent: 100,
+            resets_at: new Date(nowMs + 7 * 24 * 3600000).toISOString(),
+            hours_until_reset: 168,
+            hard_limited: false,
+            exhausted: false,
+            band: 'balanced'
+          },
+          agy_usage: { available: true, window_5h: { total_tokens: 1000 }, window_7d: { total_tokens: 5000 } },
+          fetched_at: new Date(nowMs).toISOString()
+        });
+      }, 25).unref?.();
+      return 600;
+    }
+    return 15;
+  });
+  await worker(jobE2, runClock(clientE2));
+  const resE2 = read(jobE2);
+  const evE2 = readEvents(jobE2);
+  const persistedPolicyE2 = JSON.parse(fs.readFileSync(policyPath, 'utf8'));
+  assert.equal(resE2.status, 'completed');
+  assert.equal(clientE2.interrupts.length, 1);
+  assert.equal(persistedPolicyE2.codex_sprint.enabled, false);
+  assert.equal(persistedPolicyE2.codex_sprint.auto_disabled_reason, 'cycle_reset');
+  assert.deepEqual(clientE2.turns.map(x => [x.stage, x.model, x.effort, x.serviceTier]), [
+    ['review', 'fixture-astra', 'max', 'fast'],
+    ['review', 'fixture-astra', 'medium', 'default'],
+    ['execute', 'fixture-terra', 'medium', 'default']
+  ]);
+  assert.ok(evE2.some(e => e.type === 'bridge.sprint.review_interrupted'));
+  assert.ok(evE2.some(e => e.type === 'bridge.sprint.transition' && e.direction === 'downgrade' && e.reason === 'cycle_reset'));
+
+  // Case F1a: Legacy job without sprint_baseline downgrades cleanly ON -> OFF during review without breaking plan_sha256
+  writeSprintPolicy(true);
+  writeCodexSnapshot(25);
+  const idF1a = 'aaaaaaaaaaaaaaaaaaaaaa10';
+  const dirF1a = path.join(data, 'jobs', idF1a);
+  const jobF1a = path.join(dirF1a, 'job.json');
+  fs.mkdirSync(dirF1a, { recursive: true });
+  const payloadF1a = {
+    job_id: idF1a,
+    topic_id: idF1a,
+    created_at: new Date(nowMs + 10000).toISOString(),
+    cwd: project,
+    status: 'queued',
+    stage: 'review',
+    attempt: 0,
+    attempts: [],
+    sandbox: 'danger-full-access',
+    timeout_seconds: 0,
+    prompt: '历史无基线冲刺任务降级恢复',
+    request_context: { original_text: '测试历史无基线任务安全降级。', followups: [] },
+    review_only: false,
+    review_route: { category: 'general', model: 'fixture-astra', source: 'default_review' },
+    execution_route: { tier: 'standard', model: 'fixture-astra', sprint_override: true },
+    codex_sprint: {
+      active: true,
+      model: 'fixture-astra',
+      resolved_model: 'fixture-astra',
+      reasoning_effort: 'max',
+      effort_source: 'sprint',
+      effective_service_tier: 'fast',
+      slowdown_active: false,
+      slowdown_remaining_percent: 20
+    },
+    settings: {
+      ...baseSettings,
+      model: 'fixture-astra',
+      reasoning_effort: 'max',
+      service_tier: 'fast',
+      default_service_tier: 'default',
+      sprint_allow_review_only_execution: true
+    },
+    plan_review: { status: 'pending', plan_sha256: null, attempts: [] }
+  };
+  payloadF1a.plan_review.plan_sha256 = reviewVersion(payloadF1a);
+  save(jobF1a, payloadF1a);
+  const clientF1a = new InProcessMockAppServerClient(({ turnInfo, completeNow }) => {
+    if (completeNow) return {};
+    if (turnInfo.stage === 'review' && turnInfo.index === 1) {
+      setTimeout(() => writeSprintPolicy(false), 25).unref?.();
+      return 600;
+    }
+    return 15;
+  });
+  await worker(jobF1a, runClock(clientF1a));
+  const resF1a = read(jobF1a);
+  assert.equal(resF1a.status, 'completed');
+  assert.equal(resF1a.sprint_baseline?.execution_route?.model, 'fixture-astra');
+  assert.equal(resF1a.execution_route?.source, 'sprint_downgrade_fallback');
+  assert.equal(resF1a.settings.model, 'fixture-terra');
+  assert.deepEqual(clientF1a.turns.map(x => [x.stage, x.model, x.effort, x.serviceTier]), [
+    ['review', 'fixture-astra', 'max', 'fast'],
+    ['review', 'fixture-astra', 'medium', 'default'],
+    ['execute', 'fixture-terra', 'medium', 'default']
+  ]);
+
+  // Case F1b: Legacy continuation without sprint_baseline OFF -> ON preserves Prompt Cache without breaking plan_sha256
+  writeSprintPolicy(true);
+  writeCodexSnapshot(25);
+  const idF1b = 'aaaaaaaaaaaaaaaaaaaaaa11';
+  const dirF1b = path.join(data, 'jobs', idF1b);
+  const jobF1b = path.join(dirF1b, 'job.json');
+  fs.mkdirSync(dirF1b, { recursive: true });
+  const payloadF1b = {
+    job_id: idF1b,
+    topic_id: resA.topic_id,
+    parent_job_id: resA.job_id,
+    thread_id: resA.thread_id,
+    created_at: new Date(nowMs + 11000).toISOString(),
+    cwd: project,
+    status: 'queued',
+    stage: 'review',
+    attempt: 0,
+    attempts: [],
+    sandbox: 'danger-full-access',
+    timeout_seconds: 0,
+    prompt: '历史无基线续接任务在冲刺开启后继续',
+    request_context: { original_text: resA.request_context.original_text, followups: [] },
+    review_only: false,
+    review_route: { category: 'general', model: 'fixture-astra', source: 'default_review' },
+    execution_route: { tier: 'standard', model: 'fixture-terra', source: 'session_inherited' },
+    codex_sprint: undefined,
+    settings: {
+      ...baseSettings,
+      model: 'fixture-terra',
+      reasoning_effort: 'medium',
+      service_tier: 'default',
+      default_service_tier: 'default',
+      sprint_allow_review_only_execution: false
+    },
+    plan_review: { status: 'pending', plan_sha256: null, attempts: [] }
+  };
+  payloadF1b.plan_review.plan_sha256 = reviewVersion(payloadF1b);
+  save(jobF1b, payloadF1b);
+  const clientF1b = new InProcessMockAppServerClient(({ completeNow }) => (completeNow ? {} : 10));
+  await worker(jobF1b, runClock(clientF1b));
+  const resF1b = read(jobF1b);
+  assert.equal(resF1b.status, 'completed');
+  assert.equal(resF1b.sprint_baseline?.is_continuation, true);
+  assert.equal(resF1b.settings.model, 'fixture-terra');
+  assert.equal(resF1b.settings.reasoning_effort, 'high');
+  assert.equal(resF1b.settings.service_tier, 'fast');
+  assert.deepEqual(clientF1b.turns.map(x => [x.stage, x.model, x.effort, x.serviceTier]), [
+    ['execute', 'fixture-terra', 'high', 'fast']
+  ]);
+
+  // Case F2: reviewWrite violation during concurrent sprint_transition interrupt must halt as review_needs_evidence
+  writeSprintPolicy(true);
+  writeCodexSnapshot(25);
+  const jobF2 = createQueuedJob('aaaaaaaaaaaaaaaaaaaaaa12', true, 12);
+  const clientF2 = new InProcessMockAppServerClient(({ turnInfo, completeNow }) => {
+    if (completeNow) return {};
+    if (turnInfo.stage === 'review' && turnInfo.index === 1) {
+      setTimeout(() => writeSprintPolicy(false), 25).unref?.();
+      return 600;
+    }
+    return 15;
+  });
+  clientF2.onInterrupt = ({ threadId }) => {
+    clientF2.emit(threadId, 'item/completed', {
+      item: {
+        id: 'fc-1',
+        type: 'fileChange',
+        changes: [{ path: 'dirty.txt', kind: 'modify' }],
+        status: 'completed'
+      }
+    });
+  };
+  await worker(jobF2, runClock(clientF2));
+  const resF2 = read(jobF2);
+  assert.equal(resF2.status, 'review_needs_evidence');
+  assert.equal(resF2.stage, 'review_held');
+  assert.equal(clientF2.interrupts.length, 1);
+  assert.equal(clientF2.turns.length, 1);
+  assert.equal(clientF2.turns.some(x => x.stage === 'execute'), false);
+
+  // Case F3: Single-model downgrade without execution_models falls back cleanly to default_model
+  writeSprintPolicy(true);
+  writeCodexSnapshot(25);
+  const idF3 = 'aaaaaaaaaaaaaaaaaaaaaa13';
+  const dirF3 = path.join(data, 'jobs', idF3);
+  const jobF3 = path.join(dirF3, 'job.json');
+  fs.mkdirSync(dirF3, { recursive: true });
+  const { execution_models: _omitExecModels, ...singleBase } = baseSettings;
+  const payloadF3 = {
+    job_id: idF3,
+    topic_id: idF3,
+    created_at: new Date(nowMs + 13000).toISOString(),
+    cwd: project,
+    status: 'queued',
+    stage: 'review',
+    attempt: 0,
+    attempts: [],
+    sandbox: 'danger-full-access',
+    timeout_seconds: 0,
+    prompt: '单模型无分级映射场景冲刺降级',
+    request_context: { original_text: '验证无 execution_models 时回退 default_model。', followups: [] },
+    review_only: false,
+    review_route: { category: 'general', model: 'fixture-astra', source: 'default_review' },
+    execution_route: { tier: null, model: 'fixture-astra', sprint_override: true },
+    codex_sprint: {
+      active: true,
+      model: 'fixture-astra',
+      resolved_model: 'fixture-astra',
+      reasoning_effort: 'max',
+      effort_source: 'sprint',
+      effective_service_tier: 'fast',
+      slowdown_active: false,
+      slowdown_remaining_percent: 20
+    },
+    settings: {
+      ...singleBase,
+      model: 'fixture-astra',
+      default_model: 'fixture-terra',
+      reasoning_effort: 'max',
+      service_tier: 'fast',
+      default_service_tier: 'default',
+      sprint_allow_review_only_execution: true
+    },
+    plan_review: { status: 'pending', plan_sha256: null, attempts: [] }
+  };
+  payloadF3.plan_review.plan_sha256 = reviewVersion(payloadF3);
+  save(jobF3, payloadF3);
+  const clientF3 = new InProcessMockAppServerClient(({ turnInfo, completeNow }) => {
+    if (completeNow) return {};
+    if (turnInfo.stage === 'review' && turnInfo.index === 1) {
+      setTimeout(() => writeSprintPolicy(false), 25).unref?.();
+      return 600;
+    }
+    return 15;
+  });
+  await worker(jobF3, runClock(clientF3));
+  const resF3 = read(jobF3);
+  assert.equal(resF3.status, 'completed');
+  assert.equal(resF3.execution_route?.source, 'sprint_downgrade_fallback');
+  assert.equal(resF3.settings.model, 'fixture-terra');
+  assert.deepEqual(clientF3.turns.map(x => [x.stage, x.model, x.effort, x.serviceTier]), [
+    ['review', 'fixture-astra', 'max', 'fast'],
+    ['review', 'fixture-astra', 'medium', 'default'],
+    ['execute', 'fixture-terra', 'medium', 'default']
+  ]);
+
+  // Case F4: Explicit effort round-trip ON -> OFF -> ON restores original explicit max effort
+  writeSprintPolicy(true);
+  writeCodexSnapshot(25);
+  const idF4 = 'aaaaaaaaaaaaaaaaaaaaaa14';
+  const dirF4 = path.join(data, 'jobs', idF4);
+  const jobF4 = path.join(dirF4, 'job.json');
+  fs.mkdirSync(dirF4, { recursive: true });
+  const baseRouteF4 = { tier: 'standard', model: 'fixture-terra', source: 'task_tier' };
+  const payloadF4 = {
+    job_id: idF4,
+    topic_id: idF4,
+    created_at: new Date(nowMs + 14000).toISOString(),
+    cwd: project,
+    status: 'queued',
+    stage: 'review',
+    attempt: 0,
+    attempts: [],
+    sandbox: 'danger-full-access',
+    timeout_seconds: 0,
+    prompt: '显式推理档位往返切换保留验证',
+    request_context: { original_text: '验证显式 max 在降级后二次开启冲刺时可无损还原。', followups: [] },
+    review_only: false,
+    review_route: { category: 'general', model: 'fixture-astra', source: 'default_review' },
+    execution_route: { ...baseRouteF4, model: 'fixture-astra', sprint_override: true, source: 'codex_sprint' },
+    sprint_baseline: {
+      execution_route: baseRouteF4,
+      model: 'fixture-terra',
+      default_model: 'fixture-terra',
+      reasoning_effort: 'max',
+      explicit_model: false,
+      explicit_effort: true,
+      is_continuation: false
+    },
+    codex_sprint: {
+      active: true,
+      model: 'fixture-astra',
+      resolved_model: 'fixture-astra',
+      reasoning_effort: 'max',
+      effort_source: 'explicit',
+      effective_service_tier: 'fast',
+      slowdown_active: false,
+      slowdown_remaining_percent: 20
+    },
+    settings: {
+      ...baseSettings,
+      model: 'fixture-astra',
+      default_model: 'fixture-terra',
+      reasoning_effort: 'max',
+      service_tier: 'fast',
+      default_service_tier: 'default',
+      sprint_allow_review_only_execution: true
+    },
+    plan_review: { status: 'pending', plan_sha256: null, attempts: [] }
+  };
+  payloadF4.plan_review.plan_sha256 = reviewVersion(payloadF4);
+  save(jobF4, payloadF4);
+  const clientF4 = new InProcessMockAppServerClient(({ turnInfo, completeNow }) => {
+    if (completeNow) return {};
+    if (turnInfo.stage === 'review' && turnInfo.index === 1) {
+      setTimeout(() => writeSprintPolicy(false), 25).unref?.();
+      return 600;
+    }
+    if (turnInfo.stage === 'review' && turnInfo.index === 2) {
+      setTimeout(() => writeSprintPolicy(true), 25).unref?.();
+      return 600;
+    }
+    return 15;
+  });
+  await worker(jobF4, runClock(clientF4));
+  const resF4 = read(jobF4);
+  assert.equal(resF4.status, 'completed');
+  assert.equal(resF4.settings.model, 'fixture-astra');
+  assert.equal(resF4.settings.reasoning_effort, 'max');
+  assert.equal(resF4.settings.service_tier, 'fast');
+  assert.deepEqual(clientF4.turns.map(x => [x.stage, x.model, x.effort, x.serviceTier]), [
+    ['review', 'fixture-astra', 'max', 'fast'],
+    ['review', 'fixture-astra', 'high', 'default'],
+    ['review', 'fixture-astra', 'max', 'fast'],
+    ['execute', 'fixture-astra', 'max', 'fast']
+  ]);
+});

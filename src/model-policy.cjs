@@ -137,6 +137,20 @@ function validateJobModels(job, settings) {
   if (job.execution_route?.sprint_override && job.codex_sprint?.active !== true) {
     throw new ModelPolicyError('Sprint execution route override requires active codex_sprint metadata');
   }
+  if (job.codex_sprint?.active !== true && job.sprint_baseline?.execution_route?.model && job.execution_route?.model !== job.sprint_baseline.execution_route.model) {
+    let validDowngradeFallback = false;
+    if (job.codex_sprint?.active === false && job.execution_route?.source === 'sprint_downgrade_fallback') {
+      try {
+        assertExecution(settings, job.sprint_baseline.execution_route.model);
+        assertAvailable(settings, job.sprint_baseline.execution_route.model);
+      } catch {
+        validDowngradeFallback = true;
+      }
+    }
+    if (!validDowngradeFallback) {
+      throw new ModelPolicyError('Execution model diverges from saved sprint baseline outside active sprint');
+    }
+  }
   if (job.stage !== 'review') assertExecution(settings, job.settings.model, { allowSprintReviewOnly, allowSprintOverride });
   if (settings.execution_models && job.execution_route && job.execution_route.model !== job.settings.model) throw new ModelPolicyError('Saved execution model disagrees with its route');
   if (job.stage === 'review') {
