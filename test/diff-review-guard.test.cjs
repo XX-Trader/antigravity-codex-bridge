@@ -9,6 +9,7 @@ const {
   isSourceFile,
   isTestFile,
   isQuantStrategySourceFile,
+  isSubagentPayload,
   inspectWorkingTreeDiff,
   pickQuotaPreferredEngine,
   evaluateReviewPoolEligibility,
@@ -698,7 +699,11 @@ test('quant strategy and quant-project review packets + hooks include formula & 
     terminationReason: 'NO_TOOL_CALL'
   }, generalProjects, { policyPath, nowMs: BASE_NOW + 200 });
   assert.equal(generalStop.decision, 'continue');
-  assert.doesNotMatch(generalStop.reason, /公式与量化逻辑专项审校清单/);
+  assert.match(generalStop.reason, /BRIDGE_DIFF_REVIEW_GUARD/);
+  assert.doesNotMatch(generalBody, /公式与量化逻辑专项审校清单/);
+  assert.doesNotMatch(generalBody, /反一阶混合均值与实证交付契约完备性/);
+  assert.doesNotMatch(generalPrompt?.injectSteps?.[0]?.systemMessage?.systemMessage || '', /反一阶混合均值/);
+  assert.doesNotMatch(generalStop.reason, /反一阶混合均值/);
 
   // 2) Quant project touching a non-strategy file (review_category === 'quant', is_quant_strategy_change === false)
   //    -> conditional quant formula checklist MUST still be appended
@@ -722,6 +727,9 @@ test('quant strategy and quant-project review packets + hooks include formula & 
   assert.match(quantNonStrategyBody, /价格位置\/区间分位、市值、波动率/);
   assert.match(quantNonStrategyBody, /T0\/T1 时钟对齐与前瞻泄漏/);
   assert.match(quantNonStrategyBody, /未覆盖分支与反事实路径/);
+  assert.match(quantNonStrategyBody, /反一阶混合均值与实证交付契约完备性/);
+  assert.match(quantNonStrategyBody, /unfiltered_baseline_only/);
+  assert.match(quantNonStrategyBody, /以下 6 项/);
 
   // 3) Quant strategy factor file (does NOT match HIGH_RISK_PATH_RE, only QUANT_STRATEGY_EN_RE)
   fs.rmSync(path.join(project, 'src', 'router.js'));
@@ -757,6 +765,7 @@ test('quant strategy and quant-project review packets + hooks include formula & 
   assert.match(quantMsg, /公式与量化逻辑专项审校清单/);
   assert.match(quantMsg, /T0\/T1前瞻泄漏/);
   assert.match(quantMsg, /反事实少数派路径/);
+  assert.match(quantMsg, /反一阶混合均值（生态切片与真实案例\/交割单完备性）/);
   assert.match(quantMsg, /80 KiB 截断须定向补读/);
 
   const quantStop = stopHook({
@@ -771,6 +780,7 @@ test('quant strategy and quant-project review packets + hooks include formula & 
   assert.match(quantStop.reason, /src\/factors\/alpha_calc\.py/);
   assert.match(quantStop.reason, /公式与量化逻辑专项审校清单/);
   assert.match(quantStop.reason, /反事实少数派路径/);
+  assert.match(quantStop.reason, /反一阶混合均值（生态切片与真实案例\/交割单完备性）/);
   assert.match(quantStop.reason, /80 KiB 截断须定向补读/);
 });
 
@@ -1066,4 +1076,251 @@ test('diff-review reviewer selection prioritizes draining engine (<=24h) and hon
   });
   assert.match(pktClaudeDrain.recommended_reviewer, /pool-run --pool claude/);
   assert.match(pktClaudeDrain.recommended_reviewer, /≤24h清仓放宽至95%/);
+});
+
+test('only_when_codex_unavailable disables Stop pullback when Codex can review and auto-enables strong subagent when unavailable', t => {
+  const { project, data, transcriptPath, policyPath } = makeGitFixture(t);
+  const projects = [{ project, data, review_category: 'general' }];
+  saveAtomic(policyPath, {
+    schema: 1,
+    default_mode: 'auto',
+    diff_review: {
+      mode: 'auto',
+      only_when_codex_unavailable: true,
+      min_changed_lines: 40,
+      min_changed_files: 3,
+      max_pullbacks_per_diff: 1,
+      prefer_reviewer: 'auto'
+    }
+  });
+  const bigLines = Array.from({ length: 50 }, (_, i) => `export const f${i} = ${i};`).join('\n') + '\n';
+  fs.writeFileSync(path.join(project, 'src', 'app.js'), bigLines, 'utf8');
+  postToolHook({
+    conversationId: CONV_A,
+    workspacePaths: [project],
+    toolCall: { name: 'edit_file', args: { Path: path.join(project, 'src', 'app.js') } }
+  }, projects, { policyPath, nowMs: BASE_NOW });
+
+  // Seed a fresh shared quota-cache.json reporting Codex available (used_percent=20).
+  saveAtomic(path.join(data, 'quota-cache.json'), {
+    schema: 1,
+    fetched_at: new Date(BASE_NOW).toISOString(),
+    codex_pacing: { available: true, used_percent: 20, remaining_percent: 80, band: 'balanced' },
+    agy_usage: { available: true, buckets: {} }
+  });
+
+  // Codex available (codexExhausted=false and cache available=true) -> disabled by policy, no Stop pullback.
+  const stopAvailable = stopHook({
+    conversationId: CONV_A,
+    workspacePaths: [project],
+    transcriptPath,
+    terminationReason: 'NO_TOOL_CALL'
+  }, projects, { policyPath, codexExhausted: false, nowMs: BASE_NOW + 1000 });
+  assert.deepEqual(stopAvailable, {});
+
+  const { buildDiffReviewPromptGuidance } = require('../src/diff-review-guard.cjs');
+  const ctxStateFile = path.join(path.dirname(policyPath), 'context-guard-state.json');
+  const guidanceAvailable = buildDiffReviewPromptGuidance({
+    diff_review: { mode: 'auto', only_when_codex_unavailable: true }
+  }, CONV_A, { policyPath, scope: { project, data }, contextGuardStateFile: ctxStateFile, codexExhausted: false });
+  assert.equal(guidanceAvailable.enabled, false);
+  assert.equal(guidanceAvailable.source, 'codex_review_available');
+  assert.match(guidanceAvailable.line, /按需关闭/);
+
+  // Codex exhausted (codexExhausted=true) -> auto-enables strong subagent review Stop pullback.
+  const stopExhausted = stopHook({
+    conversationId: CONV_A,
+    workspacePaths: [project],
+    transcriptPath,
+    modelName: 'gemini-4-carbon-high',
+    terminationReason: 'NO_TOOL_CALL'
+  }, projects, { policyPath, codexExhausted: true, nowMs: BASE_NOW + 2000 });
+  assert.equal(stopExhausted.decision, 'continue');
+  assert.match(stopExhausted.reason, /BRIDGE_DIFF_REVIEW_GUARD/);
+  assert.match(stopExhausted.reason, /Independent Diff Reviewer/);
+
+  // Per-conversation explicit override auto_diff_review=true overrides even when Codex is available.
+  fs.writeFileSync(path.join(project, 'src', 'app.js'), bigLines + 'export const extra = 1;\n', 'utf8');
+  setConversationHandoffPrefs(ctxStateFile, CONV_A, { auto_diff_review: true }, BASE_NOW + 2500);
+  const stopForcedOn = stopHook({
+    conversationId: CONV_A,
+    workspacePaths: [project],
+    transcriptPath,
+    modelName: 'gemini-4-carbon-high',
+    terminationReason: 'NO_TOOL_CALL'
+  }, projects, { policyPath, contextGuardStateFile: ctxStateFile, codexExhausted: false, nowMs: BASE_NOW + 3000 });
+  assert.equal(stopForcedOn.decision, 'continue');
+  assert.match(stopForcedOn.reason, /BRIDGE_DIFF_REVIEW_GUARD/);
+});
+
+test('diff-review-guard skips subagent payloads and tracks edited git worktree root instead of dirty main repo', t => {
+  const { root, project, data, transcriptPath, policyPath, git } = makeGitFixture(t);
+  const projects = [{ project, data, review_category: 'general' }];
+  const stateFile = path.join(path.dirname(policyPath), 'diff-review-state.json');
+
+  // Create a clean subagent transcript (first line SYSTEM_MESSAGE / SYSTEM_SDK).
+  const subTranscript = path.join(root, 'sub-transcript.jsonl');
+  fs.writeFileSync(subTranscript, [
+    JSON.stringify({ step_index: 0, source: 'SYSTEM_SDK', type: 'SYSTEM_MESSAGE', content: 'subagent brief' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'done' })
+  ].join('\n') + '\n', 'utf8');
+
+  assert.equal(isSubagentPayload({ parentConversationId: CONV_A }), true);
+  assert.equal(isSubagentPayload({ agentId: 'worker-1' }), true);
+  assert.equal(isSubagentPayload({ conversationId: 'sub-1', rootConversationId: CONV_A }), true);
+  assert.equal(isSubagentPayload({ conversationId: 'sub-1', transcriptPath: subTranscript }), true);
+  assert.equal(isSubagentPayload({ conversationId: CONV_A, transcriptPath }), false);
+
+  // Make main repo dirty (>40 lines).
+  fs.writeFileSync(path.join(project, 'src', 'app.js'), Array.from({ length: 60 }, (_, i) => `export const dirty${i} = ${i};`).join('\n') + '\n', 'utf8');
+
+  // Subagent writes and stops -> neither records state nor pulls back.
+  const subRec = recordDiffReviewActivity({
+    conversationId: '66666666-6666-6666-6666-666666666666',
+    transcriptPath: subTranscript,
+    toolCall: { name: 'edit_file', args: { Path: path.join(project, 'src', 'app.js') } }
+  }, { project, data }, {}, { policyPath, diffReviewStateFile: stateFile, nowMs: BASE_NOW });
+  assert.equal(subRec.recorded, false);
+  const subStop = stopHook({
+    conversationId: '66666666-6666-6666-6666-666666666666',
+    workspacePaths: [project],
+    transcriptPath: subTranscript,
+    terminationReason: 'NO_TOOL_CALL'
+  }, projects, { policyPath, diffReviewStateFile: stateFile, nowMs: BASE_NOW + 100 });
+  assert.deepEqual(subStop, {});
+
+  // Real git worktree: create a clean secondary worktree while main repo stays dirty.
+  const wtDir = path.join(root, 'wt-clean');
+  git('worktree', 'add', '-b', 'feat-wt', wtDir);
+  t.after(() => {
+    spawnSync('git', ['-C', project, 'worktree', 'remove', '--force', wtDir], { encoding: 'utf8', windowsHide: true });
+  });
+  const wtFile = path.join(wtDir, 'src', 'app.js');
+  fs.writeFileSync(wtFile, 'const a = 1;\nconst smallEdit = 2;\n', 'utf8');
+
+  // Root conversation edits the CLEAN worktree -> last_written_root points to wtDir, so Stop skips dirty main repo!
+  const recWt = recordDiffReviewActivity({
+    conversationId: CONV_A,
+    workspacePaths: [project],
+    transcriptPath,
+    toolCall: { name: 'edit_file', args: { Path: wtFile } }
+  }, { project, data }, {}, { policyPath, diffReviewStateFile: stateFile, nowMs: BASE_NOW + 200 });
+  assert.equal(recWt.recorded, true);
+  assert.equal(fs.realpathSync(recWt.last_written_root), fs.realpathSync(wtDir));
+
+  const stopOnCleanWt = stopHook({
+    conversationId: CONV_A,
+    workspacePaths: [project],
+    transcriptPath,
+    terminationReason: 'NO_TOOL_CALL'
+  }, projects, { policyPath, diffReviewStateFile: stateFile, nowMs: BASE_NOW + 300 });
+  assert.deepEqual(stopOnCleanWt, {});
+
+  // Now make the worktree itself exceed threshold -> Stop triggers targeting wtDir, NOT dirty main repo!
+  fs.writeFileSync(wtFile, Array.from({ length: 55 }, (_, i) => `export const wt${i} = ${i};`).join('\n') + '\n', 'utf8');
+  const stopOnDirtyWt = stopHook({
+    conversationId: CONV_A,
+    workspacePaths: [project],
+    transcriptPath,
+    terminationReason: 'NO_TOOL_CALL'
+  }, projects, { policyPath, diffReviewStateFile: stateFile, nowMs: BASE_NOW + 400 });
+  assert.equal(stopOnDirtyWt.decision, 'continue');
+  const wtDirFwd = fs.realpathSync(wtDir).replace(/\\/g, '/');
+  assert.ok(stopOnDirtyWt.reason.includes(wtDirFwd), `Expected worktree path ${wtDirFwd} in reason: ${stopOnDirtyWt.reason}`);
+
+  // P1-4: Subagent transcript with >6KB first line must still be recognized as subagent.
+  const longSubTranscript = path.join(root, 'sub-long-transcript.jsonl');
+  fs.writeFileSync(longSubTranscript, JSON.stringify({
+    step_index: 0,
+    source: 'SYSTEM_SDK',
+    type: 'SYSTEM_MESSAGE',
+    content: 'x'.repeat(6500)
+  }) + '\n', 'utf8');
+  assert.equal(isSubagentPayload({ conversationId: 'sub-long', transcriptPath: longSubTranscript }), true);
+
+  // P1-1: Writing to an unrelated external git repo MUST NOT overwrite last_written_root or mask dirty project.
+  const foreignRepo = path.join(root, 'foreign-repo');
+  fs.mkdirSync(foreignRepo, { recursive: true });
+  spawnSync('git', ['-C', foreignRepo, 'init'], { encoding: 'utf8', windowsHide: true });
+  spawnSync('git', ['-C', foreignRepo, 'config', 'user.email', 'test@example.com'], { encoding: 'utf8', windowsHide: true });
+  spawnSync('git', ['-C', foreignRepo, 'config', 'user.name', 'Test User'], { encoding: 'utf8', windowsHide: true });
+  const foreignFile = path.join(foreignRepo, 'helper.js');
+  fs.writeFileSync(foreignFile, 'export const f = 1;\n', 'utf8');
+  spawnSync('git', ['-C', foreignRepo, 'add', '.'], { encoding: 'utf8', windowsHide: true });
+  spawnSync('git', ['-C', foreignRepo, 'commit', '-m', 'init foreign'], { encoding: 'utf8', windowsHide: true });
+
+  const foreignRec = recordDiffReviewActivity({
+    conversationId: CONV_A,
+    workspacePaths: [project],
+    transcriptPath,
+    toolCall: { name: 'edit_file', args: { Path: foreignFile } }
+  }, { project, data }, {}, { policyPath, diffReviewStateFile: stateFile, nowMs: BASE_NOW + 500 });
+  assert.equal(foreignRec.recorded, false);
+  assert.equal(foreignRec.reason, 'foreign_repo_write');
+
+  // Verify CONV_A's last_written_root is still wtDir (not foreignRepo).
+  const stateAfterForeign = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(fs.realpathSync(stateAfterForeign.conversations[CONV_A].last_written_root), fs.realpathSync(wtDir));
+
+  // P1-5: When Codex quota is unavailable (available:false) or snapshot throws inside stopHook, only_when_codex_unavailable must fail-safe (stay enabled).
+  const p15StateFile = path.join(path.dirname(policyPath), 'diff-review-p15.json');
+  saveAtomic(policyPath, {
+    schema: 1,
+    default_mode: 'auto',
+    diff_review: {
+      mode: 'auto',
+      only_when_codex_unavailable: true,
+      min_changed_lines: 40,
+      min_changed_files: 3,
+      max_pullbacks_per_diff: 1,
+      prefer_reviewer: 'auto'
+    }
+  });
+  const p15Conv = '77777777-7777-7777-7777-777777777777';
+  recordDiffReviewActivity({
+    conversationId: p15Conv,
+    workspacePaths: [project],
+    transcriptPath,
+    toolCall: { name: 'edit_file', args: { Path: path.join(project, 'src', 'app.js') } }
+  }, { project, data }, {}, { policyPath, diffReviewStateFile: p15StateFile, nowMs: BASE_NOW + 600 });
+  const stopOnUnavailable = evaluateDiffReviewStopGate({
+    conversationId: p15Conv,
+    workspacePaths: [project],
+    transcriptPath,
+    modelName: 'gemini-4-carbon-high',
+    terminationReason: 'NO_TOOL_CALL'
+  }, projects, {
+    review_category: 'general',
+    diff_review: { mode: 'auto', only_when_codex_unavailable: true, min_changed_lines: 40, min_changed_files: 3, max_pullbacks_per_diff: 1, prefer_reviewer: 'auto' }
+  }, {
+    policyPath,
+    diffReviewStateFile: p15StateFile,
+    codexPacing: { available: false },
+    nowMs: BASE_NOW + 700
+  });
+  assert.equal(stopOnUnavailable.decision, 'continue');
+  assert.match(stopOnUnavailable.reason, /BRIDGE_DIFF_REVIEW_GUARD/);
+
+  const p15ThrowConv = '88888888-8888-8888-8888-888888888888';
+  recordDiffReviewActivity({
+    conversationId: p15ThrowConv,
+    workspacePaths: [project],
+    transcriptPath,
+    toolCall: { name: 'edit_file', args: { Path: path.join(project, 'src', 'app.js') } }
+  }, { project, data }, {}, { policyPath, diffReviewStateFile: p15StateFile, nowMs: BASE_NOW + 750 });
+  // Passing a non-string cachePath forces resolveSharedQuotaSnapshot to throw inside stopHook's try/catch.
+  const stopOnQuotaThrow = stopHook({
+    conversationId: p15ThrowConv,
+    workspacePaths: [project],
+    transcriptPath,
+    modelName: 'gemini-4-carbon-high',
+    terminationReason: 'NO_TOOL_CALL'
+  }, projects, {
+    policyPath,
+    diffReviewStateFile: p15StateFile,
+    cachePath: { invalid: true },
+    nowMs: BASE_NOW + 800
+  });
+  assert.equal(stopOnQuotaThrow.decision, 'continue');
+  assert.match(stopOnQuotaThrow.reason, /BRIDGE_DIFF_REVIEW_GUARD/);
 });

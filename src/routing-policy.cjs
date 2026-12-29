@@ -531,6 +531,9 @@ function parsePolicy(raw) {
     if (typeof raw.diff_review.prefer_reviewer === 'string' && DIFF_REVIEWER_PREFS.has(raw.diff_review.prefer_reviewer.trim().toLowerCase())) {
       dr.prefer_reviewer = raw.diff_review.prefer_reviewer.trim().toLowerCase();
     }
+    if (raw.diff_review.only_when_codex_unavailable !== undefined) {
+      dr.only_when_codex_unavailable = Boolean(raw.diff_review.only_when_codex_unavailable);
+    }
     policy.diff_review = dr;
   }
   if (raw.external_claude && typeof raw.external_claude === 'object' && !Array.isArray(raw.external_claude)) {

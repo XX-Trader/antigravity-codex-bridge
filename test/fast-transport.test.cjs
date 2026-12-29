@@ -126,6 +126,26 @@ test('codex-prompt builds contract-equivalent exec args, instructions, app-serve
   assert.match(reviewInstr, /初始文件清单不是禁改白名单/);
   assert.match(reviewInstr, /用户原始需求文本/);
   assert.match(reviewInstr, /后续补充要求/);
+  assert.doesNotMatch(reviewInstr, /量化专项审校补充（review_category=quant）/);
+
+  // Quant review stage injects anti-pooled-mean & blotter audit requirement; execute stage does not.
+  const quantReviewInstr = buildCodexInstruction(
+    { ...baseJob, review_route: { category: 'quant', model: 'review-only-m' } },
+    jobFile
+  );
+  assert.match(quantReviewInstr, /量化专项审校补充（review_category=quant）/);
+  assert.match(quantReviewInstr, /unfiltered_baseline_only/);
+  assert.match(quantReviewInstr, /生态切片及可抽查真实交割单\/案例清单/);
+  const quantExecInstr = buildCodexInstruction(
+    {
+      ...baseJob,
+      stage: 'execute',
+      review_route: { category: 'quant', model: 'review-only-m' },
+      plan_review: { status: 'approved', plan_sha256: 'deadbeef' }
+    },
+    jobFile
+  );
+  assert.doesNotMatch(quantExecInstr, /量化专项审校补充（review_category=quant）/);
 
   // Review-only model entering execute stage must throw.
   assert.throws(
@@ -159,6 +179,84 @@ test('codex-prompt builds contract-equivalent exec args, instructions, app-serve
   assert.match(sharedInstr, /-BackgroundJob '/);
   const isolatedInstr = buildCodexInstruction(execJob, jobFile, { sharedAppServer: false });
   assert.doesNotMatch(isolatedInstr, /-BackgroundJob '/);
+});
+
+test('codex-prompt and invoke-codex.ps1 omit UTF-8 BOM and emit identical instructions across review, quant, execute, and case-variant inputs', t => {
+  const { root } = makeRoot(t, 'dual-entry-');
+  const invokePs1 = fs.realpathSync.native(path.resolve(__dirname, '..', 'src', 'invoke-codex.ps1'));
+  const psHead = fs.readFileSync(invokePs1).subarray(0, 3);
+  assert.equal(psHead.equals(Buffer.from([0xef, 0xbb, 0xbf])), false, 'invoke-codex.ps1 must not contain UTF-8 BOM');
+
+  const pwshBin = process.env.CODEX_EXECUTOR_PWSH || 'pwsh.exe';
+  const psHomeProbe = spawnSync(pwshBin, ['-NoProfile', '-Command', "Write-Output (Join-Path $PSHOME 'pwsh.exe')"], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 15000
+  });
+  assert.equal(psHomeProbe.status, 0, psHomeProbe.stderr);
+  const psCommandShell = String(psHomeProbe.stdout || '').trim();
+
+  const stubJs = path.join(root, 'capture-stub.js');
+  const stubCmd = path.join(root, 'capture-stub.cmd');
+  const capturedOut = path.join(root, 'captured-stdin.txt');
+  fs.writeFileSync(
+    stubJs,
+    "const fs = require('node:fs');\nconst chunks = [];\nprocess.stdin.on('data', c => chunks.push(c));\nprocess.stdin.on('end', () => { fs.writeFileSync(process.env.CAPTURE_OUT_FILE, Buffer.concat(chunks)); process.exit(0); });\n",
+    'utf8'
+  );
+  fs.writeFileSync(stubCmd, `@echo off\r\n"${process.execPath}" "${stubJs}" %*\r\n`, 'utf8');
+
+  const cases = [
+    { name: 'general_review', stage: 'review', category: 'general', plan_review: { status: 'pending', plan_sha256: 'deadbeef' } },
+    { name: 'quant_review', stage: 'review', category: 'quant', plan_review: { status: 'pending', plan_sha256: 'deadbeef' } },
+    { name: 'execute_quant', stage: 'execute', category: 'quant', plan_review: { status: 'approved', plan_sha256: 'deadbeef' } },
+    { name: 'case_variant_review_quant', stage: ' ReViEw ', category: ' QuAnT ', plan_review: { status: 'pending', plan_sha256: 'deadbeef' } }
+  ];
+
+  for (const tc of cases) {
+    const jobDir = path.join(root, 'jobs', tc.name);
+    fs.mkdirSync(jobDir, { recursive: true });
+    const jobFile = path.join(jobDir, 'job.json');
+    const job = {
+      job_id: 'aaaaaaaaaaaaaaaaaaaaaaaa',
+      topic_id: 'aaaaaaaaaaaaaaaaaaaaaaaa',
+      cwd: root,
+      sandbox: 'danger-full-access',
+      stage: tc.stage,
+      attempt: 1,
+      timeout_seconds: 0,
+      prompt: `测试双入口对齐: ${tc.name}`,
+      request_context: { original_text: '用户原始需求文本', followups: [{ text: '补充约束一条' }] },
+      plan_review: tc.plan_review,
+      review_route: { category: tc.category, model: 'review-only-m' },
+      settings: {
+        entry: stubCmd,
+        data: root,
+        pwsh: psCommandShell,
+        model: 'exec-m',
+        reasoning_effort: 'medium',
+        review_only_models: ['review-only-m']
+      }
+    };
+    fs.writeFileSync(jobFile, JSON.stringify(job), 'utf8');
+    if (fs.existsSync(capturedOut)) fs.rmSync(capturedOut);
+
+    const run = spawnSync(pwshBin, ['-NoProfile', '-File', invokePs1, '-RequestPath', jobFile], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 30000,
+      env: { ...process.env, CAPTURE_OUT_FILE: capturedOut }
+    });
+    assert.equal(run.status, 0, `${tc.name} pwsh failed: ${run.stderr}`);
+
+    const psText = fs.readFileSync(capturedOut, 'utf8').replace(/\r\n/g, '\n').replace(/\n$/, '');
+    const jsText = buildCodexInstruction(job, jobFile, {
+      commandShell: psCommandShell,
+      invokeScriptPath: invokePs1
+    }).replace(/\r\n/g, '\n');
+
+    assert.equal(psText, jsText, `JS vs PS1 mismatch on case ${tc.name}`);
+  }
 });
 
 test('background resolveStartJobFile strictly contains explicit --job within CODEX_EXECUTOR_BACKGROUND_ROOT', t => {

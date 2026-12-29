@@ -703,7 +703,11 @@ function stopHook(payload, projects, options = {}) {
     if (scopes.length && options.codexExhausted === undefined) {
       stopCodexExhausted = codexIsExhausted(snap.codexPacing);
     }
-  } catch {}
+  } catch {
+    if (scopes.length && options.codexExhausted === undefined) {
+      stopCodexExhausted = true;
+    }
+  }
   const diffReply = evaluateDiffReviewStopGate(payload, activeScopes, stopProjectPolicy, {
     ...options,
     policyPath,

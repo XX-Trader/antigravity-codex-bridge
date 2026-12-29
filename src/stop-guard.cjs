@@ -21,7 +21,8 @@ const USER_WAIT_OR_QUESTION_RE = new RegExp([
   '请(?:你|您)?(?:确认|决定|选择|告知|回复|提供|授权|批准|拍板|指示|说明|补充|反馈|先看|评估|指定)',
   '需要(?:你|您)(?:确认|决定|选择|授权|批准|回复|提供|处理|拍板)',
   '等待(?:你|您|用户)(?:的)?(?:确认|决定|回复|选择|输入|授权|指示|处理)',
-  '(?:当前)?已暂停[^\\n]{0,20}(?:等待|待)(?:你|您|用户|人工)|暂不(?:执行|修改|动手|继续)|没有直接(?:修改|改动|执行)|等待人工|交由人工|交人工处理',
+  '(?:当前)?已暂停(?:在|于)?[^，。！？?\\n]{0,28}(?:确认|决定|审批|拍板|签核|选择|等待|待(?:你|您|用户|人工|确认|决定|回复|拍板|批准|授权)|等(?:你|您)|人工)|暂不(?:执行|修改|动手|继续)|没有直接(?:修改|改动|执行)|等待人工|交由人工|交人工处理',
+  '等(?:你|您)[^，。！？?\\n]{0,24}(?:确认|决定|确定|回复|选择|拍板|定一下|告知|指示|授权|批准)',
   '是否(?:需要|要|继续|允许|同意|采用|按此|改为|直接|先)',
   '你(?:希望|想要|倾向|看|觉得)[^\\n]{0,40}[？?]',
   '(?:选哪|怎么处理|要不要|可不可以|行不行|好不好|可以吗|对吗|行吗)[^\\n]{0,12}[？?]',
@@ -29,7 +30,7 @@ const USER_WAIT_OR_QUESTION_RE = new RegExp([
 ].join('|'), 'i');
 
 // Conditional phrases ("if you confirm, I'll start fixing...") are proposals, not false starts.
-const CONDITIONAL_PROMISE_RE = /(?:如果|假如|若(?:你|您)?(?:确认|同意|需要|允许|选择)|一旦|待(?:你|您)?(?:确认|回复|批准|决定)|确认后|同意后|批准后|等你(?:确认|回复)|(?:\bif\s+you\s+(?:confirm|approve|agree|want|prefer)\b|\bonce\s+you\s+(?:confirm|approve)\b))/i;
+const CONDITIONAL_PROMISE_RE = /(?:如果|假如|若(?:你|您)?(?:确认|同意|需要|允许|选择)|一旦|待(?:你|您)?(?:确认|回复|批准|决定)|确认后|同意后|批准后|等你(?:确认|回复)|(?<![为帮给替对向])(?:你|您)[^，。！？?\n]{0,36}(?:确认|同意|批准|拍板|决定|选择|定一下)[^，。！？?\n]{0,24}(?:的话|(?<![然随最以背])后|之后)|(?<![为帮给替对向])(?:你|您)[^，。！？?\n]{1,42}(?:(?<![然随最以背])后|之后|完后|完毕后|的话)[，,\s]*(?:我)?(?:就|再|会|将|立刻|立即|马上|直接)|(?:\bif\s+you\s+(?:confirm|approve|agree|want|prefer)\b|\bonce\s+you\s+(?:confirm|approve)\b))/i;
 
 // Instructions telling the user what they can run ("现在直接运行 npm test 即可验证") are not agent self-promises.
 const USER_INSTRUCTION_RE = /(?:(?:你|您)(?:可以|可直接|现在可|只需|只需要|先)|(?:即可|就可以|就能|就行了|就可以了)[^？?\n]{0,12}[。！!]?\s*$|\byou\s+can\s+(?:now\s+)?(?:run|start|execute|test)\b)/i;
@@ -40,6 +41,21 @@ const IMMEDIATE_ACTION_ZH_RE = /(?:^|[。！!\n\r；;，,])\s*(?:我)?(?:现在|
 const CLOSING_ACTION_ZH_RE = /(?:^|[。！!\n\r；;])\s*(?:我将|我会|我先|先去|先来|直接开始|马上开始|立刻开始|立即开始)\s*(?:读取|查看|检查|核查|排查|定位|修复|修改|执行|运行|测试|补证|续接|派发|处理|核对|验证|实施|推进)[^？?\n]{0,80}[。！!]?\s*$/;
 
 const IMMEDIATE_ACTION_EN_RE = /(?:^|[.!\n\r;])\s*(?:(?:now[,\s]+)?(?:i(?:'ll| will| am going to|'m going to)|let me)|now)\s+(?:immediately\s+|now\s+)?(?:start|begin|starting|beginning|read|reading|inspect|inspecting|check|checking|verify|verifying|fix|fixing|edit|editing|update|updating|implement|implementing|run|running|execute|executing|resume|resuming|dispatch|dispatching|investigate|investigating)\b[^?\n]{0,100}[.!]?\s*$/i;
+
+// Long-running services (backend/dev servers, daemons, tunnels) may be intentionally detached and left running.
+const LONG_RUNNING_SERVICE_RE = /(?:(?:后端|前端|本地|开发|预览|Web|HTTP|API|MCP|RPC|Vite|Next|Webpack|Uvicorn|FastAPI|Flask|Django|Express|Node|Nginx|Redis|MySQL|Docker|SSH|代理|隧道|网关)\s*(?:服务|服务器|守护进程|后端|前端|监听|隧道)|(?:dev\s*server|backend\s*server|local\s*server|web\s*server|http\s*server|preview\s*server|daemon|watcher|uvicorn|fastapi|vite|localhost:\d+|127\.0\.0\.1:\d+|0\.0\.0\.0:\d+|监听端口|端口\s*\d{2,5}))/i;
+
+const LONG_RUNNING_SERVICE_CONTEXT_RE = /(?:启动|运行|监听|访问|预览|就绪|localhost:\d+|127\.0\.0\.1:\d+|0\.0\.0\.0:\d+|端口\s*\d{2,5})/i;
+
+const FINITE_WORK_NOUN_RE = /(?:单元测试|单测|全量重跑|重跑|跑批|回测|门禁|复审|审校|审查|规划模式|enter_plan_mode|校验|比对|扫描|修复|核对|同步|清洗|迁移|构建|编译|打包|部署|采集|拉取|导出|导库|导入)/i;
+
+const FALSE_BACKGROUND_ZH_RE = /(?:现在|目前|当前)?(?:已在|正在)后台(?:同步|串行|并行|继续)?(?:运行|执行|跑|重跑|跑批|启动|拉起|处理|推进)|(?:当前|目前)?后台(?:任务|跑批|进程)?正在(?:顺序|同步|串行|并行|继续)?(?:运行|执行|跑|重跑|推进|处理)|(?:现已|当前已|已经)(?:在后台)?(?:重新)?启动[^。！？?\n]{0,45}(?:跑批|重跑|单元测试|单测|回测|流水线|复审|审校)[^。！？?\n]{0,45}(?:等待|完成后|跑完后|收尾后)|正在等待[^。！？?\n]{0,45}(?:完成|结束|收尾|回传|返回|结果|复审|审校)/;
+
+const FALSE_IN_PROGRESS_ZH_RE = /(?:^|[。！!\n\r；;])\s*(?:[-*•]\s*)?(?:下一步\s*[：:]\s*)?(?:目前|当前|现在)?正在(?:进入规划模式|调用\s*enter_plan_mode|进入\s*`?enter_plan_mode`?|执行[^。！？?\n]{0,35}(?:校验|比对|扫描|测试|重跑|跑批|修复|核对))/i;
+
+const FALSE_BACKGROUND_EN_RE = /(?:(?:now|currently)\s+running\s+(?:in\s+the\s+background|tests|the\s+rerun|the\s+batch)|waiting\s+for\s+(?:the\s+)?(?:[a-z]+\s+){0,2}(?:background|rerun|tests?|review|batch)(?:\s+(?:task|job|run|review|tests?))?\s+to\s+(?:finish|complete))/i;
+
+const ALREADY_COMPLETED_TAIL_RE = /(?:^|[。！!\n\r；;，,])\s*(?:目前|现在|现)?(?:已全部完成|均已完成|全部通过|已修复并全部通过|已结束|已停止)[。！!]?\s*$/;
 
 function defaultStopGuardStatePath(policyPath, scope) {
   if (policyPath) return path.join(path.dirname(policyPath), 'stop-guard-state.json');
@@ -172,9 +188,22 @@ function readLastTurnFromTranscript(transcriptPath, maxTailBytes = DEFAULT_MAX_T
   }
   if (!lastPlanner) return null;
 
+  let lastWakeupStep = null;
+  for (let i = turnRows.length - 1; i >= 0; i--) {
+    const r = turnRows[i];
+    if (r?.type === 'SYSTEM_MESSAGE' && typeof r.content === 'string') {
+      if (r.content.includes('Stop hook blocked termination')) continue;
+      if (r.content.includes('[Message] timestamp=') && r.content.includes('sender=')) {
+        lastWakeupStep = Number.isInteger(r.step_index) ? r.step_index : null;
+        break;
+      }
+    }
+  }
+
   return {
     lastUser,
     lastPlanner,
+    lastWakeupStep,
     hasToolCalls: Array.isArray(lastPlanner.tool_calls) && lastPlanner.tool_calls.length > 0,
     content: typeof lastPlanner.content === 'string' ? lastPlanner.content : ''
   };
@@ -262,6 +291,54 @@ function detectPrematureActionPromise(rawContent) {
   return { matched: false, reason: 'no_action_promise' };
 }
 
+function detectFalseInProgressClaim(rawContent) {
+  const cleaned = normalizeTail(rawContent);
+  if (!cleaned) return { matched: false, reason: 'empty' };
+
+  const lines = cleaned.split('\n').map(l => l.trim()).filter(Boolean);
+  if (!lines.length) return { matched: false, reason: 'empty' };
+
+  const lastLine = lines[lines.length - 1];
+  if (/[？?]\s*$/.test(lastLine)) {
+    return { matched: false, reason: 'ends_with_question' };
+  }
+
+  const closingWindow = lines.slice(-2).join('\n').slice(-260);
+  if (USER_WAIT_OR_QUESTION_RE.test(closingWindow)) {
+    return { matched: false, reason: 'waiting_for_user' };
+  }
+  if (CONDITIONAL_PROMISE_RE.test(closingWindow)) {
+    return { matched: false, reason: 'conditional_proposal' };
+  }
+  if (LONG_RUNNING_SERVICE_RE.test(closingWindow) && LONG_RUNNING_SERVICE_CONTEXT_RE.test(closingWindow) && !FINITE_WORK_NOUN_RE.test(closingWindow)) {
+    return { matched: false, reason: 'long_running_service_exempt' };
+  }
+  if (USER_INSTRUCTION_RE.test(closingWindow)) {
+    return { matched: false, reason: 'user_instruction' };
+  }
+  if (ALREADY_COMPLETED_TAIL_RE.test(closingWindow)) {
+    return { matched: false, reason: 'already_completed' };
+  }
+
+  for (const [label, regex] of [
+    ['false_background_zh', FALSE_BACKGROUND_ZH_RE],
+    ['false_in_progress_zh', FALSE_IN_PROGRESS_ZH_RE],
+    ['false_background_en', FALSE_BACKGROUND_EN_RE]
+  ]) {
+    const match = closingWindow.match(regex);
+    if (match) {
+      return {
+        matched: true,
+        kind: 'false_background',
+        pattern: label,
+        excerpt: closingWindow.slice(-140).trim()
+      };
+    }
+  }
+
+  return { matched: false, reason: 'no_false_background' };
+}
+
 function evaluateStopGuard(payload, scopes, projectPolicy, options = {}) {
   const nowMs = options.nowMs ?? Date.now();
   const convId = payload?.conversationId || '';
@@ -305,9 +382,19 @@ function evaluateStopGuard(payload, scopes, projectPolicy, options = {}) {
     );
   }
 
-  const detected = detectPrematureActionPromise(turn.content);
+  const promiseDetected = detectPrematureActionPromise(turn.content);
+  let detected = promiseDetected;
+  let allowReason = promiseDetected.reason || 'no_action_promise';
+  if (!detected.matched && payload?.fullyIdle === true) {
+    const falseBgDetected = detectFalseInProgressClaim(turn.content);
+    if (falseBgDetected.matched) {
+      detected = falseBgDetected;
+    } else if (['long_running_service_exempt', 'already_completed'].includes(falseBgDetected.reason)) {
+      allowReason = falseBgDetected.reason;
+    }
+  }
   if (!detected.matched) {
-    return allowWith(detected.reason || 'no_action_promise', {
+    return allowWith(allowReason, {
       has_transcript: hasTranscript,
       has_tool_calls: false,
       has_content: true
@@ -316,9 +403,10 @@ function evaluateStopGuard(payload, scopes, projectPolicy, options = {}) {
 
   // Local per-turn continuation cap (in addition to host continuationActive) prevents any loop.
   const maxContinuations = options.maxContinuationsPerTurn ?? DEFAULT_MAX_CONTINUATIONS_PER_TURN;
-  const turnSource = typeof payload?.lastUserInput === 'string' && payload.lastUserInput.trim()
+  const baseTurnSource = typeof payload?.lastUserInput === 'string' && payload.lastUserInput.trim()
     ? payload.lastUserInput
     : (turn.lastUser ? `${turn.lastUser.step_index ?? ''}|${turn.lastUser.content ?? ''}` : `step:${turn.lastPlanner?.step_index ?? ''}`);
+  const turnSource = Number.isInteger(turn.lastWakeupStep) ? `${baseTurnSource}|wakeup:${turn.lastWakeupStep}` : baseTurnSource;
   const turnKey = hashText(turnSource) || 'default';
   const plannerStep = Number.isInteger(turn.lastPlanner?.step_index) ? turn.lastPlanner.step_index : null;
 
@@ -364,6 +452,13 @@ function evaluateStopGuard(payload, scopes, projectPolicy, options = {}) {
     if (!allowed) return {};
   }
 
+  if (detected.kind === 'false_background') {
+    return {
+      decision: 'continue',
+      reason: '[BRIDGE_STOP_GUARD] 检测到你上一条回复宣称任务已在后台运行或正在推进，但宿主实测当前完全空闲（fullyIdle=true）且本会话无任何活跃后台命令或 Codex 任务（疑似漏发启动命令或未调用工具）。请立即调用 manage_task(Action="list") 核实：若后台确实为空且下一步无需用户确认，请立刻补发缺失的工具调用/启动命令；若任务已真正完成或需要用户决策，请如实更正并明确说明，不要宣称后台正在运行。'
+    };
+  }
+
   return {
     decision: 'continue',
     reason: '[BRIDGE_STOP_GUARD] 检测到你上一条回复末尾声明将立即执行后续动作，但本轮未发起任何工具调用且当前无活跃后台或 Codex 任务，直接结束会导致会话静默空等。若下一步无需用户确认，请立即发起实际工具调用推进；若确实需要用户决定，请明确列出阻塞问题与选项并说明“当前已暂停，等待你的决定”，不要以“现在开始执行……”结尾。'
@@ -377,5 +472,6 @@ module.exports = {
   readLastTurnFromTranscript,
   isWaitingForUserOrQuestion,
   detectPrematureActionPromise,
+  detectFalseInProgressClaim,
   evaluateStopGuard
 };

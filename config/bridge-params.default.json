@@ -109,6 +109,7 @@
   },
   "diff_review": {
     "mode": "auto",
+    "only_when_codex_unavailable": false,
     "min_changed_lines": 150,
     "min_changed_files": 5,
     "complex_min_changed_lines": 200,

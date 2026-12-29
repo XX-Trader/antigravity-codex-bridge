@@ -326,7 +326,7 @@ function unwrapToolCall(payload) {
 }
 
 function isWriteTargetSource(args, projectRoot) {
-  const target = String(args?.Path || args?.path || args?.TargetFile || args?.target_file || args?.FilePath || args?.filePath || '').trim();
+  const target = getWriteTargetPath(args);
   if (!target) return true;
   if (projectRoot && path.isAbsolute(target)) {
     const rel = path.relative(path.resolve(projectRoot), path.resolve(target));
@@ -338,7 +338,128 @@ function isWriteTargetSource(args, projectRoot) {
   return isSourceFile(target);
 }
 
+function getWriteTargetPath(args) {
+  return String(args?.Path || args?.path || args?.TargetFile || args?.target_file || args?.FilePath || args?.filePath || '').trim();
+}
+
+function isSubagentPayload(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  if (payload.parentConversationId || payload.agentId) return true;
+  if (payload.rootConversationId && payload.conversationId && payload.rootConversationId !== payload.conversationId) {
+    return true;
+  }
+  const transcriptPath = typeof payload.transcriptPath === 'string' ? payload.transcriptPath.trim() : '';
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) return false;
+  let fd;
+  try {
+    fd = fs.openSync(transcriptPath, 'r');
+    const CHUNK_BYTES = 8192;
+    const MAX_FIRST_LINE_BYTES = 256 * 1024;
+    const chunks = [];
+    let totalBytes = 0;
+    while (totalBytes < MAX_FIRST_LINE_BYTES) {
+      const toRead = Math.min(CHUNK_BYTES, MAX_FIRST_LINE_BYTES - totalBytes);
+      const buf = Buffer.alloc(toRead);
+      const bytesRead = fs.readSync(fd, buf, 0, toRead, totalBytes);
+      if (!bytesRead) break;
+      const slice = buf.subarray(0, bytesRead);
+      const nlIdx = slice.indexOf(0x0a);
+      if (nlIdx >= 0) {
+        chunks.push(slice.subarray(0, nlIdx));
+        break;
+      }
+      chunks.push(slice);
+      totalBytes += bytesRead;
+      if (bytesRead < toRead) break;
+    }
+    if (!chunks.length) return false;
+    const firstLine = Buffer.concat(chunks).toString('utf8').trim();
+    if (!firstLine) return false;
+    const first = JSON.parse(firstLine);
+    return first?.type === 'SYSTEM_MESSAGE' && first?.source === 'SYSTEM_SDK';
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function findExistingDir(targetPath) {
+  if (!targetPath || typeof targetPath !== 'string') return null;
+  let cur;
+  try { cur = path.resolve(targetPath); } catch { return null; }
+  for (let i = 0; i < 16; i += 1) {
+    try {
+      const st = fs.statSync(cur);
+      return st.isDirectory() ? cur : path.dirname(cur);
+    } catch {
+      const parent = path.dirname(cur);
+      if (!parent || parent === cur) return null;
+      cur = parent;
+    }
+  }
+  return null;
+}
+
+function resolveGitTopLevel(targetPath) {
+  const dir = findExistingDir(targetPath);
+  if (!dir) return null;
+  try {
+    const res = spawnSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 3000
+    });
+    if (res.status !== 0) return null;
+    const top = String(res.stdout || '').trim();
+    if (!top) return null;
+    try { return fs.realpathSync(top); } catch { return path.resolve(top); }
+  } catch {
+    return null;
+  }
+}
+
+function resolveGitCommonDir(targetPath) {
+  const dir = findExistingDir(targetPath);
+  if (!dir) return null;
+  try {
+    const res = spawnSync('git', ['-C', dir, 'rev-parse', '--git-common-dir'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 3000
+    });
+    if (res.status !== 0) return null;
+    const raw = String(res.stdout || '').trim();
+    if (!raw) return null;
+    const abs = path.isAbsolute(raw) ? raw : path.resolve(dir, raw);
+    try { return fs.realpathSync(abs); } catch { return path.resolve(abs); }
+  } catch {
+    return null;
+  }
+}
+
+function sameNormPath(a, b) {
+  if (!a || !b) return false;
+  let ra = path.resolve(a);
+  let rb = path.resolve(b);
+  try { ra = fs.realpathSync(ra); } catch {}
+  try { rb = fs.realpathSync(rb); } catch {}
+  return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+function isSameGitRepoOrWorktree(candidateRoot, projectRoot) {
+  if (!candidateRoot || !projectRoot) return false;
+  if (sameNormPath(candidateRoot, projectRoot)) return true;
+  const candCommon = resolveGitCommonDir(candidateRoot);
+  const projCommon = resolveGitCommonDir(projectRoot);
+  if (!candCommon || !projCommon) return false;
+  return sameNormPath(candCommon, projCommon);
+}
+
 function recordDiffReviewActivity(payload, scope, projectPolicy, options = {}) {
+  if (isSubagentPayload(payload)) return { recorded: false, reason: 'subagent' };
   const { name, args } = unwrapToolCall(payload);
   if (!name) return { recorded: false };
   const errorText = typeof payload?.error === 'string' ? payload.error.trim() : '';
@@ -349,7 +470,18 @@ function recordDiffReviewActivity(payload, scope, projectPolicy, options = {}) {
   if (!convId || !stateFile) return { recorded: false };
 
   const projectRoot = typeof scope === 'string' ? scope : scope?.project;
-  const isAgyWrite = (WRITE_TOOL_RE.test(name) && isWriteTargetSource(args, projectRoot))
+  const projectGitTop = projectRoot ? resolveGitTopLevel(projectRoot) : null;
+  const writeTarget = WRITE_TOOL_RE.test(name) ? getWriteTargetPath(args) : '';
+  let writtenRoot = null;
+  let isForeignRepoWrite = false;
+  if (WRITE_TOOL_RE.test(name) && writeTarget && path.isAbsolute(writeTarget)) {
+    writtenRoot = resolveGitTopLevel(path.dirname(writeTarget));
+    if (projectGitTop && writtenRoot && !isSameGitRepoOrWorktree(writtenRoot, projectGitTop)) {
+      isForeignRepoWrite = true;
+      writtenRoot = null;
+    }
+  }
+  const isAgyWrite = (!isForeignRepoWrite && WRITE_TOOL_RE.test(name) && isWriteTargetSource(args, projectRoot))
     || isExternalClaudeWriteCommand(name, args, projectPolicy)
     || (SUBAGENT_INVOKE_RE.test(name) && String(args?.TypeName || args?.typeName || '').trim().toLowerCase() !== 'research' && !INDEPENDENT_REVIEW_ROLE_RE.test(String(args?.Role || args?.role || '')));
 
@@ -367,17 +499,11 @@ function recordDiffReviewActivity(payload, scope, projectPolicy, options = {}) {
     || isPoolOrMarkedReviewCmd
     || isExternalClaudeReadOnlyReviewCommand(name, args, projectPolicy);
 
-  if (!isAgyWrite && !isReviewAction) return { recorded: false };
-
-  const nowMs = options.nowMs ?? Date.now();
-  let currentHash = null;
-  if (isReviewAction) {
-    const diffInfo = options.diffInspector
-      ? options.diffInspector(projectRoot)
-      : inspectWorkingTreeDiff(projectRoot, { diffReviewConfig: projectPolicy?.diff_review });
-    currentHash = diffInfo?.diff_hash || null;
+  if (!isAgyWrite && !isReviewAction) {
+    return isForeignRepoWrite ? { recorded: false, reason: 'foreign_repo_write' } : { recorded: false };
   }
 
+  const nowMs = options.nowMs ?? Date.now();
   return withGuardLock(stateFile, () => {
     const state = loadDiffReviewState(stateFile);
     const entry = state.conversations[convId] || {
@@ -386,7 +512,29 @@ function recordDiffReviewActivity(payload, scope, projectPolicy, options = {}) {
       pullback_counts: {},
       updated_at: null
     };
+    let currentHash = null;
+    if (isReviewAction) {
+      let cwdTop = null;
+      if (args?.cwd) {
+        const rawCwd = String(args.cwd);
+        const absCwd = path.isAbsolute(rawCwd) ? rawCwd : (projectRoot ? path.resolve(projectRoot, rawCwd) : rawCwd);
+        const resolved = resolveGitTopLevel(absCwd);
+        if (resolved && (!projectGitTop || isSameGitRepoOrWorktree(resolved, projectGitTop))) {
+          cwdTop = resolved;
+        }
+      }
+      const existingRoot = (entry.last_written_root && fs.existsSync(entry.last_written_root)
+        && (!projectGitTop || isSameGitRepoOrWorktree(entry.last_written_root, projectGitTop)))
+        ? entry.last_written_root
+        : null;
+      const reviewRoot = cwdTop || existingRoot || projectRoot;
+      const diffInfo = options.diffInspector
+        ? options.diffInspector(reviewRoot)
+        : inspectWorkingTreeDiff(reviewRoot, { diffReviewConfig: projectPolicy?.diff_review });
+      currentHash = diffInfo?.diff_hash || null;
+    }
     if (isAgyWrite) entry.agy_wrote_code = true;
+    if (writtenRoot) entry.last_written_root = writtenRoot;
     if (isReviewAction && currentHash) {
       entry.reviewed_hashes = entry.reviewed_hashes || {};
       entry.reviewed_hashes[currentHash] = new Date(nowMs).toISOString();
@@ -394,7 +542,12 @@ function recordDiffReviewActivity(payload, scope, projectPolicy, options = {}) {
     entry.updated_at = new Date(nowMs).toISOString();
     state.conversations[convId] = entry;
     persistDiffReviewState(stateFile, state, nowMs);
-    return { recorded: true, agy_wrote_code: entry.agy_wrote_code, reviewed_hash: currentHash };
+    return {
+      recorded: true,
+      agy_wrote_code: entry.agy_wrote_code,
+      reviewed_hash: currentHash,
+      ...(entry.last_written_root ? { last_written_root: entry.last_written_root } : {})
+    };
   });
 }
 
@@ -713,6 +866,27 @@ function resolveEffectiveDiffReviewSetting(projectPolicy, convId, options = {}) 
     };
   }
   const mode = cfg.mode || 'auto';
+  if (mode !== 'off' && cfg.only_when_codex_unavailable === true) {
+    const codexHardOut = Boolean(
+      options.codexExhausted === true
+      || (options.codexPacing && options.codexPacing.available === false)
+      || (options.codexPacing?.available && typeof options.codexPacing.used_percent === 'number' && options.codexPacing.used_percent >= 100)
+    );
+    if (!codexHardOut) {
+      return {
+        enabled: false,
+        mode: 'off',
+        source: 'codex_review_available',
+        cfg
+      };
+    }
+    return {
+      enabled: mode === 'auto',
+      mode,
+      source: 'codex_unavailable_auto',
+      cfg
+    };
+  }
   return {
     enabled: mode === 'auto',
     mode,
@@ -724,6 +898,13 @@ function resolveEffectiveDiffReviewSetting(projectPolicy, convId, options = {}) 
 function buildDiffReviewPromptGuidance(projectPolicy, convId, options = {}) {
   const eff = resolveEffectiveDiffReviewSetting(projectPolicy, convId, options);
   if (!eff.enabled) {
+    if (eff.source === 'codex_review_available') {
+      return {
+        enabled: false,
+        source: eff.source,
+        line: '复杂改动自动强模型审核：当前状态=按需关闭（当前 Codex 可用于审核，收口不强制拉回；当 Codex 不可用或未接入项目时自动开启独立强子代理检查，也可随时通过底栏「审核」手动开启本窗强制检查）。'
+      };
+    }
     return {
       enabled: false,
       source: eff.source,
@@ -756,7 +937,7 @@ function buildDiffReviewPromptGuidance(projectPolicy, convId, options = {}) {
   const minLines = eff.cfg.min_changed_lines ?? 150;
   const minFiles = eff.cfg.min_changed_files ?? 5;
   const quantFormulaGuidance = isQuant
-    ? '；量化/公式改动除常规工程挑刺外，必须按审查包内《公式与量化逻辑专项审校清单》深度审校量纲与除零/NaN边界、复权与滑窗衰减、隐变量共线混淆、T0/T1前瞻泄漏及正反转化/反事实少数派路径，若 Diff 超 80 KiB 截断须定向补读被截断的核心公式函数'
+    ? '；量化/公式改动除常规工程挑刺外，必须按审查包内《公式与量化逻辑专项审校清单》深度审校量纲与除零/NaN边界、复权与滑窗衰减、隐变量共线混淆、T0/T1前瞻泄漏、正反转化/反事实少数派路径及反一阶混合均值（生态切片与真实案例/交割单完备性），若 Diff 超 80 KiB 截断须定向补读被截断的核心公式函数'
     : '';
   return {
     enabled: true,
@@ -766,9 +947,15 @@ function buildDiffReviewPromptGuidance(projectPolicy, convId, options = {}) {
 }
 
 function evaluateDiffReviewStopGate(payload, scopes, projectPolicy, options = {}) {
+  if (isSubagentPayload(payload)) return {};
   const primaryScope = scopes?.[0] || null;
   const convId = payload?.conversationId || '';
-  const eff = resolveEffectiveDiffReviewSetting(projectPolicy, convId, { ...options, scope: primaryScope });
+  const eff = resolveEffectiveDiffReviewSetting(projectPolicy, convId, {
+    ...options,
+    scope: primaryScope,
+    codexExhausted: options.codexExhausted,
+    codexPacing: options.codexPacing
+  });
   const cfg = eff.cfg;
   if (eff.mode === 'off') return {};
 
@@ -800,9 +987,14 @@ function evaluateDiffReviewStopGate(payload, scopes, projectPolicy, options = {}
   if (turn?.content && isWaitingForUserOrQuestion(turn.content)) return {};
 
   const projectRoot = typeof primaryScope === 'string' ? primaryScope : primaryScope?.project;
+  const projectGitTop = projectRoot ? resolveGitTopLevel(projectRoot) : null;
+  const effectiveProjectRoot = (entry.last_written_root && fs.existsSync(entry.last_written_root)
+    && (!projectGitTop || isSameGitRepoOrWorktree(entry.last_written_root, projectGitTop)))
+    ? entry.last_written_root
+    : projectRoot;
   const diffInfo = options.diffInspector
-    ? options.diffInspector(projectRoot, cfg)
-    : inspectWorkingTreeDiff(projectRoot, { diffReviewConfig: cfg });
+    ? options.diffInspector(effectiveProjectRoot, cfg)
+    : inspectWorkingTreeDiff(effectiveProjectRoot, { diffReviewConfig: cfg });
 
   if (!diffInfo?.available || !diffInfo.is_significant || !diffInfo.diff_hash) return {};
 
@@ -838,7 +1030,7 @@ function evaluateDiffReviewStopGate(payload, scopes, projectPolicy, options = {}
     projectPolicy,
     diffInfo,
     modelName: payload?.modelName || options.modelName || '',
-    projectRoot,
+    projectRoot: effectiveProjectRoot,
     codexExhausted: options.codexExhausted === true,
     codexPacing: options.codexPacing || null,
     agyPacing: options.agyPacing || null,
@@ -856,11 +1048,11 @@ function evaluateDiffReviewStopGate(payload, scopes, projectPolicy, options = {}
     ? `，命中核心路径：${focusHits.slice(0, 4).join(', ')}`
     : '';
   const quantFormulaNote = isQuantAudit
-    ? '；本次涉及量化项目/策略公式，除工程缺陷外，必须按审查包内《公式与量化逻辑专项审校清单》逐项深审量纲与除零/NaN边界、复权/滑窗衰减、隐变量共线混淆、T0/T1前瞻泄漏及正反转化/反事实少数派路径（若 Diff 被 80 KiB 截断须定向补读核心公式完整定义）'
+    ? '；本次涉及量化项目/策略公式，除工程缺陷外，必须按审查包内《公式与量化逻辑专项审校清单》逐项深审量纲与除零/NaN边界、复权/滑窗衰减、隐变量共线混淆、T0/T1前瞻泄漏、正反转化/反事实少数派路径及反一阶混合均值（生态切片与真实案例/交割单完备性）（若 Diff 被 80 KiB 截断须定向补读核心公式完整定义）'
     : '';
   return {
     decision: 'continue',
-    reason: `[BRIDGE_DIFF_REVIEW_GUARD] 检测到本会话刚刚在 AGY 侧完成了${severityTag}（含新增业务源码 ${diffInfo.prod_source_files?.length ?? diffInfo.source_files.length} 个文件、新增 ${diffInfo.prod_added_lines ?? diffInfo.source_changed_lines} 行${highRiskNote}，diff=${diffInfo.diff_hash}），且尚未做过零历史上下文独立审查。为避免同窗自审盲区并控制审查耗时，请先运行 \`pwsh -NoProfile -File "${modePs1Path}" review-diff --project "${String(projectRoot || '').replace(/\\/g, '/')}"\` 打包干净的审查材料（仅含用户要求 + git diff + 测试结果），再交由 ${recReviewer} 一次性快审挑刺${quantFormulaNote}（收到审核结论后立即 \`manage_subagents(Action="kill")\` 清理一次性审核子代理）后回复用户；不要让写代码的同一个复用子代理自检。`
+    reason: `[BRIDGE_DIFF_REVIEW_GUARD] 检测到本会话刚刚在 AGY 侧完成了${severityTag}（含新增业务源码 ${diffInfo.prod_source_files?.length ?? diffInfo.source_files.length} 个文件、新增 ${diffInfo.prod_added_lines ?? diffInfo.source_changed_lines} 行${highRiskNote}，diff=${diffInfo.diff_hash}），且尚未做过零历史上下文独立审查。为避免同窗自审盲区并控制审查耗时，请先运行 \`pwsh -NoProfile -File "${modePs1Path}" review-diff --project "${String(effectiveProjectRoot || '').replace(/\\/g, '/')}"\` 打包干净的审查材料（仅含用户要求 + git diff + 测试结果），再交由 ${recReviewer} 一次性快审挑刺${quantFormulaNote}（收到审核结论后立即 \`manage_subagents(Action="kill")\` 清理一次性审核子代理）后回复用户；不要让写代码的同一个复用子代理自检。`
   };
 }
 
@@ -1130,8 +1322,8 @@ function assembleBoundedDiffSections(sections, maxBytes = MAX_DIFF_PACKET_BYTES)
 function buildQuantFormulaChecklistLines({ isQuantStrategy = false, isQuantProject = false } = {}) {
   if (!isQuantStrategy && !isQuantProject) return [];
   const lead = isQuantStrategy
-    ? '本次命中**量化策略/核心公式编写改动**，严禁仅做表面工程挑刺，必须结合完整公式定义逐项深入推导并核验以下 5 项：'
-    : '当前属于**量化项目（`review_category=quant`）**；凡本次改动涉及因子、信号、回测、仓位、统计口径或数学/金融公式（含研究脚本），必须结合完整公式定义逐项核验以下 5 项：';
+    ? '本次命中**量化策略/核心公式编写改动**，严禁仅做表面工程挑刺，必须结合完整公式定义逐项深入推导并核验以下 6 项：'
+    : '当前属于**量化项目（`review_category=quant`）**；凡本次改动涉及因子、信号、回测、仓位、统计口径或数学/金融公式（含研究脚本），必须结合完整公式定义逐项核验以下 6 项：';
   return [
     '## 公式与量化逻辑专项审校清单',
     '',
@@ -1141,6 +1333,7 @@ function buildQuantFormulaChecklistLines({ isQuantStrategy = false, isQuantProje
     '3. **隐变量共线与口径混淆**：核对新因子/指标是否无意混入价格位置/区间分位、市值、波动率、流动性/成交额或行业暴露等隐变量导致共线混淆或虚假显著，确认去极值/标准化/中性化截面与计算顺序正确。',
     '4. **T0/T1 时钟对齐与前瞻泄漏（PIT）**：核对信号生成时刻（T0）与成交/收益归因时刻（T1）的严格因果对齐，严查误用未来收盘价/未来极值/未来公告/全样本统计量或同日不可得数据造成前瞻泄漏。',
     '5. **未覆盖分支与反事实路径**：核对正反转化边界（多/空、强/弱、涨跌停/停牌/一字板、开闭区间 `>`/`>=`）、少数派/极端行情分支与反事实路径（条件不满足、缺失值回退、信号翻转或空仓过渡）是否遗漏或静默失效。',
+    '6. **反一阶混合均值与实证交付契约完备性**：凡涉及择时、形态、大波动、状态机或事件实证研究，核查结果是否仅输出全市场无条件一阶混合均值而遗漏关键生态条件切片（市场气候 × 板块/行业或同伴聚类共振 × 标的辨识度/市值/角色分层）及可逐笔抽查的真实交割单/案例清单；除立项明确声明仅作 `unfiltered_baseline_only` 无过滤基线外，缺少上述生态切片或真实案例/交割单交付一律按 **P1 缺陷** 指出，并核查重底表计算与轻切片分析是否合理复用缓存避免盲目重跑。',
     ''
   ];
 }
@@ -1325,6 +1518,9 @@ module.exports = {
   isSourceFile,
   isTestFile,
   isQuantStrategySourceFile,
+  isSubagentPayload,
+  resolveGitTopLevel,
+  isSameGitRepoOrWorktree,
   inspectWorkingTreeDiff,
   isQuantReviewProject,
   pickConfiguredReviewPool,

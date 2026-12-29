@@ -173,6 +173,7 @@ const DEFAULT_HANDOFF = Object.freeze({
 
 const DEFAULT_DIFF_REVIEW = Object.freeze({
   mode: 'auto',
+  only_when_codex_unavailable: false,
   min_changed_lines: 150,
   min_changed_files: 5,
   complex_min_changed_lines: 200,
@@ -325,6 +326,7 @@ const PARAM_CATALOG = Object.freeze([
 
   // 11. Independent diff review
   { key: 'diff_review.mode', group: 'diff_review', type: 'enum', values: ['off', 'advisory', 'auto'], default: DEFAULT_DIFF_REVIEW.mode, unit: '', desc: '重要代码改动收口独立零历史 Diff 审查门禁（off 关闭 / advisory 仅记录 / auto 自动拉回 1 次）' },
+  { key: 'diff_review.only_when_codex_unavailable', group: 'diff_review', type: 'boolean', default: DEFAULT_DIFF_REVIEW.only_when_codex_unavailable, unit: '', desc: '仅在无法使用 Codex 审核时（Codex 耗尽、未登记项目或桥接自身仓库）自动开启 AGY 强子代理 Diff 审查门禁；Codex 可用时默认不强制拉回（底栏「审核」单窗覆盖仍优先）' },
   { key: 'diff_review.min_changed_lines', group: 'diff_review', type: 'integer', min: 5, max: 2000, default: DEFAULT_DIFF_REVIEW.min_changed_lines, unit: 'lines', desc: '触发独立 Diff 审查的新增业务源码行数门槛（排除纯删除、文档与纯测试）' },
   { key: 'diff_review.min_changed_files', group: 'diff_review', type: 'integer', min: 1, max: 50, default: DEFAULT_DIFF_REVIEW.min_changed_files, unit: 'files', desc: '触发独立 Diff 审查的含新增代码业务源码文件数门槛' },
   { key: 'diff_review.complex_min_changed_lines', group: 'diff_review', type: 'integer', min: 20, max: 5000, default: DEFAULT_DIFF_REVIEW.complex_min_changed_lines, unit: 'lines', desc: '升级为复杂/高风险大改（优先异构强模型审查）的新增业务源码行数门槛' },
